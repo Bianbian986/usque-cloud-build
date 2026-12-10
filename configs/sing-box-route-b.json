@@ -1,0 +1,114 @@
+{
+  "dns": {
+    "final": "dns-proxy",
+    "rules": [
+      {
+        "rule_set": "geosite-cn",
+        "server": "dns-direct"
+      },
+      {
+        "outbound": "any",
+        "server": "dns-proxy"
+      }
+    ],
+    "servers": [
+      {
+        "address": "udp://223.5.5.5",
+        "detour": "direct",
+        "tag": "dns-direct"
+      },
+      {
+        "address": "tls://1.1.1.1",
+        "detour": "proxy-usque",
+        "tag": "dns-proxy"
+      }
+    ],
+    "strategy": "ipv4_only"
+  },
+  "inbounds": [
+    {
+      "address": [
+        "172.19.0.1/30",
+        "fd00::1/126"
+      ],
+      "auto_route": true,
+      "mtu": 1500,
+      "sniff": true,
+      "stack": "mixed",
+      "strict_route": false,
+      "tag": "tun-in",
+      "type": "tun"
+    }
+  ],
+  "log": {
+    "level": "info",
+    "timestamp": true
+  },
+  "outbounds": [
+    {
+      "server": "127.0.0.1",
+      "server_port": 1080,
+      "tag": "proxy-usque",
+      "type": "socks",
+      "version": "5"
+    },
+    {
+      "tag": "direct",
+      "type": "direct"
+    },
+    {
+      "tag": "block",
+      "type": "block"
+    }
+  ],
+  "route": {
+    "auto_detect_interface": true,
+    "final": "proxy-usque",
+    "rule_set": [
+      {
+        "download_detour": "direct",
+        "format": "binary",
+        "tag": "geosite-cn",
+        "type": "remote",
+        "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs"
+      },
+      {
+        "download_detour": "direct",
+        "format": "binary",
+        "tag": "geoip-cn",
+        "type": "remote",
+        "url": "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs"
+      }
+    ],
+    "rules": [
+      {
+        "ip_cidr": [
+          "10.144.144.0/24",
+          "10.0.0.0/8",
+          "172.16.0.0/12",
+          "192.168.0.0/16",
+          "169.254.0.0/16",
+          "127.0.0.0/8",
+          "::1/128",
+          "fe80::/10",
+          "fc00::/7"
+        ],
+        "outbound": "direct"
+      },
+      {
+        "ip_cidr": [
+          "162.159.197.2/32"
+        ],
+        "outbound": "direct"
+      },
+      {
+        "outbound": "direct",
+        "rule_set": "geosite-cn"
+      },
+      {
+        "outbound": "direct",
+        "rule_set": "geoip-cn"
+      }
+    ]
+  }
+}
