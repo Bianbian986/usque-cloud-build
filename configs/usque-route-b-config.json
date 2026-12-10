@@ -1,0 +1,12 @@
+{
+  "access_token": "<WARP_ACCESS_TOKEN>",
+  "endpoint_h2_v4": "162.159.197.2:443",
+  "endpoint_h2_v6": "2606:4700:102::2:443",
+  "endpoint_pub_key": "<ENDPOINT_PUBLIC_KEY>",
+  "endpoint_v4": "162.159.197.2:443",
+  "endpoint_v6": "2606:4700:102::2:443",
+  "id": "<WARP_DEVICE_ID>",
+  "ipv4": "<WARP_TUNNEL_IPV4>",
+  "ipv6": "<WARP_TUNNEL_IPV6>",
+  "private_key": "<USQUE_PRIVATE_KEY>"
+}
