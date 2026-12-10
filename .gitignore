@@ -1,0 +1,10 @@
+# 构建产物与本地临时文件（不提交）
+*.dmg
+*.zip
+*.tar.gz
+SHA256SUMS.txt
+BUILD-MANIFEST.txt
+usque-app/
+usque/
+sing-box/
+.DS_Store
