@@ -18,3 +18,8 @@
 `<USQUE_PRIVATE_KEY>`、`<WARP_DEVICE_ID>`、`<ENDPOINT_PUBLIC_KEY>`、
 `<WARP_TUNNEL_IPV4>`、`<WARP_TUNNEL_IPV6>` 仍为占位符，由用户本人在
 测试机上用测试账号的注册信息替换；替换前先封存原始配置并记录 SHA256。
+
+## SNI
+
+SNI `speed.cloudflare.com` 不是 Go usque `config.json` 的字段，而是启动
+参数 `-s`。B 路线启动 usque 时加 `-s speed.cloudflare.com`。
