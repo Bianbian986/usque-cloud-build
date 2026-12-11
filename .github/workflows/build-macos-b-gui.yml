@@ -68,6 +68,17 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Unpack AetherLink source
+        run: |
+          set -euo pipefail
+          # 源码以 aetherlink-source.zip 形式存放在仓库根目录
+          # （网页上传无法保留目录结构，避免几十次密集提交）
+          unzip -q aetherlink-source.zip
+          test -f b-client/guardian/go.mod
+          test -f b-client/gui/pubspec.yaml
+          test -f b-client/branding-usquetun-icon3.png
+          ls b-client
+
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
