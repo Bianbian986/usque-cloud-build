@@ -1,0 +1,185 @@
+# A 路线：usque-app v0.3.5 macOS arm64 --test-tun 测试包（云端编译）
+#
+# 用途：Phase 2 裁决实验 A 路线。在 GitHub Actions macOS Runner 上复用上游
+# usque-app 的构建脚本，打出带 macOS TUN 代码的测试包（--test-tun）。
+# 正式包的 RELEASE_APPROVED 门禁保持 false，不改门禁用于正式发布。
+#
+# 触发方式：仅手动触发（workflow_dispatch），不在 push/PR 上自动跑。
+# Runner：macos-15（Apple Silicon arm64），与上游 release.yml 的 macOS arm64
+#   任务一致。不要改成 macos-15-intel（那是 x86_64）。
+# 签名：无 Apple Developer 证书，默认不签名。仅当仓库 Secrets 里同时存在
+#   MACOS_SIGNING_P12_BASE64 与 MACOS_SIGNING_P12_PASSWORD 时才跑上游签名脚本；
+#   无 secrets 时跳过，产物为未签名/未公证，附 SHA256。
+# 产物：Actions Artifacts，保留 30 天（GitHub 免费账号上限 90 天，见 plan）。
+#
+# 注意：本文件从未在 GitHub Actions macOS Runner 上实际跑通过。
+# 第一次跑通前，不得声称已编译成功。
+
+name: Build macOS A — usque-app test-tun
+
+on:
+  workflow_dispatch:
+    inputs:
+      usque_app_tag:
+        description: "usque-app 版本标签（默认 v0.3.5 正式版，勿改 beta）"
+        type: string
+        default: "v0.3.5"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-macos-a-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  ARCH: arm64
+  # 与上游 .github/workflows/release.yml、build.yml 同一锁定值
+  FLUTTER_VERSION: "3.44.7"
+  FLUTTER_COMMIT: 84fc5cbb223bc12f83d65b647ff8a56caf779ffd
+  RUST_TOOLCHAIN: "1.97.1"
+
+jobs:
+  build-macos-a-test-tun:
+    name: macOS arm64 --test-tun (usque-app ${{ inputs.usque_app_tag }})
+    runs-on: macos-15
+    timeout-minutes: 180
+    steps:
+      - name: Record runner identity
+        run: |
+          set -euo pipefail
+          sw_vers
+          uname -m
+          test "$(uname -m)" = "arm64"
+          xcodebuild -version
+
+      - name: Checkout this skeleton repo
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Checkout usque-app at pinned tag
+        uses: actions/checkout@v4
+        with:
+          repository: GeorgeXie2333/usque-app
+          ref: ${{ inputs.usque_app_tag }}
+          path: usque-app
+          persist-credentials: false
+
+      - name: Verify pinned tag and gate state
+        working-directory: usque-app
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          git describe --tags
+          test "$(git describe --tags)" = "${{ inputs.usque_app_tag }}"
+          # 两处 macOS TUN 门禁必须仍为 false（不得改门禁用于正式发布）
+          grep -n "RELEASE_APPROVED" crates/usque-agent/src/macos/mod.rs crates/usque-engine/src/macos_agent.rs
+          grep -q "RELEASE_APPROVED: bool = false" crates/usque-agent/src/macos/mod.rs
+          grep -q "RELEASE_APPROVED: bool = false" crates/usque-engine/src/macos_agent.rs
+
+      - name: Install pinned Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run macOS packaging unit tests (non-destructive gate)
+        working-directory: usque-app/tool
+        run: python3 -m unittest test_macos_package -v
+
+      - name: Install Flutter (pinned commit, as upstream build script)
+        env:
+          FLUTTER_VERSION: ${{ env.FLUTTER_VERSION }}
+          FLUTTER_COMMIT: ${{ env.FLUTTER_COMMIT }}
+        run: |
+          set -euo pipefail
+          sdk="$RUNNER_TEMP/flutter"
+          git init -q "$sdk"
+          git -C "$sdk" fetch --depth 1 https://github.com/flutter/flutter.git \
+            "refs/tags/$FLUTTER_VERSION:refs/tags/$FLUTTER_VERSION"
+          git -C "$sdk" checkout -q --detach "refs/tags/$FLUTTER_VERSION"
+          test "$(git -C "$sdk" rev-parse HEAD)" = "$FLUTTER_COMMIT"
+          export PATH="$sdk/bin:$PATH"
+          flutter precache --macos
+          flutter --version --machine | jq -e --arg version "$FLUTTER_VERSION" --arg revision "$FLUTTER_COMMIT" \
+            '.frameworkVersion == $version and .frameworkRevision == $revision'
+          echo "$sdk/bin" >> "$GITHUB_PATH"
+
+      - name: Install Rust toolchain and fetch dependencies
+        working-directory: usque-app
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup target add aarch64-apple-darwin
+          rustc --version
+          cargo --version
+          cargo fetch --locked --target aarch64-apple-darwin
+
+      - name: Flutter pub get (offline, lockfile enforced)
+        working-directory: usque-app/apps/usque_gui
+        run: flutter pub get --offline --enforce-lockfile
+
+      - name: Build macOS --test-tun package
+        working-directory: usque-app
+        run: |
+          set -euo pipefail
+          python3 tool/macos_package.py build --arch arm64 --test-tun
+          ls -la build/macos-tun-test/arm64/
+
+      - name: Inspect built app bundle
+        working-directory: usque-app
+        run: |
+          set -euo pipefail
+          app="$(ls -d build/macos-tun-test/arm64/*.app | head -n 1)"
+          echo "APP=$app"
+          python3 tool/macos_package.py inspect --arch arm64 --app "$app"
+
+      - name: Sign app and DMG (only when signing secrets exist)
+        if: ${{ secrets.MACOS_SIGNING_P12_BASE64 != '' && secrets.MACOS_SIGNING_P12_PASSWORD != '' }}
+        working-directory: usque-app
+        env:
+          MACOS_SIGNING_P12_BASE64: ${{ secrets.MACOS_SIGNING_P12_BASE64 }}
+          MACOS_SIGNING_P12_PASSWORD: ${{ secrets.MACOS_SIGNING_P12_PASSWORD }}
+        run: |
+          echo "::warning::Signing secrets present — running upstream sign script. This path is untested without a real Developer ID certificate."
+          bash tool/sign_macos_release.sh arm64 "${{ inputs.usque_app_tag }}" release
+
+      - name: Note unsigned build (no signing secrets)
+        if: ${{ secrets.MACOS_SIGNING_P12_BASE64 == '' || secrets.MACOS_SIGNING_P12_PASSWORD == '' }}
+        run: |
+          echo "No macOS signing secrets configured. Build is UNSIGNED / UNNOTARIZED."
+          echo "Gatekeeper will block it on the test Mac; allow via System Settings > Privacy & Security > Open Anyway."
+          echo "SHA256 will be published alongside the artifact. Never claim this build is signed."
+
+      - name: Generate SHA256SUMS and build manifest
+        working-directory: usque-app
+        run: |
+          set -euo pipefail
+          out="build/macos-tun-test/arm64"
+          cd "$out"
+          shasum -a 256 ./*.dmg ./*.manifest.json > SHA256SUMS.txt || shasum -a 256 ./*.dmg > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          {
+            echo "route: A (usque-app --test-tun)"
+            echo "usque-app tag: ${{ inputs.usque_app_tag }}"
+            echo "commit: $(git -C "$GITHUB_WORKSPACE/usque-app" rev-parse HEAD)"
+            echo "runner: $(sw_vers -productVersion) $(uname -m)"
+            echo "flutter: ${{ env.FLUTTER_VERSION }} ${{ env.FLUTTER_COMMIT }}"
+            echo "rust: ${{ env.RUST_TOOLCHAIN }}"
+            echo "signed: ${{ secrets.MACOS_SIGNING_P12_BASE64 != '' && secrets.MACOS_SIGNING_P12_PASSWORD != '' }}"
+            echo "built_at_utc: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > BUILD-MANIFEST.txt
+          cat BUILD-MANIFEST.txt
+
+      - name: Upload test-tun DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: usque-a-test-tun-macos-arm64-${{ inputs.usque_app_tag }}
+          path: |
+            usque-app/build/macos-tun-test/arm64/*.dmg
+            usque-app/build/macos-tun-test/arm64/*.manifest.json
+            usque-app/build/macos-tun-test/arm64/SHA256SUMS.txt
+            usque-app/build/macos-tun-test/arm64/BUILD-MANIFEST.txt
+          if-no-files-found: error
+          retention-days: 30
