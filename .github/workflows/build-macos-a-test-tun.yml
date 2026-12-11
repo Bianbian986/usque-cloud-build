@@ -88,6 +88,72 @@ jobs:
         working-directory: usque-app/tool
         run: python3 -m unittest test_macos_package -v
 
+      - name: Rename test build to UsqueTUN (side-by-side with original Usque)
+        # 目的：测试包与 Chen 已装的原版 Usque 共存，不用先卸载原版。
+        # 改名：应用名 Usque -> UsqueTUN，Bundle ID 增加 .tuntest 后缀，
+        # DMG 文件名 usque-v... -> usquetun-v...，图标换成青色 + TUN 角标。
+        # 注意：后台特权服务路径 /Library/PrivilegedHelperTools/com.usque.agent
+        # 仍是上游 Rust 硬编码，两版共用同一服务，测试时不要同时运行两版。
+        # 本步放在打包单元测试之后，因为单元测试断言了上游原名/原 ID。
+        run: |
+          set -euo pipefail
+          # 1. 应用名与 Bundle ID
+          sed -i '' 's/^PRODUCT_NAME = Usque$/PRODUCT_NAME = UsqueTUN/' \
+            usque-app/apps/usque_gui/macos/Runner/Configs/AppInfo.xcconfig
+          sed -i '' 's/^PRODUCT_BUNDLE_IDENTIFIER = io.github.georgexie2333.usque$/PRODUCT_BUNDLE_IDENTIFIER = io.github.georgexie2333.usque.tuntest/' \
+            usque-app/apps/usque_gui/macos/Runner/Configs/AppInfo.xcconfig
+          grep -E '^PRODUCT_(NAME|BUNDLE_IDENTIFIER)' \
+            usque-app/apps/usque_gui/macos/Runner/Configs/AppInfo.xcconfig
+          # 2. 打包脚本：标识、产物 .app 名、DMG 文件名前缀
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('usque-app/tool/macos_package.py')
+          s = p.read_text()
+          s = s.replace('IDENTIFIER = "io.github.georgexie2333.usque"',
+                        'IDENTIFIER = "io.github.georgexie2333.usque.tuntest"')
+          s = s.replace('return f"usque-v{version}-macos-{architecture}{suffix}.dmg"',
+                        'return f"usquetun-v{version}-macos-{architecture}{suffix}.dmg"')
+          s = s.replace('Usque.app', 'UsqueTUN.app')
+          s = s.replace('Usque Development', 'UsqueTUN Development')
+          s = s.replace('Usque macOS development build', 'UsqueTUN macOS development build')
+          p.write_text(s)
+          PY
+          grep -n 'IDENTIFIER = ' usque-app/tool/macos_package.py
+          grep -n 'usquetun-v' usque-app/tool/macos_package.py
+          grep -n 'UsqueTUN.app' usque-app/tool/macos_package.py | head -5
+          # 3. 图标：现场由原图标生成青色底 + TUN 角标（不依赖额外上传文件）
+          python3 -m pip install -q pillow
+          python3 - <<'PY'
+          from PIL import Image, ImageDraw, ImageFont
+          from pathlib import Path
+          d = Path('usque-app/apps/usque_gui/macos/Runner/Assets.xcassets/AppIcon.appiconset')
+          im = Image.open(d / 'app_icon_1024.png').convert('RGBA')
+          px = im.load()
+          w, h = im.size
+          for y in range(h):
+              for x in range(w):
+                  r, g, b, a = px[x, y]
+                  if a > 10 and r > 120 and 50 < g < 180 and b < 90:
+                      px[x, y] = (14, 124, 122, a)
+          draw = ImageDraw.Draw(im)
+          try:
+              font = ImageFont.truetype('/System/Library/Fonts/Helvetica.ttc', 150)
+          except Exception:
+              font = ImageFont.load_default()
+          text = 'TUN'
+          bbox = draw.textbbox((0, 0), text, font=font)
+          tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+          padx, pady = 70, 35
+          x0, y0 = (w - tw) // 2 - padx, 800
+          x1, y1 = (w + tw) // 2 + padx, y0 + th + 2 * pady
+          draw.rounded_rectangle([x0, y0, x1, y1], radius=60, fill=(10, 42, 52, 255))
+          draw.text(((w - tw) // 2 - bbox[0], y0 + pady - bbox[1]), text, font=font, fill=(255, 255, 255, 255))
+          for size in (1024, 512, 256, 128, 64, 32, 16):
+              im.resize((size, size), Image.LANCZOS).save(d / f'app_icon_{size}.png')
+          print('Icon rebranded: teal + TUN badge')
+          PY
+          echo "Rename done: UsqueTUN / io.github.georgexie2333.usque.tuntest"
+
       - name: Install Flutter (pinned commit, as upstream build script)
         env:
           FLUTTER_VERSION: ${{ env.FLUTTER_VERSION }}
@@ -178,7 +244,7 @@ jobs:
       - name: Upload test-tun DMG artifact
         uses: actions/upload-artifact@v4
         with:
-          name: usque-a-test-tun-macos-arm64-${{ inputs.usque_app_tag }}
+          name: usquetun-a-test-tun-macos-arm64-${{ inputs.usque_app_tag }}
           path: |
             usque-app/build/macos-tun-test/arm64/*.dmg
             usque-app/build/macos-tun-test/arm64/*.manifest.json
