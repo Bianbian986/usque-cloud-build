@@ -1,0 +1,251 @@
+# B 路线第二阶段：Flutter GUI + guardian + sing-box + usque 组装 AetherLink.app
+#
+# 用途：macOS Apple Silicon 自用测试包。拓扑 TUN（sing-box）→ 本地
+# SOCKS5（usque），guardian 守护核心监管，Flutter 简体中文界面。
+# 触发方式：仅手动触发（workflow_dispatch），不在 push/PR 上自动跑，
+# 避免高频触发构建。Runner：macos-15（arm64），不要改成 intel。
+# 签名：无 Apple Developer 证书，未签名未公证；对 .app 与内含二进制做
+# adhoc 签名（codesign --sign -），首次运行仍需用户去隔离/手动放行。
+# 产物：Actions Artifacts（zip 内含 AetherLink.app、SHA256SUMS、manifest），
+# 保留 30 天。
+#
+# 仓库布局假设（上传时按此结构）：
+#   b-client/guardian/   Go 守护核心源码
+#   b-client/gui/        Flutter GUI 源码
+#   b-client/branding-usquetun-icon3.png  图标源图（1024x1024）
+#
+# 注意：本文件尚未在 GitHub Actions 上实际跑过。第一次跑通前，
+# 不得声称已编译成功。
+
+name: Build macOS B GUI — AetherLink
+
+on:
+  workflow_dispatch:
+    inputs:
+      sing_box_version:
+        description: "sing-box 版本（默认 1.14.8 稳定版）"
+        type: string
+        default: "1.14.8"
+        required: true
+      usque_tag:
+        description: "usque Go 核心标签（默认 v4.2.1）"
+        type: string
+        default: "v4.2.1"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-macos-b-gui-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  ARCH: arm64
+  FLUTTER_VERSION: "3.44.7"
+  FLUTTER_COMMIT: 84fc5cbb223bc12f83d65b647ff8a56caf779ffd
+  GO_VERSION: "1.26.3"
+  # sing-box v1.14.8 darwin-arm64 二进制 SHA256（本地已核对的官方包内
+  # 二进制哈希；版本变更时必须同步更新并重新核对官方发布）
+  SING_BOX_BINARY_SHA256: "f74f8161e8f6c690df4dbd1e159d777eb0df58ce8a8bbe3a9ec87ab302343d92"
+
+jobs:
+  build-macos-b-gui:
+    name: macOS arm64 AetherLink (sing-box ${{ inputs.sing_box_version }} + usque ${{ inputs.usque_tag }})
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - name: Record runner identity
+        run: |
+          set -euo pipefail
+          sw_vers
+          uname -m
+          test "$(uname -m)" = "arm64"
+          xcodebuild -version
+
+      - name: Checkout this repo
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Test and build guardian (darwin-arm64)
+        working-directory: b-client/guardian
+        run: |
+          set -euo pipefail
+          go version
+          go vet ./...
+          go test ./...
+          mkdir -p "$RUNNER_TEMP/helpers"
+          GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -trimpath \
+            -ldflags "-s -w" -o "$RUNNER_TEMP/helpers/guardian" ./cmd/guardian
+          file "$RUNNER_TEMP/helpers/guardian"
+
+      - name: Download sing-box official darwin-arm64 and verify
+        env:
+          SING_BOX_VERSION: ${{ inputs.sing_box_version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/sing-box"
+          cd "$RUNNER_TEMP/sing-box"
+          asset="sing-box-$SING_BOX_VERSION-darwin-arm64.tar.gz"
+          gh release download "v$SING_BOX_VERSION" --repo SagerNet/sing-box \
+            --pattern "$asset" --clobber
+          tar -xzf "$asset"
+          # 官方包内目录名带版本号，定位二进制
+          bin="$(find . -type f -name sing-box | head -n 1)"
+          test -n "$bin"
+          cp "$bin" "$RUNNER_TEMP/helpers/sing-box"
+          chmod +x "$RUNNER_TEMP/helpers/sing-box"
+          echo "$SING_BOX_BINARY_SHA256  $RUNNER_TEMP/helpers/sing-box" \
+            | shasum -a 256 -c -
+          "$RUNNER_TEMP/helpers/sing-box" version
+
+      - name: Checkout usque at pinned tag
+        uses: actions/checkout@v4
+        with:
+          repository: Diniboy1123/usque
+          ref: ${{ inputs.usque_tag }}
+          path: usque-src
+          persist-credentials: false
+
+      - name: Build usque (darwin-arm64)
+        working-directory: usque-src
+        run: |
+          set -euo pipefail
+          git describe --tags
+          test "$(git describe --tags)" = "${{ inputs.usque_tag }}"
+          go vet ./...
+          GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -trimpath \
+            -ldflags "-s -w" -o "$RUNNER_TEMP/helpers/usque" .
+          file "$RUNNER_TEMP/helpers/usque"
+
+      - name: Download CN rule sets (local .srs, no runtime download)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/resources"
+          curl -fsSL -o "$RUNNER_TEMP/resources/geosite-cn.srs" \
+            https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs
+          curl -fsSL -o "$RUNNER_TEMP/resources/geoip-cn.srs" \
+            https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs
+          ls -la "$RUNNER_TEMP/resources"
+
+      - name: Install Flutter (pinned)
+        env:
+          FLUTTER_VERSION: ${{ env.FLUTTER_VERSION }}
+          FLUTTER_COMMIT: ${{ env.FLUTTER_COMMIT }}
+        run: |
+          set -euo pipefail
+          sdk="$RUNNER_TEMP/flutter"
+          git init -q "$sdk"
+          git -C "$sdk" fetch --depth 1 https://github.com/flutter/flutter.git \
+            "refs/tags/$FLUTTER_VERSION:refs/tags/$FLUTTER_VERSION"
+          git -C "$sdk" checkout -q --detach "refs/tags/$FLUTTER_VERSION"
+          test "$(git -C "$sdk" rev-parse HEAD)" = "$FLUTTER_COMMIT"
+          export PATH="$sdk/bin:$PATH"
+          flutter precache --macos
+          flutter --version --machine | jq -e \
+            --arg version "$FLUTTER_VERSION" \
+            --arg revision "$FLUTTER_COMMIT" \
+            '.frameworkVersion == $version and .frameworkRevision == $revision'
+          echo "$sdk/bin" >> "$GITHUB_PATH"
+
+      - name: Prepare Flutter macOS platform files and icons
+        working-directory: b-client/gui
+        run: |
+          set -euo pipefail
+          # 仓库只含业务代码与 Runner 配置，缺 Xcode 工程文件时用
+          # flutter create 在临时目录生成脚手架，再以 ignore-existing
+          # 合并，避免覆盖已有 lib/、pubspec 与 Runner 配置
+          if [ ! -f macos/Runner.xcodeproj/project.pbxproj ]; then
+            scaffold="$RUNNER_TEMP/aetherlink-scaffold"
+            flutter create --platforms=macos --project-name aetherlink \
+              --org com.chen "$scaffold"
+            rsync -a --ignore-existing "$scaffold/" ./
+          fi
+          if [ -f tool/make_icons.sh ]; then
+            bash tool/make_icons.sh "$GITHUB_WORKSPACE/b-client/branding-usquetun-icon3.png"
+          fi
+          flutter pub get
+
+      - name: Build Flutter macOS app (release)
+        working-directory: b-client/gui
+        run: |
+          set -euo pipefail
+          flutter build macos --release
+          ls -la build/macos/Build/Products/Release/
+
+      - name: Assemble AetherLink.app bundle
+        run: |
+          set -euo pipefail
+          app_src="$(find b-client/gui/build/macos/Build/Products/Release \
+            -maxdepth 1 -name '*.app' | head -n 1)"
+          test -n "$app_src"
+          mkdir -p dist
+          cp -R "$app_src" dist/AetherLink.app
+          mkdir -p dist/AetherLink.app/Contents/Helpers
+          cp "$RUNNER_TEMP/helpers/guardian" dist/AetherLink.app/Contents/Helpers/
+          cp "$RUNNER_TEMP/helpers/sing-box" dist/AetherLink.app/Contents/Helpers/
+          cp "$RUNNER_TEMP/helpers/usque" dist/AetherLink.app/Contents/Helpers/
+          cp "$RUNNER_TEMP/resources/geosite-cn.srs" \
+             dist/AetherLink.app/Contents/Resources/
+          cp "$RUNNER_TEMP/resources/geoip-cn.srs" \
+             dist/AetherLink.app/Contents/Resources/
+          chmod +x dist/AetherLink.app/Contents/Helpers/*
+          # adhoc 签名：内含二进制先签，再签整个 .app（无证书的最低限度，
+          # 避免 Apple Silicon 直接 killed；不等于公证）
+          for bin in guardian sing-box usque; do
+            codesign --force --sign - "dist/AetherLink.app/Contents/Helpers/$bin"
+          done
+          codesign --force --deep --sign - dist/AetherLink.app
+          codesign -dv dist/AetherLink.app || true
+          find dist/AetherLink.app -maxdepth 3 -type f | sort
+
+      - name: Validate sing-box config format with real binary
+        run: |
+          set -euo pipefail
+          # 用 guardian 生成的同款配置做格式校验（若仓库带样例则校验样例）
+          if [ -f b-client/gui/tool/sample-sing-box.json ]; then
+            dist/AetherLink.app/Contents/Helpers/sing-box check \
+              -c b-client/gui/tool/sample-sing-box.json
+          else
+            echo "no sample config; skip sing-box check"
+          fi
+
+      - name: Package zip with checksums and manifest
+        run: |
+          set -euo pipefail
+          cd dist
+          {
+            echo "app: AetherLink"
+            echo "sing_box_version: ${{ inputs.sing_box_version }}"
+            echo "usque_tag: ${{ inputs.usque_tag }}"
+            echo "flutter: ${{ env.FLUTTER_VERSION }} ${{ env.FLUTTER_COMMIT }}"
+            echo "go: ${{ env.GO_VERSION }}"
+            echo "runner: $(sw_vers -productVersion) $(uname -m)"
+            echo "signed: adhoc (not notarized, no Apple Developer certificate)"
+            echo "built_utc: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "commit: ${{ github.sha }}"
+          } > BUILD-MANIFEST.txt
+          ditto -c -k --keepParent AetherLink.app AetherLink-macos-arm64.zip
+          shasum -a 256 AetherLink-macos-arm64.zip BUILD-MANIFEST.txt \
+            AetherLink.app/Contents/Helpers/guardian \
+            AetherLink.app/Contents/Helpers/sing-box \
+            AetherLink.app/Contents/Helpers/usque > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          cat BUILD-MANIFEST.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aetherlink-macos-arm64
+          path: |
+            dist/AetherLink-macos-arm64.zip
+            dist/SHA256SUMS.txt
+            dist/BUILD-MANIFEST.txt
+          retention-days: 30
