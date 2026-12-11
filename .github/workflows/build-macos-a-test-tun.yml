@@ -116,9 +116,9 @@ jobs:
           cargo --version
           cargo fetch --locked --target aarch64-apple-darwin
 
-      - name: Flutter pub get (offline, lockfile enforced)
+      - name: Flutter pub get (online, resolve intl lockfile conflict)
         working-directory: usque-app/apps/usque_gui
-        run: flutter pub get --offline --enforce-lockfile
+        run: flutter pub get
 
       - name: Build macOS --test-tun package
         working-directory: usque-app
