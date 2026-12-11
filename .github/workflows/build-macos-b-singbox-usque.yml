@@ -1,0 +1,173 @@
+# B 路线：sing-box v1.14.8 官方 darwin-arm64 包 + usque v4.2.1 原生编译
+# （macOS arm64 测试包，云端编译）
+#
+# 用途：Phase 2 裁决实验 B 路线。拓扑 TUN（sing-box）→ 本地 SOCKS5/HTTP
+# （usque）。本 workflow 不做 sing-box 源码编译（那会引入 GPL 源码构建的
+# 额外复杂度），而是下载 sing-box 上游官方发布包并以官方 checksum 文件校验；
+# usque 则从源码在 macOS Runner 上原生编译（Go 1.26.3）。
+#
+# 触发方式：仅手动触发（workflow_dispatch），不在 push/PR 上自动跑。
+# Runner：macos-15（Apple Silicon arm64）。
+# 签名：无 Apple Developer 证书，全部产物未签名/未公证，附 SHA256。
+# 产物：Actions Artifacts，保留 30 天。ZIP 内含 sing-box 二进制、usque
+#   二进制、两份测试配置（configs/，账号类字段仍为占位符，须在测试机上替换）。
+#
+# 注意：本文件从未在 GitHub Actions macOS Runner 上实际跑通过。
+# 第一次跑通前，不得声称已编译成功。sing-box darwin-arm64 的 SHA256 以
+# 本次运行中下载的官方 checksum 文件为准；plan 里引用的第三方聚合页数值
+# 仅作交叉对照，不得作为校验依据。
+
+name: Build macOS B — sing-box + usque
+
+on:
+  workflow_dispatch:
+    inputs:
+      sing_box_version:
+        description: "sing-box 版本（默认 1.14.8 稳定版，勿改 alpha）"
+        type: string
+        default: "1.14.8"
+        required: true
+      usque_tag:
+        description: "usque Go 核心标签（默认 v4.2.1）"
+        type: string
+        default: "v4.2.1"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-macos-b-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GO_VERSION: "1.26.3"
+
+jobs:
+  build-macos-b:
+    name: macOS arm64 (sing-box ${{ inputs.sing_box_version }} + usque ${{ inputs.usque_tag }})
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: Record runner identity
+        run: |
+          set -euo pipefail
+          sw_vers
+          uname -m
+          test "$(uname -m)" = "arm64"
+
+      - name: Checkout this skeleton repo (for configs/)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download sing-box official darwin-arm64 release + checksum file
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SING_BOX_VERSION: ${{ inputs.sing_box_version }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/sing-box"
+          cd "$RUNNER_TEMP/sing-box"
+          # 列出该版本官方 Release 的全部资产名，避免硬编码 checksum 文件名
+          gh release view "v$SING_BOX_VERSION" --repo SagerNet/sing-box \
+            --json assets --jq '.assets[].name' | tee assets.txt
+          asset="sing-box-$SING_BOX_VERSION-darwin-arm64.tar.gz"
+          grep -Fxq "$asset" assets.txt
+          checksum_file="$(grep -i -E 'checksum|sha256' assets.txt | head -n 1)"
+          test -n "$checksum_file"
+          echo "asset=$asset checksum_file=$checksum_file"
+          gh release download "v$SING_BOX_VERSION" --repo SagerNet/sing-box \
+            --pattern "$asset" --pattern "$checksum_file"
+          # 以官方 checksum 文件为准校验（不是第三方聚合页的数值）
+          grep -F "$asset" "$checksum_file" | shasum -a 256 -c -
+          echo "sing-box official checksum verification passed"
+          tar xzf "$asset"
+          ./sing-box version
+          cp "$checksum_file" "$GITHUB_WORKSPACE/sing-box-checksum-official.txt"
+
+      - name: Checkout usque at pinned tag
+        uses: actions/checkout@v4
+        with:
+          repository: Diniboy1123/usque
+          ref: ${{ inputs.usque_tag }}
+          path: usque
+          persist-credentials: false
+
+      - name: Verify usque pinned tag
+        working-directory: usque
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          git describe --tags
+          test "$(git describe --tags)" = "${{ inputs.usque_tag }}"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Go vet and build usque for darwin/arm64
+        working-directory: usque
+        env:
+          CGO_ENABLED: "0"
+          GOOS: darwin
+          GOARCH: arm64
+        run: |
+          set -euo pipefail
+          go version
+          go vet ./...
+          go build -trimpath -ldflags "-s -w" -o "$RUNNER_TEMP/usque-darwin-arm64" .
+          file "$RUNNER_TEMP/usque-darwin-arm64"
+          "$RUNNER_TEMP/usque-darwin-arm64" --help 2>&1 | head -n 20 || true
+
+      - name: Validate B-route configs with the real sing-box binary
+        run: |
+          set -euo pipefail
+          # 注意：sing-box check 只做格式/字段校验，不建立 MASQUE 连接，
+          # 也不下载远程规则集之外的网络资源；TUN 接管仍须在真机上验证。
+          "$RUNNER_TEMP/sing-box/sing-box" check -c "$GITHUB_WORKSPACE/configs/sing-box-route-b.json"
+          python3 -c "import json; json.load(open('$GITHUB_WORKSPACE/configs/usque-route-b-config.json')); print('usque config json ok')"
+
+      - name: Package B-route test bundle and generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bundle"
+          cp "$RUNNER_TEMP/sing-box/sing-box" "$RUNNER_TEMP/bundle/sing-box"
+          cp "$RUNNER_TEMP/usque-darwin-arm64" "$RUNNER_TEMP/bundle/usque"
+          cp "$GITHUB_WORKSPACE/configs/sing-box-route-b.json" "$RUNNER_TEMP/bundle/"
+          cp "$GITHUB_WORKSPACE/configs/usque-route-b-config.json" "$RUNNER_TEMP/bundle/"
+          cp "$GITHUB_WORKSPACE/sing-box-checksum-official.txt" "$RUNNER_TEMP/bundle/"
+          {
+            echo "route: B (sing-box + usque)"
+            echo "sing-box version: ${{ inputs.sing_box_version }}"
+            echo "sing-box asset: sing-box-${{ inputs.sing_box_version }}-darwin-arm64.tar.gz"
+            echo "sing-box checksum file: $(cat "$GITHUB_WORKSPACE/sing-box-checksum-official.txt" | head -n 1)"
+            echo "usque tag: ${{ inputs.usque_tag }}"
+            echo "usque commit: $(git -C "$GITHUB_WORKSPACE/usque" rev-parse HEAD)"
+            echo "go: ${{ env.GO_VERSION }}"
+            echo "runner: $(sw_vers -productVersion) $(uname -m)"
+            echo "signed: false (unsigned / unnotarized)"
+            echo "built_at_utc: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "note: account fields in configs are placeholders; fill them on the test Mac."
+          } > "$RUNNER_TEMP/bundle/BUILD-MANIFEST.txt"
+          cat "$RUNNER_TEMP/bundle/BUILD-MANIFEST.txt"
+          cd "$RUNNER_TEMP/bundle"
+          shasum -a 256 sing-box usque sing-box-route-b.json usque-route-b-config.json > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          ditto -c -k --sequesterRsrc --keepParent "$RUNNER_TEMP/bundle" \
+            "$RUNNER_TEMP/usque-route-b-macos-arm64.zip"
+          shasum -a 256 "$RUNNER_TEMP/usque-route-b-macos-arm64.zip" \
+            > "$RUNNER_TEMP/usque-route-b-macos-arm64.zip.sha256"
+
+      - name: Upload B-route bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: usque-b-singbox-usque-macos-arm64-${{ inputs.usque_tag }}
+          path: |
+            ${{ runner.temp }}/usque-route-b-macos-arm64.zip
+            ${{ runner.temp }}/usque-route-b-macos-arm64.zip.sha256
+            ${{ runner.temp }}/bundle/SHA256SUMS.txt
+            ${{ runner.temp }}/bundle/BUILD-MANIFEST.txt
+          if-no-files-found: error
+          retention-days: 30
