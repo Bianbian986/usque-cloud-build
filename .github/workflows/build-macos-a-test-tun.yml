@@ -135,31 +135,34 @@ jobs:
           echo "APP=$app"
           python3 tool/macos_package.py inspect --arch arm64 --app "$app"
 
-      - name: Sign app and DMG (only when signing secrets exist)
-        if: ${{ secrets.MACOS_SIGNING_P12_BASE64 != '' && secrets.MACOS_SIGNING_P12_PASSWORD != '' }}
+      - name: Sign app and DMG if signing secrets exist, else note unsigned
         working-directory: usque-app
         env:
           MACOS_SIGNING_P12_BASE64: ${{ secrets.MACOS_SIGNING_P12_BASE64 }}
           MACOS_SIGNING_P12_PASSWORD: ${{ secrets.MACOS_SIGNING_P12_PASSWORD }}
         run: |
-          echo "::warning::Signing secrets present — running upstream sign script. This path is untested without a real Developer ID certificate."
-          bash tool/sign_macos_release.sh arm64 "${{ inputs.usque_app_tag }}" release
-
-      - name: Note unsigned build (no signing secrets)
-        if: ${{ secrets.MACOS_SIGNING_P12_BASE64 == '' || secrets.MACOS_SIGNING_P12_PASSWORD == '' }}
-        run: |
-          echo "No macOS signing secrets configured. Build is UNSIGNED / UNNOTARIZED."
-          echo "Gatekeeper will block it on the test Mac; allow via System Settings > Privacy & Security > Open Anyway."
-          echo "SHA256 will be published alongside the artifact. Never claim this build is signed."
+          set -euo pipefail
+          if [ -n "${MACOS_SIGNING_P12_BASE64:-}" ] && [ -n "${MACOS_SIGNING_P12_PASSWORD:-}" ]; then
+            echo "::warning::Signing secrets present — running upstream sign script. This path is untested without a real Developer ID certificate."
+            bash tool/sign_macos_release.sh arm64 "${{ inputs.usque_app_tag }}" release
+          else
+            echo "No macOS signing secrets configured. Build is UNSIGNED / UNNOTARIZED."
+            echo "Gatekeeper will block it on the test Mac; allow via System Settings > Privacy & Security > Open Anyway."
+            echo "SHA256 will be published alongside the artifact. Never claim this build is signed."
+          fi
 
       - name: Generate SHA256SUMS and build manifest
         working-directory: usque-app
+        env:
+          MACOS_SIGNING_P12_BASE64: ${{ secrets.MACOS_SIGNING_P12_BASE64 }}
+          MACOS_SIGNING_P12_PASSWORD: ${{ secrets.MACOS_SIGNING_P12_PASSWORD }}
         run: |
           set -euo pipefail
           out="build/macos-tun-test/arm64"
           cd "$out"
           shasum -a 256 ./*.dmg ./*.manifest.json > SHA256SUMS.txt || shasum -a 256 ./*.dmg > SHA256SUMS.txt
           cat SHA256SUMS.txt
+          if [ -n "${MACOS_SIGNING_P12_BASE64:-}" ] && [ -n "${MACOS_SIGNING_P12_PASSWORD:-}" ]; then signed=true; else signed=false; fi
           {
             echo "route: A (usque-app --test-tun)"
             echo "usque-app tag: ${{ inputs.usque_app_tag }}"
@@ -167,7 +170,7 @@ jobs:
             echo "runner: $(sw_vers -productVersion) $(uname -m)"
             echo "flutter: ${{ env.FLUTTER_VERSION }} ${{ env.FLUTTER_COMMIT }}"
             echo "rust: ${{ env.RUST_TOOLCHAIN }}"
-            echo "signed: ${{ secrets.MACOS_SIGNING_P12_BASE64 != '' && secrets.MACOS_SIGNING_P12_PASSWORD != '' }}"
+            echo "signed: $signed"
             echo "built_at_utc: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
           } > BUILD-MANIFEST.txt
           cat BUILD-MANIFEST.txt
