@@ -121,37 +121,14 @@ jobs:
           grep -n 'IDENTIFIER = ' usque-app/tool/macos_package.py
           grep -n 'usquetun-v' usque-app/tool/macos_package.py
           grep -n 'UsqueTUN.app' usque-app/tool/macos_package.py | head -5
-          # 3. 图标：现场由原图标生成青色底 + TUN 角标（不依赖额外上传文件）
-          python3 -m pip install -q pillow
-          python3 - <<'PY'
-          from PIL import Image, ImageDraw, ImageFont
-          from pathlib import Path
-          d = Path('usque-app/apps/usque_gui/macos/Runner/Assets.xcassets/AppIcon.appiconset')
-          im = Image.open(d / 'app_icon_1024.png').convert('RGBA')
-          px = im.load()
-          w, h = im.size
-          for y in range(h):
-              for x in range(w):
-                  r, g, b, a = px[x, y]
-                  if a > 10 and r > 120 and 50 < g < 180 and b < 90:
-                      px[x, y] = (14, 124, 122, a)
-          draw = ImageDraw.Draw(im)
-          try:
-              font = ImageFont.truetype('/System/Library/Fonts/Helvetica.ttc', 150)
-          except Exception:
-              font = ImageFont.load_default()
-          text = 'TUN'
-          bbox = draw.textbbox((0, 0), text, font=font)
-          tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-          padx, pady = 70, 35
-          x0, y0 = (w - tw) // 2 - padx, 800
-          x1, y1 = (w + tw) // 2 + padx, y0 + th + 2 * pady
-          draw.rounded_rectangle([x0, y0, x1, y1], radius=60, fill=(10, 42, 52, 255))
-          draw.text(((w - tw) // 2 - bbox[0], y0 + pady - bbox[1]), text, font=font, fill=(255, 255, 255, 255))
-          for size in (1024, 512, 256, 128, 64, 32, 16):
-              im.resize((size, size), Image.LANCZOS).save(d / f'app_icon_{size}.png')
-          print('Icon rebranded: teal + TUN badge')
-          PY
+          # 3. 图标：用 Chen 选定的 3 号「极简隧道」图标（branding-usquetun-icon3.png，
+          #    骨架仓库根目录），用 sips 生成各尺寸，覆盖原 AppIcon
+          test -f branding-usquetun-icon3.png
+          for size in 1024 512 256 128 64 32 16; do
+            sips -z "$size" "$size" branding-usquetun-icon3.png \
+              --out "usque-app/apps/usque_gui/macos/Runner/Assets.xcassets/AppIcon.appiconset/app_icon_${size}.png"
+          done
+          echo "Icon replaced with option 3 (minimal tunnel)"
           echo "Rename done: UsqueTUN / io.github.georgexie2333.usque.tuntest"
 
       - name: Install Flutter (pinned commit, as upstream build script)
