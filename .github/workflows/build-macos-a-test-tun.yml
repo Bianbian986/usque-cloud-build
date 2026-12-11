@@ -114,6 +114,7 @@ jobs:
           s = s.replace('return f"usque-v{version}-macos-{architecture}{suffix}.dmg"',
                         'return f"usquetun-v{version}-macos-{architecture}{suffix}.dmg"')
           s = s.replace('Usque.app', 'UsqueTUN.app')
+          s = s.replace('"MacOS/Usque"', '"MacOS/UsqueTUN"')  # 改名后主可执行文件也叫 UsqueTUN
           s = s.replace('Usque Development', 'UsqueTUN Development')
           s = s.replace('Usque macOS development build', 'UsqueTUN macOS development build')
           p.write_text(s)
