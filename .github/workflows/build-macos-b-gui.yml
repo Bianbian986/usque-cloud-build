@@ -228,6 +228,8 @@ jobs:
             echo "no sample config; skip sing-box check"
           fi
 
+      - name: Sign AetherLink.app with CI signing script
+        run: bash b-client/gui/tool/ci_sign_macos.sh dist/AetherLink.app
       - name: Package zip with checksums and manifest
         run: |
           set -euo pipefail
