@@ -242,6 +242,7 @@ jobs:
             echo "app: AetherLink"
             echo "version: $version"
             echo "diagnostic: gemini outbound metadata only"
+            echo "upgrade: staged verified executable replacement"
             echo "sing_box_version: ${{ inputs.sing_box_version || '1.14.8' }}"
             echo "usque_tag: ${{ inputs.usque_tag || 'v4.2.1' }}"
             echo "flutter: ${{ env.FLUTTER_VERSION }} ${{ env.FLUTTER_COMMIT }}"
