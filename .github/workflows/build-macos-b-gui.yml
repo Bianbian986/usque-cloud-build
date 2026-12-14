@@ -20,7 +20,7 @@ name: Build macOS B GUI — AetherLink
 
 on:
   push:
-    branches: ['test/gemini-smart-routing']
+    branches: ['fix/gemini-desktop-tunnel']
     paths: ['.github/workflows/build-macos-b-gui.yml']
   workflow_dispatch:
     inputs:
