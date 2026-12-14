@@ -242,6 +242,7 @@ jobs:
             echo "app: AetherLink"
             echo "version: $version"
             echo "diagnostic: Gemini app and browser outbound categories; no browsing data"
+            echo "experiment: smart client DNS via tunnel; traffic rules unchanged"
             echo "upgrade: staged verified executable replacement"
             echo "recovery: retry transient route lookup timeout; retain safety checks"
             echo "sing_box_version: ${{ inputs.sing_box_version || '1.14.8' }}"
