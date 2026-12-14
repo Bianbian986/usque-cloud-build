@@ -235,9 +235,12 @@ jobs:
       - name: Package zip with checksums and manifest
         run: |
           set -euo pipefail
+          version="$(awk '/^version: / {print $2}' b-client/gui/pubspec.yaml)"
+          test -n "$version"
           cd dist
           {
             echo "app: AetherLink"
+            echo "version: $version"
             echo "sing_box_version: ${{ inputs.sing_box_version || '1.14.8' }}"
             echo "usque_tag: ${{ inputs.usque_tag || 'v4.2.1' }}"
             echo "flutter: ${{ env.FLUTTER_VERSION }} ${{ env.FLUTTER_COMMIT }}"
