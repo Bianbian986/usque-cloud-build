@@ -17,6 +17,7 @@
 # 不得声称已编译成功。
 
 name: Build macOS B GUI — AetherLink
+run-name: AetherLink 0.4.13 startup validation
 
 on:
   push:
