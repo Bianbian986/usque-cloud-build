@@ -186,9 +186,9 @@ jobs:
           fi
           flutter pub get
 
-      - name: Test custom split routing editor
+      - name: Test routing editor and entry verification
         working-directory: b-client/gui
-        run: flutter test --no-pub test/custom_split_test.dart
+        run: flutter test --no-pub test/custom_split_test.dart test/entry_test.dart test/probe_test.dart
 
       - name: Build Flutter macOS app (release)
         working-directory: b-client/gui
@@ -246,7 +246,7 @@ jobs:
             echo "app: AetherLink"
             echo "version: $version"
             echo "diagnostic: Gemini app and browser outbound categories; no browsing data"
-            echo "routing: optional custom smart rules; built-in protections and DNS preserved"
+            echo "entry: manual public hostname and credential-profile validation; no routing changes"
             echo "upgrade: staged verified executable replacement"
             echo "recovery: retry transient route lookup timeout; retain safety checks"
             echo "sing_box_version: ${{ inputs.sing_box_version || '1.14.8' }}"
