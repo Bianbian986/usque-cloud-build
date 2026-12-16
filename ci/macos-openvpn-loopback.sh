@@ -87,7 +87,6 @@ sudo -n "$ovpn" --config "$d/server.ovpn" --writepid "$d/server.pid" > server.lo
 server_job=$!
 for _ in $(seq 1 100); do
   if grep -q 'Initialization Sequence Completed' server.log; then break; fi
-  kill -0 "$server_job" || break
   sleep .2
 done
 grep -q 'Initialization Sequence Completed' server.log
@@ -95,7 +94,6 @@ cat "$d/client.ovpn" | sudo -n "$ovpn" --config /dev/stdin --writepid "$d/client
 client_job=$!
 for _ in $(seq 1 100); do
   if grep -q 'Initialization Sequence Completed' client.log; then break; fi
-  kill -0 "$client_job" || break
   sleep .2
 done
 grep -q 'Initialization Sequence Completed' client.log
