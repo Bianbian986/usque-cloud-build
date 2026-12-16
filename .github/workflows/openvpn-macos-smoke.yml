@@ -2,7 +2,7 @@ name: OpenVPN macOS smoke
 on:
   push:
     branches: [dev/openvpn-standalone-exit]
-    paths: ['.github/workflows/openvpn-macos-smoke.yml', 'aetherlink-source.zip', 'ci/macos-utun-smoke.c']
+    paths: ['.github/workflows/openvpn-macos-smoke.yml', 'aetherlink-source.zip', 'ci/macos-utun-smoke.c', 'ci/macos-openvpn-loopback.sh']
 permissions:
   contents: read
 concurrency:
@@ -35,3 +35,10 @@ jobs:
           cd b-client/guardian
           go test ./...
           go test -race ./internal/chain
+      - name: Exercise OpenVPN between local peers on the temporary Mac
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          set -euo pipefail
+          brew list --versions openvpn >/dev/null || brew install openvpn
+          /bin/bash ci/macos-openvpn-loopback.sh "$(brew --prefix openvpn)/sbin/openvpn"
