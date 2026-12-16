@@ -9,7 +9,18 @@ openssl="$(brew --prefix openssl@3)/bin/openssl"
 test -x "$openssl"
 umask 077
 d="$(mktemp -d "$RUNNER_TEMP/openvpn-loopback.XXXXXX")"
+probe_ip=198.18.142.17
+probe_route_installed=0
+capture_pid=
 cleanup() {
+  if test -n "$capture_pid"; then
+    sudo -n /bin/kill -TERM "$capture_pid" 2>/dev/null || true
+    capture_pid=
+  fi
+  if test "$probe_route_installed" = 1; then
+    sudo -n /sbin/route -n delete -inet -host "$probe_ip" -interface "$client_tun" >/dev/null 2>&1 || true
+    probe_route_installed=0
+  fi
   for side in client server; do
     if test -s "$d/$side.pid"; then
       pid="$(sudo -n /bin/cat "$d/$side.pid" 2>/dev/null || true)"
@@ -101,6 +112,44 @@ client_tun="$(sed -nE 's/.*Opened utun device (utun[0-9]+).*/\1/p' client.log | 
 test -n "$client_tun"
 /sbin/ifconfig "$client_tun" >/dev/null
 test "$route_before" = "$(route_identity)"
+# Install only a synthetic /32 on this ephemeral runner, never a default route.
+# Observe the ICMP request on the peer's utun, not on the sender, so a green
+# test proves payload forwarding and not merely an installed route.
+server_tun="$(sed -nE 's/.*Opened utun device (utun[0-9]+).*/\1/p' server.log | tail -1)"
+[[ "$server_tun" =~ ^utun[0-9]+$ && "$client_tun" =~ ^utun[0-9]+$ ]]
+test "$server_tun" != "$client_tun"
+route_probe() { /sbin/route -n get -inet "$probe_ip" 2>/dev/null | awk '/gateway:|interface:/{print $2}'; }
+probe_before="$(route_probe)"
+sudo -n /sbin/ifconfig "$client_tun" inet 10.247.142.2 10.247.142.253 netmask 255.255.255.255 up
+sudo -n /sbin/ifconfig "$server_tun" inet 10.247.142.1 10.247.142.254 netmask 255.255.255.255 up
+sudo -n /sbin/route -n add -inet -host "$probe_ip" -interface "$client_tun"
+probe_route_installed=1
+test "$(/sbin/route -n get -inet "$probe_ip" | awk '/interface:/{print $2}')" = "$client_tun"
+# Capture only the CI fixture packet and stop after one match.
+sudo -n /bin/sh -c 'echo "$$" > "$1"; exec /usr/sbin/tcpdump -n -i "$2" -c 1 -l "icmp and src host 10.247.142.2 and dst host $3"' \
+  sh "$d/capture.pid" "$server_tun" "$probe_ip" > payload.log 2>&1 &
+capture_job=$!
+for _ in $(seq 1 25); do
+  if test -s "$d/capture.pid" && grep -q 'listening on' payload.log; then break; fi
+  sleep .2
+done
+if test -s "$d/capture.pid"; then
+  pid="$(sudo -n /bin/cat "$d/capture.pid")"
+  if [[ "$pid" =~ ^[0-9]+$ ]]; then capture_pid="$pid"; fi
+fi
+test -n "$capture_pid"
+grep -q 'listening on' payload.log
+/sbin/ping -S 10.247.142.2 -c 1 -t 2 "$probe_ip" >/dev/null 2>&1 || true
+for _ in $(seq 1 20); do
+  if grep -q 'ICMP echo request' payload.log; then break; fi
+  sleep .1
+done
+grep 'ICMP echo request' payload.log
+wait "$capture_job"
+capture_pid=
+sudo -n /sbin/route -n delete -inet -host "$probe_ip" -interface "$client_tun"
+probe_route_installed=0
+test "$probe_before" = "$(route_probe)"
 cleanup
 wait "$client_job" || true
 wait "$server_job" || true
@@ -110,4 +159,4 @@ for _ in $(seq 1 50); do
 done
 if /sbin/ifconfig "$client_tun" >/dev/null 2>&1; then exit 1; fi
 test "$route_before" = "$(route_identity)"
-echo "OpenVPN TLS handshake over loopback, stdin config, and utun cleanup succeeded. Default route unchanged."
+echo "OpenVPN forwarded a fixture packet across both utun interfaces, removed its test route, and closed the tunnel. Default route unchanged."
