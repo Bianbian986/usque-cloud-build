@@ -37,7 +37,13 @@ finish() {
   rm -rf "$d"
 }
 trap finish EXIT
+src="$(cd "$(dirname "$0")" && pwd)"
 cd "$d"
+xcrun clang -Wall -Wextra -Werror "$src/macos-openvpn-utun-owner.c" -o "$d/utun-owner"
+if sudo -n "$d/utun-owner" "$$"; then
+  echo "Found an unexpected utun on the test shell"
+  exit 1
+fi
 route_identity() { /sbin/route -n get -inet default | awk '/gateway:|interface:/{print $2}'; }
 route_before="$(route_identity)"
 test -n "$route_before"
@@ -108,14 +114,17 @@ for _ in $(seq 1 100); do
   sleep .2
 done
 grep -q 'Initialization Sequence Completed' client.log
-client_tun="$(sed -nE 's/.*Opened utun device (utun[0-9]+).*/\1/p' client.log | tail -1)"
-test -n "$client_tun"
+client_pid="$(sudo -n /bin/cat "$d/client.pid")"
+server_pid="$(sudo -n /bin/cat "$d/server.pid")"
+client_tun="$(sudo -n "$d/utun-owner" "$client_pid")"
+server_tun="$(sudo -n "$d/utun-owner" "$server_pid")"
+test "$client_tun" = "$(sed -nE 's/.*Opened utun device (utun[0-9]+).*/\1/p' client.log | tail -1)"
+test "$server_tun" = "$(sed -nE 's/.*Opened utun device (utun[0-9]+).*/\1/p' server.log | tail -1)"
 /sbin/ifconfig "$client_tun" >/dev/null
 test "$route_before" = "$(route_identity)"
 # Install only a synthetic /32 on this ephemeral runner, never a default route.
 # Observe the ICMP request on the peer's utun, not on the sender, so a green
 # test proves payload forwarding and not merely an installed route.
-server_tun="$(sed -nE 's/.*Opened utun device (utun[0-9]+).*/\1/p' server.log | tail -1)"
 [[ "$server_tun" =~ ^utun[0-9]+$ && "$client_tun" =~ ^utun[0-9]+$ ]]
 test "$server_tun" != "$client_tun"
 route_probe() { /sbin/route -n get -inet "$probe_ip" 2>/dev/null | awk '/gateway:|interface:/{print $2}'; }
@@ -153,10 +162,14 @@ test "$probe_before" = "$(route_probe)"
 cleanup
 wait "$client_job" || true
 wait "$server_job" || true
+if sudo -n "$d/utun-owner" "$client_pid" || sudo -n "$d/utun-owner" "$server_pid"; then
+  echo "A closed OpenVPN fixture process still appears to own a utun"
+  exit 1
+fi
 for _ in $(seq 1 50); do
   if ! /sbin/ifconfig "$client_tun" >/dev/null 2>&1; then break; fi
   sleep .1
 done
 if /sbin/ifconfig "$client_tun" >/dev/null 2>&1; then exit 1; fi
 test "$route_before" = "$(route_identity)"
-echo "OpenVPN forwarded a fixture packet across both utun interfaces, removed its test route, and closed the tunnel. Default route unchanged."
+echo "OpenVPN forwarded a fixture packet across both kernel-attested utun interfaces, removed its test route, and closed the tunnel. Default route unchanged."
