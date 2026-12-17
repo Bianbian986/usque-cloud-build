@@ -17,7 +17,7 @@
 # 不得声称已编译成功。
 
 name: Build macOS B GUI — AetherLink
-run-name: AetherLink Apple Silicon — OpenVPN development preview
+run-name: AetherLink Apple Silicon — OpenVPN development preview after Flutter build fix
 
 on:
   push:
