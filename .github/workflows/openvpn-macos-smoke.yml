@@ -44,6 +44,7 @@ jobs:
           set -euo pipefail
           brew list --versions openssl@3 >/dev/null || brew install openssl@3
           /bin/bash ci/macos-openvpn-loopback.sh "$RUNNER_TEMP/aether-openvpn/openvpn"
+          /bin/bash ci/macos-openvpn-loopback.sh "$RUNNER_TEMP/aether-openvpn/openvpn" vpngate
   gui-import:
     name: Test OpenVPN file import and GUI
     runs-on: macos-15

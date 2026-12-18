@@ -3,6 +3,12 @@ set -euo pipefail
 test "$(uname -s)" = Darwin
 test "$GITHUB_ACTIONS" = true
 ovpn="$1"
+mode="${2:-modern}"
+case "$mode" in
+  modern) cipher=AES-128-GCM; auth=SHA256;;
+  vpngate) cipher=AES-128-CBC; auth=SHA1;;
+  *) exit 2;;
+esac
 test -x "$ovpn"
 sudo -n true
 openssl="$(brew --prefix openssl@3)/bin/openssl"
@@ -90,8 +96,6 @@ server 10.247.142.0 255.255.255.0
 dh none
 remote-cert-tls client
 verify-x509-name client name
-data-ciphers AES-128-GCM
-auth SHA256
 CONF
 cat >> client.ovpn <<'CONF'
 client
@@ -99,13 +103,16 @@ nobind
 remote 127.0.0.1 34587
 remote-cert-tls server
 verify-x509-name server name
-data-ciphers AES-128-GCM
-auth SHA256
 connect-retry 1 1
 connect-retry-max 3
 CONF
 "$ovpn" --genkey secret "$d/tls-auth.key"
 for role in server client; do
+  printf 'data-ciphers %s\nauth %s\n' "$cipher" "$auth" >> "$role.ovpn"
+  if test "$mode" = vpngate; then
+    printf 'data-ciphers-fallback AES-128-CBC\n' >> "$role.ovpn"
+    continue
+  fi
   direction=0; if test "$role" = client; then direction=1; fi
   { printf 'key-direction %s\n<tls-auth>\n' "$direction"; cat "$d/tls-auth.key"; printf '</tls-auth>\n'; } >> "$role.ovpn"
 done
@@ -123,7 +130,8 @@ for _ in $(seq 1 100); do
   sleep .2
 done
 grep -q 'Initialization Sequence Completed' client.log
-grep -q "Data Channel: cipher 'AES-128-GCM'" client.log
+grep -Fq "Data Channel: cipher '$cipher'" client.log
+echo "Verified negotiated cipher: $cipher"
 client_pid="$(sudo -n /bin/cat "$d/client.pid")"
 server_pid="$(sudo -n /bin/cat "$d/server.pid")"
 client_tun="$(sudo -n "$d/utun-owner" "$client_pid")"
