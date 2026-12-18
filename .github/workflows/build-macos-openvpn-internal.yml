@@ -1,0 +1,264 @@
+# Internal Apple Silicon packaging verification. Not a release.
+name: Build AetherLink OpenVPN internal candidate
+run-name: AetherLink Apple Silicon with bundled OpenVPN (internal)
+
+on:
+  push:
+    branches: ['dev/openvpn-standalone-exit']
+    paths: ['.github/workflows/build-macos-openvpn-internal.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: openvpn-package-internal-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  ARCH: arm64
+  FLUTTER_VERSION: "3.44.7"
+  FLUTTER_COMMIT: 84fc5cbb223bc12f83d65b647ff8a56caf779ffd
+  GO_VERSION: "1.26.3"
+  # sing-box v1.14.8 darwin-arm64 二进制 SHA256（本地已核对的官方包内
+  # 二进制哈希；版本变更时必须同步更新并重新核对官方发布）
+  SING_BOX_BINARY_SHA256: "f74f8161e8f6c690df4dbd1e159d777eb0df58ce8a8bbe3a9ec87ab302343d92"
+
+jobs:
+  build-macos-b-gui:
+    name: macOS arm64 AetherLink
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - name: Record runner identity
+        run: |
+          set -euo pipefail
+          sw_vers
+          uname -m
+          test "$(uname -m)" = "arm64"
+          xcodebuild -version
+
+      - name: Checkout this repo
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Unpack AetherLink source
+        run: |
+          set -euo pipefail
+          # 源码以 aetherlink-source.zip 形式存放在仓库根目录
+          # （网页上传无法保留目录结构，避免几十次密集提交）
+          unzip -q aetherlink-source.zip
+          test -f b-client/guardian/go.mod
+          test -f b-client/gui/pubspec.yaml
+          test -f b-client/branding-usquetun-icon3.png
+          ls b-client
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Build, sign and test the bundled OpenVPN runtime
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          set -euo pipefail
+          target="$RUNNER_TEMP/aether-openvpn"
+          /bin/bash ci/build-macos-openvpn-runtime.sh "$target"
+          brew list --versions openssl@3 >/dev/null || brew install openssl@3
+          /bin/bash ci/macos-openvpn-loopback.sh "$target/openvpn"
+          codesign --force --options runtime --timestamp=none --sign - "$target/openvpn"
+          codesign --verify --strict "$target/openvpn"
+          digest="$(shasum -a 256 "$target/openvpn" | awk '{print $1}')"
+          [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+          printf 'AETHERLINK_OPENVPN_EXPECTED_SHA256=%s\n' "$digest" >> "$GITHUB_ENV"
+
+      - name: Test and build guardian (darwin-arm64)
+        working-directory: b-client/guardian
+        run: |
+          set -euo pipefail
+          go version
+          go vet ./...
+          go test ./...
+          mkdir -p "$RUNNER_TEMP/helpers"
+          GOOS=darwin GOARCH=arm64 CGO_ENABLED=1 go build -trimpath \
+            -ldflags "-s -w -X main.openVPNRuntimeSHA256=$AETHERLINK_OPENVPN_EXPECTED_SHA256" -o "$RUNNER_TEMP/helpers/guardian" ./cmd/guardian
+          file "$RUNNER_TEMP/helpers/guardian"
+
+      - name: Download sing-box official darwin-arm64 and verify
+        env:
+          SING_BOX_VERSION: 1.14.8
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/sing-box"
+          cd "$RUNNER_TEMP/sing-box"
+          asset="sing-box-$SING_BOX_VERSION-darwin-arm64.tar.gz"
+          gh release download "v$SING_BOX_VERSION" --repo SagerNet/sing-box \
+            --pattern "$asset" --clobber
+          tar -xzf "$asset"
+          # 官方包内目录名带版本号，定位二进制
+          bin="$(find . -type f -name sing-box | head -n 1)"
+          test -n "$bin"
+          cp "$bin" "$RUNNER_TEMP/helpers/sing-box"
+          chmod +x "$RUNNER_TEMP/helpers/sing-box"
+          echo "$SING_BOX_BINARY_SHA256  $RUNNER_TEMP/helpers/sing-box" \
+            | shasum -a 256 -c -
+          "$RUNNER_TEMP/helpers/sing-box" version
+
+      - name: Checkout usque at pinned tag
+        uses: actions/checkout@v4
+        with:
+          repository: Diniboy1123/usque
+          ref: v4.2.1
+          path: usque-src
+          persist-credentials: false
+
+      - name: Build usque (darwin-arm64)
+        working-directory: usque-src
+        run: |
+          set -euo pipefail
+          git describe --tags
+          test "$(git describe --tags)" = "v4.2.1"
+          go vet ./...
+          GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -trimpath \
+            -ldflags "-s -w" -o "$RUNNER_TEMP/helpers/usque" .
+          file "$RUNNER_TEMP/helpers/usque"
+
+      - name: Download CN rule sets (local .srs, no runtime download)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/resources"
+          curl -fsSL -o "$RUNNER_TEMP/resources/geosite-cn.srs" \
+            https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs
+          curl -fsSL -o "$RUNNER_TEMP/resources/geoip-cn.srs" \
+            https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs
+          ls -la "$RUNNER_TEMP/resources"
+
+      - name: Install Flutter (pinned)
+        env:
+          FLUTTER_VERSION: ${{ env.FLUTTER_VERSION }}
+          FLUTTER_COMMIT: ${{ env.FLUTTER_COMMIT }}
+        run: |
+          set -euo pipefail
+          sdk="$RUNNER_TEMP/flutter"
+          git init -q "$sdk"
+          git -C "$sdk" fetch --depth 1 https://github.com/flutter/flutter.git \
+            "refs/tags/$FLUTTER_VERSION:refs/tags/$FLUTTER_VERSION"
+          git -C "$sdk" checkout -q --detach "refs/tags/$FLUTTER_VERSION"
+          test "$(git -C "$sdk" rev-parse HEAD)" = "$FLUTTER_COMMIT"
+          export PATH="$sdk/bin:$PATH"
+          flutter precache --macos
+          flutter --version --machine | jq -e \
+            --arg version "$FLUTTER_VERSION" \
+            --arg revision "$FLUTTER_COMMIT" \
+            '.frameworkVersion == $version and .frameworkRevision == $revision'
+          echo "$sdk/bin" >> "$GITHUB_PATH"
+
+      - name: Prepare Flutter macOS platform files and icons
+        working-directory: b-client/gui
+        run: |
+          set -euo pipefail
+          # 仓库只含业务代码与 Runner 配置，缺 Xcode 工程文件时用
+          # flutter create 在临时目录生成脚手架，再以 ignore-existing
+          # 合并，避免覆盖已有 lib/、pubspec 与 Runner 配置
+          if [ ! -f macos/Runner.xcodeproj/project.pbxproj ]; then
+            scaffold="$RUNNER_TEMP/aetherlink-scaffold"
+            flutter create --platforms=macos --project-name aetherlink \
+              --org com.chen "$scaffold"
+            rsync -a --ignore-existing "$scaffold/" ./
+          fi
+          if [ -f tool/make_icons.sh ]; then
+            bash tool/make_icons.sh "$GITHUB_WORKSPACE/b-client/branding-usquetun-icon3.png"
+          fi
+          flutter pub get
+
+      - name: Test routing editor and entry verification
+        working-directory: b-client/gui
+        run: flutter test --no-pub
+
+      - name: Build Flutter macOS app (release)
+        working-directory: b-client/gui
+        run: |
+          set -euo pipefail
+          flutter build macos --release
+          ls -la build/macos/Build/Products/Release/
+
+      - name: Assemble AetherLink.app bundle
+        run: |
+          set -euo pipefail
+          app_src="$(find b-client/gui/build/macos/Build/Products/Release \
+            -maxdepth 1 -name '*.app' | head -n 1)"
+          test -n "$app_src"
+          mkdir -p dist
+          cp -R "$app_src" dist/AetherLink.app
+          mkdir -p dist/AetherLink.app/Contents/Helpers
+          cp "$RUNNER_TEMP/helpers/guardian" dist/AetherLink.app/Contents/Helpers/
+          cp "$RUNNER_TEMP/helpers/sing-box" dist/AetherLink.app/Contents/Helpers/
+          cp "$RUNNER_TEMP/helpers/usque" dist/AetherLink.app/Contents/Helpers/
+          cp "$RUNNER_TEMP/aether-openvpn/openvpn" dist/AetherLink.app/Contents/Helpers/
+          cp "$RUNNER_TEMP/aether-openvpn/"*.txt dist/AetherLink.app/Contents/Resources/
+          cp "$RUNNER_TEMP/resources/geosite-cn.srs" \
+             dist/AetherLink.app/Contents/Resources/
+          cp "$RUNNER_TEMP/resources/geoip-cn.srs" \
+             dist/AetherLink.app/Contents/Resources/
+          chmod +x dist/AetherLink.app/Contents/Helpers/*
+          lipo dist/AetherLink.app/Contents/Helpers/openvpn -verify_arch arm64
+
+      - name: Validate sing-box config format with real binary
+        run: |
+          set -euo pipefail
+          # 用 guardian 生成的同款配置做格式校验（若仓库带样例则校验样例）
+          if [ -f b-client/gui/tool/sample-sing-box.json ]; then
+            dist/AetherLink.app/Contents/Helpers/sing-box check \
+              -c b-client/gui/tool/sample-sing-box.json
+          else
+            echo "no sample config; skip sing-box check"
+          fi
+
+      - name: Sign AetherLink.app with CI signing script
+        run: bash b-client/gui/tool/ci_sign_macos.sh dist/AetherLink.app
+      - name: Verify the signed package detects the exact installed runtime
+        run: /bin/bash ci/verify-packaged-openvpn.sh dist/AetherLink.app
+
+      - name: Package internal zip with checksums and manifest
+        run: |
+          set -euo pipefail
+          version="$(awk '/^version: / {print $2}' b-client/gui/pubspec.yaml)"
+          test -n "$version"
+          cd dist
+          {
+            echo "app: AetherLink"
+            echo "version: $version"
+            echo "diagnostic: Gemini app and browser outbound categories; no browsing data"
+            echo "OpenVPN: bundled; native fixture and installed capability tested; public endpoint and real-user recovery NOT verified"
+            echo "upgrade: staged verified executable replacement"
+            echo "recovery: retry transient route lookup timeout; retain safety checks"
+            echo "sing_box_version: 1.14.8"
+            echo "usque_tag: v4.2.1"
+            echo "flutter: ${{ env.FLUTTER_VERSION }} ${{ env.FLUTTER_COMMIT }}"
+            echo "go: ${{ env.GO_VERSION }}"
+            echo "runner: $(sw_vers -productVersion) $(uname -m)"
+            echo "signed: adhoc (not notarized, no Apple Developer certificate)"
+            echo "built_utc: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "commit: ${{ github.sha }}"
+          } > BUILD-MANIFEST.txt
+          ditto -c -k --keepParent AetherLink.app AetherLink-openvpn-internal-macos-arm64.zip
+          shasum -a 256 AetherLink-openvpn-internal-macos-arm64.zip BUILD-MANIFEST.txt \
+            AetherLink.app/Contents/Helpers/guardian \
+            AetherLink.app/Contents/Helpers/sing-box \
+            AetherLink.app/Contents/Helpers/usque \
+            AetherLink.app/Contents/Helpers/openvpn > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          cat BUILD-MANIFEST.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: aetherlink-openvpn-internal-macos-arm64
+          path: |
+            dist/AetherLink-openvpn-internal-macos-arm64.zip
+            dist/SHA256SUMS.txt
+            dist/BUILD-MANIFEST.txt
+          retention-days: 30

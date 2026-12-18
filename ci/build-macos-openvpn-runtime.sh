@@ -17,6 +17,7 @@ cd "$src"
 
 fetch() {
   local url="$1" name="$2" digest="$3"
+  [[ "$digest" =~ ^[a-f0-9]{64}$ ]] || { echo "Invalid upstream digest for $name" >&2; exit 2; }
   curl --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --silent \
     --show-error --location --retry 2 -o "$name" "$url"
   printf '%s  %s\n' "$digest" "$name" | /usr/bin/shasum -a 256 -c -
@@ -24,7 +25,7 @@ fetch() {
 }
 
 fetch https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz \
-  openssl-3.5.10.tar.gz 809c73022dfbda5dc6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
+  openssl-3.5.10.tar.gz 809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
 fetch https://github.com/OpenVPN/openvpn/releases/download/v2.7.10/openvpn-2.7.10.tar.gz \
   openvpn-2.7.10.tar.gz 0584613ade97a5ab67bf3e7b99feaaf6a70d50f8a2600a66cc32ed2458d64d63
 
