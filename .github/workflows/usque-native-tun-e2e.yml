@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/usque-native-tun-e2e.yml'
       - 'patches/**'
+      - 'tools/prepare_macos_agent_namespace.py'
   workflow_dispatch:
 permissions:
   contents: read
@@ -46,6 +47,8 @@ jobs:
           git apply --check "$patch_file"
           git apply "$patch_file"
           rustup toolchain install 1.97.1 --profile minimal
+      - name: Prepare an independent helper namespace
+        run: python3 tools/prepare_macos_agent_namespace.py upstream
       - name: Build the Engine and Agent using test-only TUN features
         working-directory: upstream
         shell: bash
@@ -71,4 +74,14 @@ jobs:
         run: |
           set -euo pipefail
           unset USQUE_TEST_LIVE_WARP
+          assert_original_unmodified() {
+            sudo -n test ! -e '/Library/PrivilegedHelperTools/com.usque.agent'
+            sudo -n test ! -e '/Library/Application Support/Usque/Agent'
+            if sudo -n launchctl print system/com.usque.agent >/dev/null 2>&1; then
+              echo 'Unexpected original service on disposable runner' >&2
+              return 1
+            fi
+          }
+          assert_original_unmodified
           python3 tool/macos_tun_deadline.py bash tool/macos_tun_engine.sh target/debug/usque-engine target/debug/usque-agent "$(cat "$RUNNER_TEMP/engine-test-path")"
+          assert_original_unmodified
