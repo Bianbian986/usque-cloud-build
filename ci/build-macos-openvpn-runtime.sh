@@ -30,11 +30,13 @@ fetch https://github.com/OpenVPN/openvpn/releases/download/v2.7.10/openvpn-2.7.1
   openvpn-2.7.10.tar.gz 0584613ade97a5ab67bf3e7b99feaaf6a70d50f8a2600a66cc32ed2458d64d63
 
 export CC="$(xcrun -f clang)" MACOSX_DEPLOYMENT_TARGET=13.0
+export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+test -d "$SDKROOT/usr/include"
 jobs="$(sysctl -n hw.logicalcpu)"
 prefix="$src/ssl"
 (
   cd openssl-3.5.10
-  /usr/bin/perl ./Configure darwin64-arm64-cc no-shared no-module no-tests \
+  CFLAGS="-O2 -isysroot $SDKROOT" LDFLAGS="-isysroot $SDKROOT" /usr/bin/perl ./Configure darwin64-arm64-cc no-shared no-module no-tests \
     --prefix="$prefix" --openssldir=/etc/ssl --libdir=lib
   /usr/bin/make -j "$jobs" >/dev/null
   /usr/bin/make install_sw >/dev/null
@@ -45,6 +47,7 @@ test -s "$prefix/lib/libcrypto.a"
   cd openvpn-2.7.10
   OPENSSL_CFLAGS="-I$prefix/include" \
     OPENSSL_LIBS="$prefix/lib/libssl.a $prefix/lib/libcrypto.a" \
+    CFLAGS="-O2 -isysroot $SDKROOT" LDFLAGS="-isysroot $SDKROOT" \
     ./configure --with-crypto-library=openssl --disable-lzo --disable-lz4 \
       --disable-dco --disable-plugins --disable-plugin-auth-pam --disable-plugin-down-root \
       --disable-pkcs11 --disable-management --disable-unit-tests --disable-dns-updown-by-default
