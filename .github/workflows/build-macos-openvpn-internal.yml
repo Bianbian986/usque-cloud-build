@@ -166,8 +166,8 @@ jobs:
           if [ ! -f macos/Runner.xcodeproj/project.pbxproj ]; then
             scaffold="$RUNNER_TEMP/aetherlink-scaffold"
             flutter create --platforms=macos --project-name aetherlink \
-              --org com.chen "$scaffold"
-            rsync -a --ignore-existing "$scaffold/" ./
+              --org com.chen --no-pub "$scaffold"
+            rsync -a --ignore-existing --exclude=/test/ --exclude=/.dart_tool/ --exclude=/build/ "$scaffold/" ./
           fi
           if [ -f tool/make_icons.sh ]; then
             bash tool/make_icons.sh "$GITHUB_WORKSPACE/b-client/branding-usquetun-icon3.png"
