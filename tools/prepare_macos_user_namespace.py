@@ -10,7 +10,10 @@ OLD_KEYCHAIN = b"io.github.georgexie2333.usque.identity"
 NEW_KEYCHAIN = b"org.aetherlink.native.identity"
 GUI = "apps/usque_gui/lib/services/desktop_engine_transport.dart"
 VAULT = "crates/usque-platform/src/macos_keychain.rs"
+FIXTURE = "crates/usque-engine/tests/macos_tun_exit.rs"
 PLAN = {
+    # The disposable integration test seeds only its synthetic credentials.
+    FIXTURE: ((OLD_KEYCHAIN, NEW_KEYCHAIN, 1),),
     GUI: (
         (DATA + b"Usque/config.json", DATA + b"AetherLinkNative/config.json", 1),
         # Keep the directory component the same byte length for sockaddr_un.
