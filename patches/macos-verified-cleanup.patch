@@ -1,0 +1,77 @@
+--- a/apps/usque_gui/lib/state/app_controller.dart
++++ b/apps/usque_gui/lib/state/app_controller.dart
+@@ -2385,6 +2385,17 @@
+         final next = await _engine.disconnect();
+         if (intent == _connectionIntent) snapshot = next;
+         _notifyListeners();
++        if (defaultTargetPlatform == TargetPlatform.macOS) {
++          if (_disposed || intent != _connectionIntent) return;
++          if (next.phase != ConnectionPhase.disconnected ||
++              next.errorCode != null ||
++              _needsDisconnectCleanup(next)) {
++            throw const EngineException(
++              'DISCONNECT_CLEANUP_FAILED',
++              'Confirm the previous macOS connection is clean before changing the active identity.',
++            );
++          }
++        }
+       }
+       try {
+         await mutation();
+--- a/apps/usque_gui/test/connection_recovery_controls_test.dart
++++ b/apps/usque_gui/test/connection_recovery_controls_test.dart
+@@ -1,5 +1,6 @@
+ import 'dart:async';
+ 
++import 'package:flutter/foundation.dart';
+ import 'package:flutter/material.dart';
+ import 'package:flutter/services.dart';
+ import 'package:flutter_test/flutter_test.dart';
+@@ -29,6 +30,12 @@
+   Completer<EngineSnapshot>? pendingSnapshot;
+   int disconnectCalls = 0;
+   int retryCalls = 0;
++  int licenseUpdates = 0;
++
++  @override
++  Future<void> updateLicenseKey(String profileId, String licenseKey) async {
++    licenseUpdates += 1;
++  }
+ 
+   @override
+   bool get supportsSnapshotEvents => true;
+@@ -187,6 +194,34 @@
+     },
+   );
+ 
++  test(
++    'macOS does not mutate a connected identity if disconnect is unconfirmed',
++    () async {
++      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
++      addTearDown(() => debugDefaultTargetPlatformOverride = null);
++      final engine = _RecoveryControlsEngine()
++        ..pendingDisconnect = (Completer<EngineSnapshot>()
++          ..complete(
++            const EngineSnapshot(
++              phase: ConnectionPhase.disconnected,
++              errorCode: 'DISCONNECT_CLEANUP_FAILED',
++            ),
++          ));
++      final controller = await engine.openController();
++      controller.snapshot = const EngineSnapshot(
++        phase: ConnectionPhase.connected,
++      );
++
++      expect(
++        await controller.updateLicenseKey(controller.activeProfileId, 'test'),
++        isFalse,
++      );
++      expect(engine.disconnectCalls, 1);
++      expect(engine.licenseUpdates, 0);
++      expect(controller.snapshot.errorCode, 'DISCONNECT_CLEANUP_FAILED');
++    },
++  );
++
+   test(
+     'disconnect failure preserves Kill Switch, Lockdown and Always-on state',
+     () async {

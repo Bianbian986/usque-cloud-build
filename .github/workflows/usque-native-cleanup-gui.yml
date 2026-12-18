@@ -1,0 +1,49 @@
+name: Native edition - confirmed macOS reconnect guard
+on:
+  push:
+    branches: [dev/usque-native-edition]
+    paths:
+      - '.github/workflows/usque-native-cleanup-gui.yml'
+      - 'patches/macos-verified-cleanup.patch'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  connection-guard:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GeorgeXie2333/usque-app
+          ref: f0358c5638929e7ad76565fcbdf3a38270498bda
+          path: upstream
+          persist-credentials: false
+      - name: Check upstream and apply the GUI cleanup gate
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "f0358c5638929e7ad76565fcbdf3a38270498bda"
+          patch_file="$GITHUB_WORKSPACE/patches/macos-verified-cleanup.patch"
+          echo "fe38138a3933a574d62fd11e15bd15aff2057245323534c3142d75461e8db8da  $patch_file" | shasum -a 256 -c
+          git apply --check "$patch_file"
+          git apply "$patch_file"
+      - name: Install the pinned Flutter toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init "$RUNNER_TEMP/flutter"
+          git -C "$RUNNER_TEMP/flutter" remote add origin https://github.com/flutter/flutter.git
+          git -C "$RUNNER_TEMP/flutter" fetch --depth 1 origin refs/tags/3.44.7:refs/tags/3.44.7
+          git -C "$RUNNER_TEMP/flutter" checkout --detach refs/tags/3.44.7
+          test "$(git -C "$RUNNER_TEMP/flutter" rev-parse HEAD)" = 84fc5cbb223bc12f83d65b647ff8a56caf779ffd
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+      - name: Verify the app never changes active identity on uncertain disconnect
+        working-directory: upstream/apps/usque_gui
+        run: |
+          flutter --suppress-analytics pub get --enforce-lockfile
+          flutter --suppress-analytics test --no-pub --reporter expanded test/connection_recovery_controls_test.dart
