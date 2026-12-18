@@ -1,0 +1,72 @@
+name: Native edition - macOS tunnel recovery scenarios
+on:
+  push:
+    branches: [dev/usque-native-edition]
+    paths:
+      - '.github/workflows/usque-native-tun-e2e.yml'
+      - 'patches/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  disposable-mac-arm64:
+    name: Apple Silicon synthetic tunnel and disconnect
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      RUNNER_ENVIRONMENT: ${{ runner.environment }}
+      USQUE_DISPOSABLE_MAC: '1'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GeorgeXie2333/usque-app
+          ref: f0358c5638929e7ad76565fcbdf3a38270498bda
+          path: upstream
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: 1.26.4
+          check-latest: false
+          cache: false
+      - name: Verify pinned-source baseline and apply the DNS fix
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(uname -m)" = arm64
+          test "$(git rev-parse HEAD)" = "f0358c5638929e7ad76565fcbdf3a38270498bda"
+          patch_file="$GITHUB_WORKSPACE/patches/usque-dns-recovery.patch"
+          echo "1c756d45444cd40ff465ab0b6773a1858ddf173beb71d9830ab50520e57dd967  $patch_file" | shasum -a 256 -c
+          git apply --check "$patch_file"
+          git apply "$patch_file"
+          rustup toolchain install 1.97.1 --profile minimal
+      - name: Build the Engine and Agent using test-only TUN features
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.97.1 build --locked --no-default-features -p usque-engine -p usque-agent --features usque-engine/macos-test-tun,usque-agent/macos-test-tun --bin usque-engine --bin usque-agent
+          cargo +1.97.1 test --locked --no-default-features -p usque-engine --features macos-test-tun --test macos_tun_exit --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/engine-build.jsonl"
+          jq -ers 'map(select(.reason == "compiler-artifact" and .target.name == "macos_tun_exit" and .profile.test and .executable != null)) | if length == 1 then .[0].executable else error("expected one macos_tun_exit test binary") end' "$RUNNER_TEMP/engine-build.jsonl" > "$RUNNER_TEMP/engine-test-path"
+      - name: Build an isolated synthetic peer (no live account or provider)
+        working-directory: upstream
+        env:
+          GOTOOLCHAIN: local
+          GOPROXY: 'off'
+        run: |
+          go test tool/macos_tun_engine_peer.go tool/macos_tun_engine_peer_test.go
+          go build -o "$RUNNER_TEMP/connect-ip-peer" tool/macos_tun_engine_peer.go
+      - name: Test packet flow, peer failure, handshake timeout, and explicit disconnect
+        working-directory: upstream
+        env:
+          USQUE_TEST_PEER: ${{ runner.temp }}/connect-ip-peer
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset USQUE_TEST_LIVE_WARP
+          python3 tool/macos_tun_deadline.py bash tool/macos_tun_engine.sh target/debug/usque-engine target/debug/usque-agent "$(cat "$RUNNER_TEMP/engine-test-path")"
