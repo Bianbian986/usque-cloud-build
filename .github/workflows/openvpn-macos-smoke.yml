@@ -2,7 +2,7 @@ name: OpenVPN macOS smoke
 on:
   push:
     branches: [dev/openvpn-standalone-exit]
-    paths: ['.github/workflows/openvpn-macos-smoke.yml', 'aetherlink-source.zip', 'ci/macos-utun-smoke.c', 'ci/macos-openvpn-loopback.sh']
+    paths: ['.github/workflows/openvpn-macos-smoke.yml', 'aetherlink-source.zip', 'ci/macos-utun-smoke.c', 'ci/macos-openvpn-loopback.sh', 'ci/build-macos-openvpn-runtime.sh']
 permissions:
   contents: read
 concurrency:
@@ -11,7 +11,7 @@ concurrency:
 jobs:
   native-smoke:
     runs-on: macos-15
-    timeout-minutes: 12
+    timeout-minutes: 26
     steps:
       - uses: actions/checkout@v4
         with:
@@ -35,7 +35,9 @@ jobs:
           cd b-client/guardian
           go test ./...
           go test -race ./internal/chain
-      - name: Exercise OpenVPN between local peers on the temporary Mac
+      - name: Compile and verify the candidate OpenVPN runtime
+        run: /bin/bash ci/build-macos-openvpn-runtime.sh "$RUNNER_TEMP/aether-openvpn"
+      - name: Exercise the built runtime between local peers on the temporary Mac
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
         run: |
