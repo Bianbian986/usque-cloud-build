@@ -53,7 +53,7 @@ diff --git a/crates/usque-engine/src/network_settings.rs b/crates/usque-engine/s
          }
      }
  
-     #[tokio::test]
++    #[tokio::test]
 +    async fn stale_cold_reconnect_preserves_the_current_session() {
 +        let (_directory, service) = service();
 +        let profile = service.config_snapshot().await.active_profile().unwrap();
@@ -76,8 +76,8 @@ diff --git a/crates/usque-engine/src/network_settings.rs b/crates/usque-engine/s
 +            service.data_plane.lock().await.as_ref().unwrap().session_generation,
 +            generation
 +        );
-     }
- 
++    }
++
      #[tokio::test]
      async fn later_endpoint_saves_retain_receipts_for_lost_durable_replies() {
          let (_directory, service) = service();
