@@ -104,6 +104,11 @@ auth SHA256
 connect-retry 1 1
 connect-retry-max 3
 CONF
+"$ovpn" --genkey secret "$d/tls-auth.key"
+for role in server client; do
+  direction=0; if test "$role" = client; then direction=1; fi
+  { printf 'key-direction %s\n<tls-auth>\n' "$direction"; cat "$d/tls-auth.key"; printf '</tls-auth>\n'; } >> "$role.ovpn"
+done
 sudo -n "$ovpn" --config "$d/server.ovpn" --writepid "$d/server.pid" > server.log 2>&1 &
 server_job=$!
 for _ in $(seq 1 100); do
