@@ -42,3 +42,28 @@ jobs:
           set -euo pipefail
           brew list --versions openvpn >/dev/null || brew install openvpn
           /bin/bash ci/macos-openvpn-loopback.sh "$(brew --prefix openvpn)/sbin/openvpn"
+  gui-import:
+    name: Test OpenVPN file import and GUI
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Unpack development source
+        run: unzip -q aetherlink-source.zip
+      - name: Install pinned Flutter
+        run: |
+          set -euo pipefail
+          sdk="$RUNNER_TEMP/flutter"
+          git init -q "$sdk"
+          git -C "$sdk" fetch --depth 1 https://github.com/flutter/flutter.git refs/tags/3.44.7:refs/tags/3.44.7
+          git -C "$sdk" checkout -q --detach refs/tags/3.44.7
+          test "$(git -C "$sdk" rev-parse HEAD)" = 84fc5cbb223bc12f83d65b647ff8a56caf779ffd
+          echo "$sdk/bin" >> "$GITHUB_PATH"
+      - name: Run Flutter tests including OpenVPN profile import
+        working-directory: b-client/gui
+        run: |
+          flutter pub get
+          flutter analyze --no-fatal-infos
+          flutter test --no-pub
