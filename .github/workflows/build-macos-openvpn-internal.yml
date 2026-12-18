@@ -5,7 +5,7 @@ run-name: AetherLink Apple Silicon with bundled OpenVPN (internal)
 on:
   push:
     branches: ['dev/openvpn-standalone-exit']
-    paths: ['.github/workflows/build-macos-openvpn-internal.yml']
+    paths: ['.github/workflows/build-macos-openvpn-internal.yml', 'aetherlink-source.zip', 'ci/build-macos-openvpn-runtime.sh', 'ci/verify-packaged-openvpn.sh']
   workflow_dispatch:
 
 permissions:
