@@ -253,6 +253,18 @@ jobs:
           cat SHA256SUMS.txt
           cat BUILD-MANIFEST.txt
 
+      - name: Exercise the OpenVPN executable from the final ZIP
+        run: |
+          set -euo pipefail
+          unpack="$(mktemp -d "$RUNNER_TEMP/aetherlink-package-smoke.XXXXXX")"
+          trap 'rm -rf "$unpack"' EXIT
+          /usr/bin/ditto -x -k dist/AetherLink-openvpn-internal-macos-arm64.zip "$unpack"
+          packaged="$unpack/AetherLink.app"
+          /usr/bin/codesign --verify --deep --strict "$packaged"
+          test "$(shasum -a 256 "$packaged/Contents/Helpers/openvpn" | awk '{print $1}')" = "$(shasum -a 256 dist/AetherLink.app/Contents/Helpers/openvpn | awk '{print $1}')"
+          /bin/bash ci/macos-openvpn-loopback.sh "$packaged/Contents/Helpers/openvpn" modern
+          /bin/bash ci/macos-openvpn-loopback.sh "$packaged/Contents/Helpers/openvpn" vpngate
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
