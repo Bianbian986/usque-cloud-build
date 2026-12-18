@@ -1,0 +1,58 @@
+--- a/crates/usque-agent/src/macos/dns.rs
++++ b/crates/usque-agent/src/macos/dns.rs
+@@ -58,7 +58,16 @@
+     // configd can omit Setup:/.../DNS entirely for an empty preferences
+     // dictionary. Keep the exact representation for disk ownership checks.
+     match (published, target) {
+-        (None, Some(value)) | (Some(value), None) => Ok(decode(value)?.is_empty()),
++        (None, Some(value)) | (Some(value), None) => {
++            let dict = decode(value)?;
++            // configd can also omit a DNS dictionary with only an empty
++            // ServerAddresses array. Do not ignore other DNS settings.
++            let no_addresses = Dictionary::from_CFType_pairs(&[(
++                CFString::new("ServerAddresses"),
++                CFArray::from_CFTypes(&[] as &[CFString]).as_CFType(),
++            )]);
++            Ok(dict.is_empty() || dict == no_addresses)
++        }
+         _ => equivalent(published, target),
+     }
+ }
+@@ -330,6 +339,37 @@
+ mod tests {
+     use super::*;
+     #[test]
++    fn configd_can_omit_an_empty_server_addresses_array() {
++        let addresses = CFArray::from_CFTypes(&[] as &[CFString]).as_CFType();
++        let empty = encode(&Dictionary::from_CFType_pairs(&[(
++            CFString::new("ServerAddresses"),
++            addresses.clone(),
++        )]))
++        .unwrap();
++        let with_search = encode(&Dictionary::from_CFType_pairs(&[
++            (CFString::new("ServerAddresses"), addresses),
++            (
++                CFString::new("SearchDomains"),
++                CFArray::from_CFTypes(&[CFString::new("example.test")]).as_CFType(),
++            ),
++        ]))
++        .unwrap();
++        let wrong_type = encode(&Dictionary::from_CFType_pairs(&[(
++            CFString::new("ServerAddresses"),
++            CFString::new("").as_CFType(),
++        )]))
++        .unwrap();
++        let real_server = patch(None, &["198.18.0.1".parse().unwrap()]).unwrap();
++        assert!(active_equivalent(None, Some(&empty)).unwrap());
++        assert!(active_equivalent(Some(&empty), None).unwrap());
++        assert!(!equivalent(None, Some(&empty)).unwrap());
++        for meaningful in [&with_search, &wrong_type, &real_server] {
++            assert!(!active_equivalent(None, Some(meaningful)).unwrap());
++            assert!(!active_equivalent(Some(meaningful), None).unwrap());
++        }
++    }
++
++    #[test]
+     fn configd_can_unpublish_an_empty_restored_dns_dictionary() {
+         let empty = encode(&Dictionary::from_CFType_pairs(&[])).unwrap();
+         let tunnel = patch(None, &["198.18.0.1".parse().unwrap()]).unwrap();
