@@ -6,6 +6,7 @@ on:
       - '.github/workflows/usque-native-tun-e2e.yml'
       - 'patches/**'
       - 'tools/prepare_macos_agent_namespace.py'
+      - 'tools/prepare_macos_user_namespace.py'
   workflow_dispatch:
 permissions:
   contents: read
@@ -47,8 +48,12 @@ jobs:
           git apply --check "$patch_file"
           git apply "$patch_file"
           rustup toolchain install 1.97.1 --profile minimal
-      - name: Prepare an independent helper namespace
-        run: python3 tools/prepare_macos_agent_namespace.py upstream
+      - name: Prepare independent helper and user namespaces
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/prepare_macos_agent_namespace.py upstream
+          python3 tools/prepare_macos_user_namespace.py upstream
       - name: Build the Engine and Agent using test-only TUN features
         working-directory: upstream
         shell: bash
@@ -57,6 +62,13 @@ jobs:
           cargo +1.97.1 build --locked --no-default-features -p usque-engine -p usque-agent --features usque-engine/macos-test-tun,usque-agent/macos-test-tun --bin usque-engine --bin usque-agent
           cargo +1.97.1 test --locked --no-default-features -p usque-engine --features macos-test-tun --test macos_tun_exit --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/engine-build.jsonl"
           jq -ers 'map(select(.reason == "compiler-artifact" and .target.name == "macos_tun_exit" and .profile.test and .executable != null)) | if length == 1 then .[0].executable else error("expected one macos_tun_exit test binary") end' "$RUNNER_TEMP/engine-build.jsonl" > "$RUNNER_TEMP/engine-test-path"
+      - name: Check macOS vault namespace and simulated account recovery
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.97.1 test --locked -p usque-platform --lib macos_keychain::tests -- --test-threads=1 --color=never | tee "$RUNNER_TEMP/vault-result.txt"
+          grep -F 'keychain_namespace_is_stable_and_has_no_secret_material ... ok' "$RUNNER_TEMP/vault-result.txt"
       - name: Build an isolated synthetic peer (no live account or provider)
         working-directory: upstream
         env:
