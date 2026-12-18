@@ -1,0 +1,39 @@
+name: Native edition - settings switch cancellation
+on:
+  push:
+    branches: [dev/usque-native-edition]
+    paths:
+      - patches/stale-settings-reconnect.patch
+      - .github/workflows/usque-native-settings-switch.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mac-settings-switch:
+    runs-on: macos-15
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GeorgeXie2333/usque-app
+          ref: f0358c5638929e7ad76565fcbdf3a38270498bda
+          path: upstream
+          persist-credentials: false
+      - name: Reject a cancelled mode switch before disconnecting
+        working-directory: upstream
+        env:
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          test "$(git rev-parse HEAD)" = f0358c5638929e7ad76565fcbdf3a38270498bda
+          git apply --check "$GITHUB_WORKSPACE/patches/stale-settings-reconnect.patch"
+          git apply "$GITHUB_WORKSPACE/patches/stale-settings-reconnect.patch"
+          rustup toolchain install 1.97.1 --profile minimal
+          name=network_settings::tests::stale_cold_reconnect_preserves_the_current_session
+          cargo +1.97.1 test --locked -p usque-engine --lib "$name" -- --exact --test-threads=1 --color=never | tee "$RUNNER_TEMP/settings-switch.txt"
+          grep -Fx "test $name ... ok" "$RUNNER_TEMP/settings-switch.txt"
