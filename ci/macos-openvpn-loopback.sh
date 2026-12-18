@@ -90,6 +90,8 @@ server 10.247.142.0 255.255.255.0
 dh none
 remote-cert-tls client
 verify-x509-name client name
+data-ciphers AES-128-GCM
+auth SHA256
 CONF
 cat >> client.ovpn <<'CONF'
 client
@@ -97,6 +99,8 @@ nobind
 remote 127.0.0.1 34587
 remote-cert-tls server
 verify-x509-name server name
+data-ciphers AES-128-GCM
+auth SHA256
 connect-retry 1 1
 connect-retry-max 3
 CONF
@@ -114,6 +118,7 @@ for _ in $(seq 1 100); do
   sleep .2
 done
 grep -q 'Initialization Sequence Completed' client.log
+grep -q "Data Channel: cipher 'AES-128-GCM'" client.log
 client_pid="$(sudo -n /bin/cat "$d/client.pid")"
 server_pid="$(sudo -n /bin/cat "$d/server.pid")"
 client_tun="$(sudo -n "$d/utun-owner" "$client_pid")"
