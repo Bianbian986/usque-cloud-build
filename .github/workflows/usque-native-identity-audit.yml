@@ -1,0 +1,54 @@
+name: Native edition - macOS identity isolation audit
+on:
+  push:
+    branches: [dev/usque-native-edition]
+    paths:
+      - tools/audit_macos_identity.py
+      - .github/workflows/usque-native-identity-audit.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit-source:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GeorgeXie2333/usque-app
+          ref: f0358c5638929e7ad76565fcbdf3a38270498bda
+          path: upstream
+          persist-credentials: false
+      - name: Inventory expected collisions and ensure gate rejects upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C upstream rev-parse HEAD)" = f0358c5638929e7ad76565fcbdf3a38270498bda
+          python3 tools/audit_macos_identity.py upstream --baseline
+          status=0
+          python3 tools/audit_macos_identity.py upstream || status=$?
+          test "$status" -eq 1
+      - name: Verify an isolated fixture passes and missing files fail closed
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, runpy, subprocess, sys, tempfile
+          helper = "tools/audit_macos_identity.py"
+          audit = runpy.run_path(helper)
+          with tempfile.TemporaryDirectory() as directory:
+              root = pathlib.Path(directory)
+              for name in audit["ROOTS"]:
+                  (root / name).mkdir(parents=True, exist_ok=True)
+              for name in audit["REQUIRED"]:
+                  path = root / name
+                  path.parent.mkdir(parents=True, exist_ok=True)
+                  path.write_text("independent native edition\n", encoding="utf-8")
+              command = [sys.executable, helper, str(root)]
+              subprocess.run(command, check=True)
+              path.unlink()
+              assert subprocess.run(command, check=False).returncode == 2
+          PY
