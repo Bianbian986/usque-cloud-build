@@ -62,7 +62,7 @@ diff --git a/crates/usque-engine/src/network_settings.rs b/crates/usque-engine/s
 +            .await
 +            .unwrap();
 +        let intent = service.settings_intent.fetch_add(1, Ordering::SeqCst);
-+
++        let generation = service.data_plane.lock().await.as_ref().unwrap().session_generation;
 +        let result = service
 +            .execute_settings_plan(&profile, &profile, ReconfigureClass::ColdReconnect, intent)
 +            .await;
@@ -74,7 +74,7 @@ diff --git a/crates/usque-engine/src/network_settings.rs b/crates/usque-engine/s
 +        ));
 +        assert_eq!(
 +            service.data_plane.lock().await.as_ref().unwrap().session_generation,
-+            3
++            generation
 +        );
      }
  
