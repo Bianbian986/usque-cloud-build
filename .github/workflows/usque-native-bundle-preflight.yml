@@ -27,10 +27,12 @@ jobs:
           set -euo pipefail
           python3 tools/prepare_macos_bundle_namespace.py upstream
           git -C upstream diff --check
-          diff -u <(printf '%s\n' apps/usque_gui/macos/NetworkExtensions/Shared/Identity.swift apps/usque_gui/macos/Runner/Configs/AppInfo.xcconfig tool/macos-maintenance/Maintenance.swift tool/macos_package.py) <(git -C upstream diff --name-only)
+          diff -u <(printf '%s\n' apps/usque_gui/macos/NetworkExtensions/Shared/Identity.swift apps/usque_gui/macos/Runner.xcodeproj/project.pbxproj apps/usque_gui/macos/Runner.xcodeproj/xcshareddata/xcschemes/Runner.xcscheme apps/usque_gui/macos/Runner/Configs/AppInfo.xcconfig tool/macos-maintenance/Maintenance.swift tool/macos_package.py) <(git -C upstream diff --name-only)
           grep -F 'PRODUCT_NAME = AetherLinkNative' upstream/apps/usque_gui/macos/Runner/Configs/AppInfo.xcconfig
           grep -F 'AetherLinkNative.app' upstream/tool/macos_package.py
           grep -F 'AetherLinkNative.app' upstream/tool/macos-maintenance/Maintenance.swift
+          grep -F '.aetherlink-native-update' upstream/tool/macos-maintenance/Maintenance.swift
+          grep -F 'AetherLinkNative.app' upstream/apps/usque_gui/macos/Runner.xcodeproj/project.pbxproj
           git -C upstream diff > "$RUNNER_TEMP/bundle-before.diff"
           if python3 tools/prepare_macos_bundle_namespace.py upstream; then
             echo 'An already modified checkout should be refused.' >&2
