@@ -53,6 +53,9 @@ jobs:
           echo "1c756d45444cd40ff465ab0b6773a1858ddf173beb71d9830ab50520e57dd967  $patch_file" | shasum -a 256 -c
           git apply --check "$patch_file"
           git apply "$patch_file"
+          repeated="$GITHUB_WORKSPACE/patches/macos-repeat-clean-disconnect.patch"
+          git apply --check "$repeated"
+          git apply "$repeated"
           rustup toolchain install 1.97.1 --profile minimal
       - name: Prepare independent helper and user namespaces
         shell: bash
