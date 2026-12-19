@@ -32,6 +32,8 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           if ((git rev-parse HEAD) -ne 'f0358c5638929e7ad76565fcbdf3a38270498bda') { throw 'Upstream revision mismatch' }
           $patch = Join-Path $env:GITHUB_WORKSPACE 'patches/windows-tun-route-ownership-regression.patch'
+          # Hosted Windows checkouts can write CRLF while the reviewed patch is LF.
+          python -c "import pathlib,sys; [(p.write_bytes(p.read_bytes().replace(bytes((13,10)), bytes((10,))))) for p in map(pathlib.Path, sys.argv[1:])]" $patch 'crates/usque-agent/src/windows/network.rs'
           git apply --check $patch
           git apply $patch
           rustup toolchain install 1.97.1 --profile minimal
