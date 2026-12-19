@@ -18,3 +18,6 @@ The pinned project's OpenVPN engine already exposes a transport event and packet
 
 ## Gate 2: macOS packaged integration
 Test the same package users install on macOS 15 and 26, including imported profile, endpoint reachability, verified routing, and the UI's explicit disconnect and safe switch. Test with an authorized real provider only after the fixture passes. Host updates and route cleanup tests must not change a user's live machine.
+
+### Prove that packets crossed the intended macOS interface
+On a disposable worker, reserve a synthetic destination and snapshot its route and both default routes before startup. Verify the agent reports ownership of the interface it created; do not infer ownership from an interface number or mere log text. Send a unique payload and require receipt on the controlled peer, not just on the sending interface. Confirm the endpoint socket remains outside the new interface, while the synthetic destination uses it. After a second Disconnect, re-read routes and DNS against the original snapshot and verify the app created no surviving interface or socket. Do not reuse the older standalone smoke test's external OpenVPN CLI as evidence for the embedded engine.
