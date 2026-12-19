@@ -1,0 +1,34 @@
+diff --git a/crates/usque-core/src/update.rs b/crates/usque-core/src/update.rs
+--- a/crates/usque-core/src/update.rs
++++ b/crates/usque-core/src/update.rs
+@@ -183,6 +183,11 @@
+ 
+     pub async fn check(&self, current_version: &str) -> Result<UpdateInfo, UpdateError> {
++        // The development edition does not have a verified release feed yet.
++        // Do not contact upstream or offer an original USQUE package.
++        if self.endpoint == RELEASES_ENDPOINT {
++            return Ok(UpdateInfo::current());
++        }
+         let current = parse_version(current_version)?;
+         let bytes = fetch_bounded(&self.client, &self.endpoint, MAX_RELEASE_RESPONSE_BYTES).await?;
+         // Fetch one official release: historical notes and assets must not grow
+         // this response past the bounded reader's limit as releases accumulate.
+@@ -205,6 +210,18 @@
+             package,
+         })
+     }
+ }
++
++#[cfg(test)]
++mod native_update_isolation {
++    #[tokio::test]
++    async fn original_release_feed_is_disabled_before_any_request() {
++        let checker = super::UpdateChecker::new().unwrap();
++        // An invalid version normally fails before network access. Receiving
++        // an empty result proves the development guard ran before discovery.
++        let result = checker.check("invalid-version").await.unwrap();
++        assert_eq!(result, super::UpdateInfo::current());
++    }
++}
+ 
+ fn approved_github_url(url: &reqwest::Url) -> bool {
