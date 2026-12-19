@@ -1,0 +1,40 @@
+name: Native edition - macOS bundle preflight
+on:
+  push:
+    branches: [dev/usque-native-edition]
+    paths:
+      - '.github/workflows/usque-native-bundle-preflight.yml'
+      - 'tools/prepare_macos_bundle_namespace.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audited-bundle-preflight:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GeorgeXie2333/usque-app
+          ref: f0358c5638929e7ad76565fcbdf3a38270498bda
+          path: upstream
+          persist-credentials: false
+      - name: Verify coordinated edits to the pinned source only
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/prepare_macos_bundle_namespace.py upstream
+          git -C upstream diff --check
+          diff -u <(printf '%s\n' apps/usque_gui/macos/NetworkExtensions/Shared/Identity.swift apps/usque_gui/macos/Runner/Configs/AppInfo.xcconfig tool/macos-maintenance/Maintenance.swift tool/macos_package.py) <(git -C upstream diff --name-only)
+          grep -F 'PRODUCT_NAME = AetherLinkNative' upstream/apps/usque_gui/macos/Runner/Configs/AppInfo.xcconfig
+          grep -F 'AetherLinkNative.app' upstream/tool/macos_package.py
+          grep -F 'AetherLinkNative.app' upstream/tool/macos-maintenance/Maintenance.swift
+          git -C upstream diff > "$RUNNER_TEMP/bundle-before.diff"
+          if python3 tools/prepare_macos_bundle_namespace.py upstream; then
+            echo 'An already modified checkout should be refused.' >&2
+            exit 1
+          fi
+          git -C upstream diff > "$RUNNER_TEMP/bundle-after.diff"
+          cmp "$RUNNER_TEMP/bundle-before.diff" "$RUNNER_TEMP/bundle-after.diff"
