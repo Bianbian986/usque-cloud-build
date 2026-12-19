@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Separate four reviewed native bundle surfaces in a disposable upstream tree.
+"""Separate reviewed native bundle surfaces in a disposable upstream tree.
 
 This is not a release gate by itself: Xcode extension entitlements, updater feeds,
 and runtime coexistence still require separate verification.
@@ -21,9 +21,19 @@ PLAN = {
     "apps/usque_gui/macos/NetworkExtensions/Shared/Identity.swift": (
         (OLD_ID, NEW_ID, 2),
     ),
+    "apps/usque_gui/macos/Runner.xcodeproj/project.pbxproj": (
+        (OLD_ID, NEW_ID, 3),
+        (b"usque.app", NEW_APP, 7),
+        (b"/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/usque",
+         b"/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/AetherLinkNative", 3),
+    ),
+    "apps/usque_gui/macos/Runner.xcodeproj/xcshareddata/xcschemes/Runner.xcscheme": (
+        (b"usque.app", NEW_APP, 5),
+    ),
     "tool/macos_package.py": ((OLD_ID, NEW_ID, 1), (OLD_APP, NEW_APP, 4)),
     "tool/macos-maintenance/Maintenance.swift": (
         (OLD_ID, NEW_ID, 1), (OLD_APP, NEW_APP, 3),
+        (b".usque-update", b".aetherlink-native-update", 1),
     ),
 }
 
@@ -61,4 +71,4 @@ if __name__ == "__main__":
         prepare(args.source.resolve())
     except (OSError, ValueError, SyntaxError, subprocess.CalledProcessError) as exc:
         parser.error(str(exc))
-    print("Prepared separate native bundle name and ID on four reviewed surfaces.")
+    print("Prepared separate native bundle name and ID on the reviewed surfaces.")
