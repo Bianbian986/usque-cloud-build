@@ -12,8 +12,12 @@ permissions:
   contents: read
 jobs:
   disposable-mac-arm64:
-    name: Apple Silicon synthetic tunnel and disconnect
-    runs-on: macos-15
+    name: ${{ matrix.os }} Apple Silicon tunnel and disconnect
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
     timeout-minutes: 45
     env:
       USQUE_DISPOSABLE_MAC: '1'
@@ -42,6 +46,7 @@ jobs:
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$(uname -m)" = arm64
+          sw_vers -productVersion
           test "$(git rev-parse HEAD)" = "f0358c5638929e7ad76565fcbdf3a38270498bda"
           patch_file="$GITHUB_WORKSPACE/patches/usque-dns-recovery.patch"
           echo "1c756d45444cd40ff465ab0b6773a1858ddf173beb71d9830ab50520e57dd967  $patch_file" | shasum -a 256 -c
