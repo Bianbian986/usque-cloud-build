@@ -1,0 +1,41 @@
+name: Native edition - Windows TUN route ownership
+on:
+  push:
+    branches: [dev/usque-native-edition]
+    paths:
+      - patches/windows-tun-route-ownership-regression.patch
+      - .github/workflows/usque-native-windows-routing.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  route-ownership:
+    runs-on: windows-2025
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GeorgeXie2333/usque-app
+          ref: f0358c5638929e7ad76565fcbdf3a38270498bda
+          path: upstream
+          persist-credentials: false
+      - name: Test synthetic routes without changing the runner network
+        working-directory: upstream
+        env:
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ((git rev-parse HEAD) -ne 'f0358c5638929e7ad76565fcbdf3a38270498bda') { throw 'Upstream revision mismatch' }
+          $patch = Join-Path $env:GITHUB_WORKSPACE 'patches/windows-tun-route-ownership-regression.patch'
+          git apply --check $patch
+          git apply $patch
+          rustup toolchain install 1.97.1 --profile minimal
+          $test = 'windows::network::tests::tun_switch_cleanup_preserves_unowned_routes_on_both_address_families'
+          $result = cargo +1.97.1 test --locked -p usque-agent --lib $test -- --exact --test-threads=1 --color=never
+          $result | Write-Output
+          if (-not ($result -contains "test $test ... ok")) { throw 'Expected routing test did not pass' }
