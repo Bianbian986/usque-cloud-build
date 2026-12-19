@@ -24,6 +24,7 @@ EXTENSIONS = {
 }
 PATTERNS = {
     "bundle/signing/keychain": re.compile(r"io\.github\.georgexie2333\.usque\b", re.I),
+    "original application bundle name": re.compile(r"\bUsque\.app\b", re.I),
     "agent/launchd/socket": re.compile(r"\bcom\.usque\.agent\b", re.I),
     "application data": re.compile(r"Application Support/Usque(?=[/\"']|$)", re.I),
     "upstream updater": re.compile(
