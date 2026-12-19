@@ -2,137 +2,16 @@ diff --git a/crates/usque-openvpn/src/interop_tests.rs b/crates/usque-openvpn/sr
 --- a/crates/usque-openvpn/src/interop_tests.rs
 +++ b/crates/usque-openvpn/src/interop_tests.rs
 @@ -256,124 +256,159 @@
--async fn tls12_cbc_sha1_memory_tun_preserves_udp_across_renegotiation_and_stops() {
+ async fn tls12_cbc_sha1_memory_tun_preserves_udp_across_renegotiation_and_stops() {
 -    memory_transport_roundtrip(false).await;
--}
--#[tokio::test]
--async fn udp_transport_memory_tun_preserves_data_across_renegotiation_and_stops() {
--    memory_transport_roundtrip(true).await;
--}
--async fn memory_transport_roundtrip(udp: bool) {
--    let _serial = SERIAL.lock().await;
--    let peer = Peer::with_transport(false, None, udp);
--    let profile = if udp {
--        profile(CA).replace("proto tcp", "proto udp")
--    } else {
--        profile(CA)
--    };
--    let mut session = Session::start(&profile, "192.0.2.1:1194".parse().unwrap()).unwrap();
--    let mut generation = 0;
--    let mut connected_at = None;
--    let mut send_at = Instant::now();
--    let mut sent = 0_u8;
--    let mut received = 0_u8;
--    let mut max_data_frame = 0;
--    let mut network_seen = false;
--    let mut buffer = vec![0; MAX_PACKET];
--    timeout(Duration::from_secs(25), async {
--        loop {
--            while let length @ 1.. = peer.pop(&mut buffer) {
--                session
--                    .input()
--                    .receive_transport(generation, &buffer[..length])
--                    .await
--                    .unwrap();
--            }
--            if connected_at.is_some() && Instant::now() >= send_at && sent < 72 {
--                session
--                    .input()
--                    .send_ip(generation, &udp_packet(sent))
--                    .await
--                    .unwrap();
--                sent += 1;
--                send_at = Instant::now() + Duration::from_millis(250);
--            }
--            if let Ok(event) = timeout(Duration::from_millis(5), session.next_event()).await {
--                match event.unwrap() {
--                    Event::Dial { generation: next } => {
--                        assert_eq!(generation, 0, "renegotiation must keep its TCP transport");
--                        generation = next;
--                        session
--                            .input()
--                            .transport_connected(generation)
--                            .await
--                            .unwrap();
--                    }
--                    Event::TransportPacket { packet, .. } => {
--                        if packet[0] >> 3 == 6 {
--                            // P_DATA_V1
--                            max_data_frame =
--                                max_data_frame.max(packet.len() + if udp { 0 } else { 2 });
--                        }
--                        assert!(peer.receive(&packet), "{}", peer_error())
--                    }
--                    Event::Network { config, .. } => {
--                        assert_eq!(
--                            config.mtu, 1500,
--                            "an omitted PUSH_REPLY MTU uses the OpenVPN default"
--                        );
--                        assert_eq!(config.ipv4, Some("10.8.0.2".parse().unwrap()));
--                        assert_eq!(config.ipv6, None);
--                        assert_eq!(
--                            config.dns_servers,
--                            vec!["10.8.0.1".parse::<IpAddr>().unwrap()]
--                        );
--                        network_seen = true;
--                    }
--                    Event::State {
--                        name, error, fatal, ..
--                    } => {
--                        assert!(!error && !fatal, "native event {name}");
--                        if name == "CONNECTED" {
--                            connected_at.get_or_insert(Instant::now());
--                        }
--                    }
--                    Event::IpPacket { packet, .. } => {
--                        assert_eq!(packet.as_ref(), udp_packet(received));
--                        received += 1;
--                    }
--                    Event::Stopped => panic!("client stopped before cancellation"),
--                }
--            }
--            if received == 72 {
--                break;
--            }
--        }
--    })
--    .await
--    .unwrap_or_else(|_| {
--        panic!(
--            "TLS/data/renegotiation timed out: sent={sent}, received={received}, peer={}",
--            peer.count()
--        )
--    });
--    assert!(network_seen);
--    // 1500 IP + 4 packet ID + 16 CBC padding + 16 IV + 20 SHA1 HMAC
--    // + 1 opcode + 2 TCP length bytes. Compression is disabled.
--    assert_eq!(max_data_frame, if udp { 1557 } else { 1559 });
--    assert_eq!(peer.count(), 72);
--    // SAFETY: The live peer is uniquely owned on this test thread.
--    let handshakes = unsafe { usque_test_peer_handshakes(peer.0.as_ptr()) };
--    assert!(handshakes >= 2, "completed handshakes: {handshakes}");
--    // SAFETY: The live peer is uniquely owned on this test thread.
--    let data_keys = unsafe { usque_test_peer_data_keys(peer.0.as_ptr()) };
--    assert!(data_keys.count_ones() >= 2, "data key mask: {data_keys}");
--    assert!(connected_at.unwrap().elapsed() >= Duration::from_secs(7));
--    timeout(Duration::from_secs(2), session.shutdown())
--        .await
--        .unwrap()
--        .unwrap();
--    assert_eq!(
--        session.input().send_ip(generation, &udp_packet(0)).await,
--        Err(Error::Closed)
--    );
--}
--
--#[tokio::test]
-+async fn tls12_cbc_sha1_memory_tun_preserves_udp_across_renegotiation_and_stops() {
 +    memory_transport_roundtrip(false, false).await;
-+}
-+#[tokio::test]
-+async fn udp_transport_memory_tun_preserves_data_across_renegotiation_and_stops() {
+ }
+ #[tokio::test]
+ async fn udp_transport_memory_tun_preserves_data_across_renegotiation_and_stops() {
+-    memory_transport_roundtrip(true).await;
 +    memory_transport_roundtrip(true, false).await;
-+}
+ }
+-async fn memory_transport_roundtrip(udp: bool) {
 +
 +#[tokio::test]
 +async fn authenticated_openvpn_udp_uses_loopback_sockets_without_warp() {
@@ -140,13 +19,14 @@ diff --git a/crates/usque-openvpn/src/interop_tests.rs b/crates/usque-openvpn/sr
 +}
 +
 +async fn memory_transport_roundtrip(udp: bool, loopback: bool) {
-+    let _serial = SERIAL.lock().await;
-+    let peer = Peer::with_transport(false, None, udp);
-+    let profile = if udp {
-+        profile(CA).replace("proto tcp", "proto udp")
-+    } else {
-+        profile(CA)
-+    };
+     let _serial = SERIAL.lock().await;
+     let peer = Peer::with_transport(false, None, udp);
+     let profile = if udp {
+         profile(CA).replace("proto tcp", "proto udp")
+     } else {
+         profile(CA)
+     };
+-    let mut session = Session::start(&profile, "192.0.2.1:1194".parse().unwrap()).unwrap();
 +    let sockets = if loopback {
 +        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
 +        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -161,18 +41,18 @@ diff --git a/crates/usque-openvpn/src/interop_tests.rs b/crates/usque-openvpn/sr
 +        |(_, server)| server.local_addr().unwrap(),
 +    );
 +    let mut session = Session::start(&profile, remote).unwrap();
-+    let mut generation = 0;
-+    let mut connected_at = None;
-+    let mut send_at = Instant::now();
-+    let mut sent = 0_u8;
-+    let mut received = 0_u8;
-+    let mut max_data_frame = 0;
-+    let mut network_seen = false;
-+    let mut buffer = vec![0; MAX_PACKET];
+     let mut generation = 0;
+     let mut connected_at = None;
+     let mut send_at = Instant::now();
+     let mut sent = 0_u8;
+     let mut received = 0_u8;
+     let mut max_data_frame = 0;
+     let mut network_seen = false;
+     let mut buffer = vec![0; MAX_PACKET];
 +    let mut socket_buffer = vec![0; MAX_PACKET];
-+    timeout(Duration::from_secs(25), async {
-+        loop {
-+            while let length @ 1.. = peer.pop(&mut buffer) {
+     timeout(Duration::from_secs(25), async {
+         loop {
+             while let length @ 1.. = peer.pop(&mut buffer) {
 +                let incoming = if let Some((client, server)) = &sockets {
 +                    assert_eq!(server.send(&buffer[..length]).await.unwrap(), length);
 +                    let actual = client.recv(&mut socket_buffer).await.unwrap();
@@ -181,38 +61,40 @@ diff --git a/crates/usque-openvpn/src/interop_tests.rs b/crates/usque-openvpn/sr
 +                } else {
 +                    &buffer[..length]
 +                };
-+                session
-+                    .input()
+                 session
+                     .input()
+-                    .receive_transport(generation, &buffer[..length])
 +                    .receive_transport(generation, incoming)
-+                    .await
-+                    .unwrap();
-+            }
-+            if connected_at.is_some() && Instant::now() >= send_at && sent < 72 {
-+                session
-+                    .input()
-+                    .send_ip(generation, &udp_packet(sent))
-+                    .await
-+                    .unwrap();
-+                sent += 1;
-+                send_at = Instant::now() + Duration::from_millis(250);
-+            }
-+            if let Ok(event) = timeout(Duration::from_millis(5), session.next_event()).await {
-+                match event.unwrap() {
-+                    Event::Dial { generation: next } => {
-+                        assert_eq!(generation, 0, "renegotiation must keep its TCP transport");
-+                        generation = next;
-+                        session
-+                            .input()
-+                            .transport_connected(generation)
-+                            .await
-+                            .unwrap();
-+                    }
-+                    Event::TransportPacket { packet, .. } => {
-+                        if packet[0] >> 3 == 6 {
-+                            // P_DATA_V1
-+                            max_data_frame =
-+                                max_data_frame.max(packet.len() + if udp { 0 } else { 2 });
-+                        }
+                     .await
+                     .unwrap();
+             }
+             if connected_at.is_some() && Instant::now() >= send_at && sent < 72 {
+                 session
+                     .input()
+                     .send_ip(generation, &udp_packet(sent))
+                     .await
+                     .unwrap();
+                 sent += 1;
+                 send_at = Instant::now() + Duration::from_millis(250);
+             }
+             if let Ok(event) = timeout(Duration::from_millis(5), session.next_event()).await {
+                 match event.unwrap() {
+                     Event::Dial { generation: next } => {
+                         assert_eq!(generation, 0, "renegotiation must keep its TCP transport");
+                         generation = next;
+                         session
+                             .input()
+                             .transport_connected(generation)
+                             .await
+                             .unwrap();
+                     }
+                     Event::TransportPacket { packet, .. } => {
+                         if packet[0] >> 3 == 6 {
+                             // P_DATA_V1
+                             max_data_frame =
+                                 max_data_frame.max(packet.len() + if udp { 0 } else { 2 });
+                         }
+-                        assert!(peer.receive(&packet), "{}", peer_error())
 +                        if let Some((client, server)) = &sockets {
 +                            assert_eq!(client.send(&packet).await.unwrap(), packet.len());
 +                            let actual = server.recv(&mut socket_buffer).await.unwrap();
@@ -221,67 +103,67 @@ diff --git a/crates/usque-openvpn/src/interop_tests.rs b/crates/usque-openvpn/sr
 +                        } else {
 +                            assert!(peer.receive(&packet), "{}", peer_error());
 +                        }
-+                    }
-+                    Event::Network { config, .. } => {
-+                        assert_eq!(
-+                            config.mtu, 1500,
-+                            "an omitted PUSH_REPLY MTU uses the OpenVPN default"
-+                        );
-+                        assert_eq!(config.ipv4, Some("10.8.0.2".parse().unwrap()));
-+                        assert_eq!(config.ipv6, None);
-+                        assert_eq!(
-+                            config.dns_servers,
-+                            vec!["10.8.0.1".parse::<IpAddr>().unwrap()]
-+                        );
-+                        network_seen = true;
-+                    }
-+                    Event::State {
-+                        name, error, fatal, ..
-+                    } => {
-+                        assert!(!error && !fatal, "native event {name}");
-+                        if name == "CONNECTED" {
-+                            connected_at.get_or_insert(Instant::now());
-+                        }
-+                    }
-+                    Event::IpPacket { packet, .. } => {
-+                        assert_eq!(packet.as_ref(), udp_packet(received));
-+                        received += 1;
-+                    }
-+                    Event::Stopped => panic!("client stopped before cancellation"),
-+                }
-+            }
-+            if received == 72 {
-+                break;
-+            }
-+        }
-+    })
-+    .await
-+    .unwrap_or_else(|_| {
-+        panic!(
-+            "TLS/data/renegotiation timed out: sent={sent}, received={received}, peer={}",
-+            peer.count()
-+        )
-+    });
-+    assert!(network_seen);
-+    // 1500 IP + 4 packet ID + 16 CBC padding + 16 IV + 20 SHA1 HMAC
-+    // + 1 opcode + 2 TCP length bytes. Compression is disabled.
-+    assert_eq!(max_data_frame, if udp { 1557 } else { 1559 });
-+    assert_eq!(peer.count(), 72);
-+    // SAFETY: The live peer is uniquely owned on this test thread.
-+    let handshakes = unsafe { usque_test_peer_handshakes(peer.0.as_ptr()) };
-+    assert!(handshakes >= 2, "completed handshakes: {handshakes}");
-+    // SAFETY: The live peer is uniquely owned on this test thread.
-+    let data_keys = unsafe { usque_test_peer_data_keys(peer.0.as_ptr()) };
-+    assert!(data_keys.count_ones() >= 2, "data key mask: {data_keys}");
-+    assert!(connected_at.unwrap().elapsed() >= Duration::from_secs(7));
-+    timeout(Duration::from_secs(2), session.shutdown())
-+        .await
-+        .unwrap()
-+        .unwrap();
-+    assert_eq!(
-+        session.input().send_ip(generation, &udp_packet(0)).await,
-+        Err(Error::Closed)
-+    );
-+}
-+
-+#[tokio::test]
+                     }
+                     Event::Network { config, .. } => {
+                         assert_eq!(
+                             config.mtu, 1500,
+                             "an omitted PUSH_REPLY MTU uses the OpenVPN default"
+                         );
+                         assert_eq!(config.ipv4, Some("10.8.0.2".parse().unwrap()));
+                         assert_eq!(config.ipv6, None);
+                         assert_eq!(
+                             config.dns_servers,
+                             vec!["10.8.0.1".parse::<IpAddr>().unwrap()]
+                         );
+                         network_seen = true;
+                     }
+                     Event::State {
+                         name, error, fatal, ..
+                     } => {
+                         assert!(!error && !fatal, "native event {name}");
+                         if name == "CONNECTED" {
+                             connected_at.get_or_insert(Instant::now());
+                         }
+                     }
+                     Event::IpPacket { packet, .. } => {
+                         assert_eq!(packet.as_ref(), udp_packet(received));
+                         received += 1;
+                     }
+                     Event::Stopped => panic!("client stopped before cancellation"),
+                 }
+             }
+             if received == 72 {
+                 break;
+             }
+         }
+     })
+     .await
+     .unwrap_or_else(|_| {
+         panic!(
+             "TLS/data/renegotiation timed out: sent={sent}, received={received}, peer={}",
+             peer.count()
+         )
+     });
+     assert!(network_seen);
+     // 1500 IP + 4 packet ID + 16 CBC padding + 16 IV + 20 SHA1 HMAC
+     // + 1 opcode + 2 TCP length bytes. Compression is disabled.
+     assert_eq!(max_data_frame, if udp { 1557 } else { 1559 });
+     assert_eq!(peer.count(), 72);
+     // SAFETY: The live peer is uniquely owned on this test thread.
+     let handshakes = unsafe { usque_test_peer_handshakes(peer.0.as_ptr()) };
+     assert!(handshakes >= 2, "completed handshakes: {handshakes}");
+     // SAFETY: The live peer is uniquely owned on this test thread.
+     let data_keys = unsafe { usque_test_peer_data_keys(peer.0.as_ptr()) };
+     assert!(data_keys.count_ones() >= 2, "data key mask: {data_keys}");
+     assert!(connected_at.unwrap().elapsed() >= Duration::from_secs(7));
+     timeout(Duration::from_secs(2), session.shutdown())
+         .await
+         .unwrap()
+         .unwrap();
+     assert_eq!(
+         session.input().send_ip(generation, &udp_packet(0)).await,
+         Err(Error::Closed)
+     );
+ }
+ 
+ #[tokio::test]
