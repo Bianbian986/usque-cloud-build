@@ -1,0 +1,16 @@
+diff --git a/crates/usque-engine/tests/macos_tun_exit.rs b/crates/usque-engine/tests/macos_tun_exit.rs
+--- a/crates/usque-engine/tests/macos_tun_exit.rs
++++ b/crates/usque-engine/tests/macos_tun_exit.rs
+@@ -608,8 +608,12 @@
+         || phase(&socket) == v1::ConnectionPhase::Reconnecting,
+     );
+     assert_eq!(agent_status()["protectionRetained"], true);
+     disconnect(&socket, &baseline);
++    // A repeated request after recovery must stay clean, including DNS/routes
++    // and the privileged helper. Do not depend on quitting the engine for it.
++    disconnect(&socket, &baseline);
++    println!("Repeated Disconnect confirmed clean before engine exit.");
+     normal_exit(child, &socket);
+     println!(
+         "Verified peer-loss reconnect, explicit disconnect, restored DNS/routes and ordinary exit."
+     );
