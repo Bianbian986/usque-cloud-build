@@ -10,7 +10,12 @@ permissions:
   contents: read
 jobs:
   authenticated-loopback:
-    runs-on: ubuntu-24.04
+    name: ${{ matrix.os }} authenticated UDP loopback
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, macos-26]
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -24,9 +29,17 @@ jobs:
           persist-credentials: false
       - name: Exercise authenticated OpenVPN over local UDP without WARP
         working-directory: upstream
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
         shell: bash
         run: |
           set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = f0358c5638929e7ad76565fcbdf3a38270498bda
+          if [ "$(uname -s)" = Darwin ]; then
+            test "$(uname -m)" = arm64
+            sw_vers -productVersion
+          fi
           p="$GITHUB_WORKSPACE/patches/openvpn-loopback-udp-interop.patch"
           git apply --check "$p"
           git apply "$p"
