@@ -71,6 +71,16 @@ jobs:
           xmllint --noout "$project/xcshareddata/xcschemes/Runner.xcscheme"
           grep -F 'BuildableName = "AetherLinkNative.app"' "$project/xcshareddata/xcschemes/Runner.xcscheme"
           grep -F '.aetherlink-native-update' upstream/tool/macos-maintenance/Maintenance.swift
+      - name: Verify this edition cannot discover original USQUE releases
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          patch_file="$GITHUB_WORKSPACE/patches/native-disable-upstream-update.patch"
+          git apply --check "$patch_file"
+          git apply "$patch_file"
+          cargo +1.97.1 test --locked -p usque-core --lib original_release_feed_is_disabled_before_any_request -- --color never | tee "$RUNNER_TEMP/native-update-guard.txt"
+          grep -F 'original_release_feed_is_disabled_before_any_request ... ok' "$RUNNER_TEMP/native-update-guard.txt"
       - name: Build the Engine and Agent using test-only TUN features
         working-directory: upstream
         shell: bash
