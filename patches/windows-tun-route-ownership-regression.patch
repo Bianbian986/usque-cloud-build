@@ -1,0 +1,42 @@
+diff --git a/crates/usque-agent/src/windows/network.rs b/crates/usque-agent/src/windows/network.rs
+--- a/crates/usque-agent/src/windows/network.rs
++++ b/crates/usque-agent/src/windows/network.rs
+@@ -1700,7 +1700,38 @@
+     }
+ 
++    #[test]
++    fn tun_switch_cleanup_preserves_unowned_routes_on_both_address_families() {
++        let old_tunnel_v4 = fake_route("0.0.0.0/0".parse().unwrap());
++        let old_tunnel_v6 = fake_route("::/0".parse().unwrap());
++        let foreign_v4 = RouteReceipt {
++            interface_luid: 9,
++            owned: false,
++            ..old_tunnel_v4.clone()
++        };
++        let foreign_v6 = RouteReceipt {
++            interface_luid: 9,
++            owned: false,
++            ..old_tunnel_v6.clone()
++        };
++        let mut removed = Vec::new();
++        restore_routes_guarded(
++            &[foreign_v4, old_tunnel_v4, foreign_v6, old_tunnel_v6],
++            &[],
++            None,
++            |_| panic!("a live owned adapter should not need retired-route lookup"),
++            |route| {
++                assert_eq!(route.interface_luid, 7);
++                removed.push(route.destination.clone());
++                Ok(())
++            },
++            |_| panic!("no prior routes were replaced"),
++        )
++        .unwrap();
++        assert_eq!(removed, ["::/0", "0.0.0.0/0"]);
++    }
++
+     #[test]
+     fn retired_tun_routes_are_verified_individually_and_never_deleted_on_a_replacement() {
+         let tunnel = RouteReceipt {
+             interface_luid: 7,
+             ..fake_route("0.0.0.0/0".parse().unwrap())
