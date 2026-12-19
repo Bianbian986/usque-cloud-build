@@ -1,0 +1,36 @@
+name: Native edition - OpenVPN loopback UDP interoperability
+on:
+  push:
+    branches: [dev/usque-native-edition]
+    paths:
+      - '.github/workflows/usque-native-openvpn-loopback.yml'
+      - 'patches/openvpn-loopback-udp-interop.patch'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  authenticated-loopback:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GeorgeXie2333/usque-app
+          ref: f0358c5638929e7ad76565fcbdf3a38270498bda
+          path: upstream
+          persist-credentials: false
+      - name: Exercise authenticated OpenVPN over local UDP without WARP
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          p="$GITHUB_WORKSPACE/patches/openvpn-loopback-udp-interop.patch"
+          git apply --check "$p"
+          git apply "$p"
+          python3 tool/check_openvpn_sources.py
+          rustup toolchain install 1.97.1 --profile minimal
+          cargo +1.97.1 test --locked -p usque-openvpn --features interop-test authenticated_openvpn_udp_uses_loopback_sockets_without_warp -- --color never | tee "$RUNNER_TEMP/openvpn-loopback.txt"
+          grep -F 'authenticated_openvpn_udp_uses_loopback_sockets_without_warp ... ok' "$RUNNER_TEMP/openvpn-loopback.txt"
