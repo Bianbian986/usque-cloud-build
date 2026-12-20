@@ -1,7 +1,77 @@
 diff --git a/crates/usque-agent/src/macos/backend.rs b/crates/usque-agent/src/macos/backend.rs
 --- a/crates/usque-agent/src/macos/backend.rs
 +++ b/crates/usque-agent/src/macos/backend.rs
-@@ -615,68 +615,81 @@
+@@ -567,6 +567,69 @@
+             .previous_rules = None;
+         self.save()
+     }
++    // Install the journaled startup guard before device addresses, DNS or routes exist.
++    // Callers supply only the control peers of their own mode.
++    fn install_startup_protection(
++        &mut self,
++        fence: Fence,
++        control_api_candidates: Vec<SocketAddr>,
++    ) -> io::Result<()> {
++        self.require_certain()?;
++        if self.receipts.is_some() {
++            return Err(io::Error::other("native resources require recovery"));
++        }
++        let network = self.preflight()?;
++        let anchor = firewall::anchor(fence.session);
++        if !firewall::read(&mut self.runner, &anchor)?.is_empty() {
++            return Err(io::Error::other("PF anchor already exists"));
++        }
++        let text = firewall::rules(&network, None, &[])?;
++        let intended = firewall::canonical(&mut self.runner, &anchor, &text)?;
++        self.receipts = Some(NativeReceipts {
++            boot: (self.boot)()?,
++            control_api_candidates,
++            fence,
++            pf: Some(PfReceipt {
++                removal_intended: false,
++                anchor: anchor.clone(),
++                enable_intended: false,
++                enable_token: None,
++                reference: None,
++                previous_rules: Some(String::new()),
++                intended_rules: intended.clone(),
++                restored: false,
++            }),
++            interface: None,
++            dns: vec![],
++            routes: vec![],
++        });
++        self.network = Some(network);
++        self.save()?;
++        firewall::replace(&mut self.runner, &anchor, &intended)?;
++        let pf = self.receipts.as_mut().unwrap().pf.as_mut().unwrap();
++        pf.previous_rules = None;
++        pf.enable_intended = true;
++        self.save()?;
++        let reference = super::pf_reference::acquire(&mut self.runner)?;
++        let token = reference.token;
++        self.receipts
++            .as_mut()
++            .unwrap()
++            .pf
++            .as_mut()
++            .unwrap()
++            .enable_token = Some(token);
++        self.receipts
++            .as_mut()
++            .unwrap()
++            .pf
++            .as_mut()
++            .unwrap()
++            .reference = Some(reference);
++        self.save()?;
++        firewall::preflight(&mut self.runner, Some(&anchor))?;
++        Ok(())
++    }
+ }
+ fn unavailable() -> io::Error {
+     io::Error::other("macOS native session unavailable")
+@@ -615,68 +678,17 @@
          self.network = Some(network);
          self.replace_permits(&[])
      }
@@ -67,70 +137,6 @@ diff --git a/crates/usque-agent/src/macos/backend.rs b/crates/usque-agent/src/ma
 -                self.save()?;
 -                firewall::preflight(&mut self.runner, Some(&anchor))?;
 -            }
-+    // Install the journaled startup guard before device addresses, DNS or routes exist.
-+    // Callers supply only the control peers of their own mode.
-+    fn install_startup_protection(
-+        &mut self,
-+        fence: Fence,
-+        control_api_candidates: Vec<SocketAddr>,
-+    ) -> io::Result<()> {
-+        self.require_certain()?;
-+        if self.receipts.is_some() {
-+            return Err(io::Error::other("native resources require recovery"));
-+        }
-+        let network = self.preflight()?;
-+        let anchor = firewall::anchor(fence.session);
-+        if !firewall::read(&mut self.runner, &anchor)?.is_empty() {
-+            return Err(io::Error::other("PF anchor already exists"));
-+        }
-+        let text = firewall::rules(&network, None, &[])?;
-+        let intended = firewall::canonical(&mut self.runner, &anchor, &text)?;
-+        self.receipts = Some(NativeReceipts {
-+            boot: (self.boot)()?,
-+            control_api_candidates,
-+            fence,
-+            pf: Some(PfReceipt {
-+                removal_intended: false,
-+                anchor: anchor.clone(),
-+                enable_intended: false,
-+                enable_token: None,
-+                reference: None,
-+                previous_rules: Some(String::new()),
-+                intended_rules: intended.clone(),
-+                restored: false,
-+            }),
-+            interface: None,
-+            dns: vec![],
-+            routes: vec![],
-+        });
-+        self.network = Some(network);
-+        self.save()?;
-+        firewall::replace(&mut self.runner, &anchor, &intended)?;
-+        let pf = self.receipts.as_mut().unwrap().pf.as_mut().unwrap();
-+        pf.previous_rules = None;
-+        pf.enable_intended = true;
-+        self.save()?;
-+        let reference = super::pf_reference::acquire(&mut self.runner)?;
-+        let token = reference.token;
-+        self.receipts
-+            .as_mut()
-+            .unwrap()
-+            .pf
-+            .as_mut()
-+            .unwrap()
-+            .enable_token = Some(token);
-+        self.receipts
-+            .as_mut()
-+            .unwrap()
-+            .pf
-+            .as_mut()
-+            .unwrap()
-+            .reference = Some(reference);
-+        self.save()?;
-+        firewall::preflight(&mut self.runner, Some(&anchor))?;
-+        Ok(())
-+    }
-+
 +    fn apply_and_verify(&mut self, fence: Fence, step: Step) -> io::Result<()> {
 +        self.require_certain()?;
 +        match step {
