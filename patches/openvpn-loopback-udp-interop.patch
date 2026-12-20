@@ -1,24 +1,29 @@
 diff --git a/crates/usque-openvpn/src/interop_tests.rs b/crates/usque-openvpn/src/interop_tests.rs
 --- a/crates/usque-openvpn/src/interop_tests.rs
 +++ b/crates/usque-openvpn/src/interop_tests.rs
-@@ -256,124 +256,159 @@
+@@ -256,124 +256,164 @@
  async fn tls12_cbc_sha1_memory_tun_preserves_udp_across_renegotiation_and_stops() {
 -    memory_transport_roundtrip(false).await;
-+    memory_transport_roundtrip(false, false).await;
++    memory_transport_roundtrip(false, None).await;
  }
  #[tokio::test]
  async fn udp_transport_memory_tun_preserves_data_across_renegotiation_and_stops() {
 -    memory_transport_roundtrip(true).await;
-+    memory_transport_roundtrip(true, false).await;
++    memory_transport_roundtrip(true, None).await;
  }
 -async fn memory_transport_roundtrip(udp: bool) {
 +
 +#[tokio::test]
 +async fn authenticated_openvpn_udp_uses_loopback_sockets_without_warp() {
-+    memory_transport_roundtrip(true, true).await;
++    memory_transport_roundtrip(true, Some("127.0.0.1:0")).await;
 +}
 +
-+async fn memory_transport_roundtrip(udp: bool, loopback: bool) {
++#[tokio::test]
++async fn authenticated_openvpn_udp_uses_loopback_sockets_without_warp_ipv6() {
++    memory_transport_roundtrip(true, Some("[::1]:0")).await;
++}
++
++async fn memory_transport_roundtrip(udp: bool, loopback: Option<&str>) {
      let _serial = SERIAL.lock().await;
      let peer = Peer::with_transport(false, None, udp);
      let profile = if udp {
@@ -27,9 +32,9 @@ diff --git a/crates/usque-openvpn/src/interop_tests.rs b/crates/usque-openvpn/sr
          profile(CA)
      };
 -    let mut session = Session::start(&profile, "192.0.2.1:1194".parse().unwrap()).unwrap();
-+    let sockets = if loopback {
-+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
++    let sockets = if let Some(local) = loopback {
++        let client = tokio::net::UdpSocket::bind(local).await.unwrap();
++        let server = tokio::net::UdpSocket::bind(local).await.unwrap();
 +        client.connect(server.local_addr().unwrap()).await.unwrap();
 +        server.connect(client.local_addr().unwrap()).await.unwrap();
 +        Some((client, server))
