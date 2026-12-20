@@ -1,0 +1,93 @@
+diff --git a/crates/usque-agent/src/macos/backend.rs b/crates/usque-agent/src/macos/backend.rs
+--- a/crates/usque-agent/src/macos/backend.rs
++++ b/crates/usque-agent/src/macos/backend.rs
+@@ -21,6 +21,89 @@
+ };
+ use usque_ipc::agent_v1::MacosSocketPurpose;
+ 
++/// Immutable standalone dial identity. This is a match constraint, not a
++/// permit: the Agent must still check the active transaction before use.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct StandaloneOpenVpnScope {
++    fence: Fence,
++    profile_id: uuid::Uuid,
++    endpoint: SocketAddr,
++}
++
++impl StandaloneOpenVpnScope {
++    pub fn new(fence: Fence, profile_id: uuid::Uuid, endpoint: SocketAddr) -> io::Result<Self> {
++        if fence.session.is_nil()
++            || fence.configuration == 0
++            || fence.network == 0
++            || profile_id.is_nil()
++            || endpoint.port() == 0
++            || !usable_address(endpoint.ip())
++        {
++            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid OpenVPN dial scope"));
++        }
++
++        Ok(Self { fence, profile_id, endpoint })
++    }
++
++    pub fn matches_udp(&self, fence: Fence, endpoint: SocketAddr, protocol: u8) -> bool {
++        self.fence == fence && self.endpoint == endpoint && protocol == 17
++    }
++
++    /// Do not permit finalization to replace the prepared dial identity.
++    pub fn check_finalization(&self, final_scope: &Self) -> io::Result<()> {
++        if self != final_scope {
++            return Err(io::Error::new(
++                io::ErrorKind::PermissionDenied,
++                "OpenVPN dial scope changed during finalization",
++            ));
++        }
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++mod standalone_openvpn_scope_tests {
++    use super::*;
++
++    #[test]
++    fn standalone_openvpn_scope_requires_exact_session_profile_and_udp_peer() {
++        let fence = Fence {
++            session: uuid::Uuid::from_u128(1),
++            configuration: 3,
++            network: 5,
++        };
++        let profile = uuid::Uuid::from_u128(2);
++        for endpoint in ["192.0.2.50:1194", "[2001:db8::50]:1194"] {
++            let peer = endpoint.parse::<SocketAddr>().unwrap();
++            let other_port = SocketAddr::new(peer.ip(), 1195);
++            let scope = StandaloneOpenVpnScope::new(fence, profile, peer).unwrap();
++            assert!(scope.matches_udp(fence, peer, 17));
++            assert!(!scope.matches_udp(fence, peer, 6));
++            assert!(!scope.matches_udp(fence, other_port, 17));
++            for stale in [
++                Fence { session: uuid::Uuid::from_u128(7), ..fence },
++                Fence { configuration: 2, ..fence },
++                Fence { network: 4, ..fence },
++            ] {
++                assert!(!scope.matches_udp(stale, peer, 17));
++                assert!(scope.check_finalization(
++                    &StandaloneOpenVpnScope::new(stale, profile, peer).unwrap()
++                ).is_err());
++            }
++            assert!(scope.check_finalization(
++                &StandaloneOpenVpnScope::new(fence, profile, other_port).unwrap()
++            ).is_err());
++            assert!(scope.check_finalization(
++                &StandaloneOpenVpnScope::new(fence, uuid::Uuid::from_u128(3), peer).unwrap()
++            ).is_err());
++            assert!(scope.check_finalization(&scope).is_ok());
++        }
++        for bad in ["127.0.0.1:1194", "0.0.0.0:1194", "192.0.2.50:0", "[ff02::1]:1194"] {
++            assert!(StandaloneOpenVpnScope::new(fence, profile, bad.parse().unwrap()).is_err());
++        }
++    }
++}
++
+ #[derive(Debug, Clone)]
+ pub struct MacosActiveProbeLease {
+     pub lease_id: u64,
