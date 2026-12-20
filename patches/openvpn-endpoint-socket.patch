@@ -12,7 +12,7 @@ diff --git a/crates/usque-transport/src/lib.rs b/crates/usque-transport/src/lib.
 diff --git a/crates/usque-transport/src/socket.rs b/crates/usque-transport/src/socket.rs
 --- a/crates/usque-transport/src/socket.rs
 +++ b/crates/usque-transport/src/socket.rs
-@@ -261,6 +261,166 @@
+@@ -261,6 +261,214 @@
      socket.send_to(bytes, remote).await
  }
  
@@ -129,6 +129,54 @@ diff --git a/crates/usque-transport/src/socket.rs b/crates/usque-transport/src/s
 +        fn drop(&mut self) {
 +            self.0.store(true, Ordering::SeqCst);
 +        }
++    }
++
++    #[tokio::test]
++    async fn openvpn_endpoint_udp_drive_sends_then_cancels() {
++        use std::time::Duration;
++        use tokio::time::timeout;
++        use tokio_util::sync::CancellationToken;
++        use usque_openvpn::{Event, Session};
++
++        const CA: &str = include_str!("../../usque-openvpn/tests/fixtures/ca.crt");
++        const CERT: &str = include_str!("../../usque-openvpn/tests/fixtures/client.crt");
++        const KEY: &str = include_str!("../../usque-openvpn/tests/fixtures/client.key");
++        let profile = format!(
++            "client\ndev tun\nproto udp\nremote 192.0.2.1 1194\n             cipher AES-128-CBC\ndata-ciphers AES-128-CBC\nauth SHA1\n             tls-version-min 1.2\nremote-cert-tls server\n             <ca>\n{CA}</ca>\n<cert>\n{CERT}</cert>\n<key>\n{KEY}</key>\n"
++        );
++        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
++        let endpoint = server.local_addr().unwrap();
++        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
++        let caller = client.local_addr().unwrap();
++        client.connect(endpoint).await.unwrap();
++        let dropped = Arc::new(AtomicBool::new(false));
++        let lease = DirectEgressLease::hold_for_generation(DropFlag(Arc::clone(&dropped)), 23);
++        let io = OpenVpnEndpointUdp::from_prepared(client, lease, endpoint, 23).unwrap();
++        let mut session = Session::start(&profile, endpoint).unwrap();
++        let (transport, _ip) = session.split_packet_outputs().unwrap();
++        let generation = timeout(Duration::from_secs(5), async {
++            loop {
++                match session.next_event().await.unwrap() {
++                    Event::Dial { generation } => break generation,
++                    Event::State { error: true, name, .. } => panic!("OpenVPN: {name}"),
++                    Event::Stopped => panic!("OpenVPN stopped before dialing"),
++                    _ => {}
++                }
++            }
++        }).await.unwrap();
++        let cancel = CancellationToken::new();
++        let task = tokio::spawn(io.drive(session.input(), transport, generation, cancel.clone()));
++        let mut packet = [0; 2048];
++        let (n, source) = timeout(Duration::from_secs(5), server.recv_from(&mut packet))
++            .await.unwrap().unwrap();
++        assert!(n > 0);
++        assert_eq!(source, caller);
++        assert!(!dropped.load(Ordering::SeqCst));
++        cancel.cancel();
++        timeout(Duration::from_secs(2), task).await.unwrap().unwrap().unwrap();
++        assert!(dropped.load(Ordering::SeqCst));
++        drop(UdpSocket::bind(caller).await.unwrap());
++        session.shutdown().await.unwrap();
 +    }
 +
 +    #[tokio::test]
