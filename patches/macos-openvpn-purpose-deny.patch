@@ -59,3 +59,47 @@ diff --git a/crates/usque-agent/src/macos/backend.rs b/crates/usque-agent/src/ma
              MacosSocketPurpose::Direct => self.active,
              MacosSocketPurpose::Control => {
                  protocol == 6 && plan.control_api_candidates.contains(&remote)
+diff --git a/crates/usque-agent/src/macos/backend/tests.rs b/crates/usque-agent/src/macos/backend/tests.rs
+--- a/crates/usque-agent/src/macos/backend/tests.rs
++++ b/crates/usque-agent/src/macos/backend/tests.rs
+@@ -335,6 +335,40 @@
+     assert_eq!(backend.runner.loads, 0);
+ }
+ 
++#[test]
++fn standalone_openvpn_never_inherits_a_warp_endpoint_grant() {
++    let (_dir, mut backend, _) = fixture();
++    let endpoint = "192.0.2.2:443";
++    let wire = usque_ipc::agent_v1::TunnelPlan {
++        profile_id: Uuid::new_v4().to_string(),
++        endpoint: endpoint.into(),
++        control_api_candidates: vec!["192.0.2.3:443".into()],
++        assigned_ipv4: "172.16.0.2/32".into(),
++        dns_servers: vec!["198.18.0.1".into()],
++        defer_network_configuration: true,
++        mtu: 1280,
++        split_dns: true,
++        ..Default::default()
++    };
++    backend.set_plan(ValidatedTunnelPlan::from_macos_prepare(wire).unwrap()).unwrap();
++    backend.network = Some(physical(&[]).unwrap());
++    let remote = endpoint.parse().unwrap();
++    for active in [false, true] {
++        if active {
++            backend.set_active();
++        }
++        assert!(backend.authorize_destination(remote, 17, MacosSocketPurpose::Masque).is_ok());
++        for protocol in [6, 17] {
++            let err = backend.authorize_destination(
++                remote, protocol, MacosSocketPurpose::OpenVpnEndpoint,
++            ).unwrap_err();
++            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
++        }
++    }
++    assert!(backend.leases.is_empty());
++    assert_eq!(backend.runner.loads, 0);
++}
++
+ #[test]
+ fn ordinary_empty_recovery_needs_no_network_mutation() {
+     let (_dir, mut backend, fence) = fixture();
