@@ -21,3 +21,9 @@ Test the same package users install on macOS 15 and 26, including imported profi
 
 ### Prove that packets crossed the intended macOS interface
 On a disposable worker, reserve a synthetic destination and snapshot its route and both default routes before startup. Verify the agent reports ownership of the interface it created; do not infer ownership from an interface number or mere log text. Send a unique payload and require receipt on the controlled peer, not just on the sending interface. Confirm the endpoint socket remains outside the new interface, while the synthetic destination uses it. After a second Disconnect, re-read routes and DNS against the original snapshot and verify the app created no surviving interface or socket. Do not reuse the older standalone smoke test's external OpenVPN CLI as evidence for the embedded engine.
+
+## macOS Agent integration boundary
+
+At the pinned upstream revision, `crates/usque-engine/src/macos_socket.rs` maps transport socket purposes to existing Agent purposes; it has no standalone OpenVPN purpose. Do not reuse `Masque`, `Direct`, `Control`, or `EndpointProbe` to bring this feature up. Add a distinct UDP-only Agent request purpose scoped to the selected OpenVPN endpoint in the current session and physical network generation. An older helper that cannot recognize this purpose must reject the mode before dial or route takeover.
+
+Before supplying that socket to the in-process OpenVPN worker, test Agent rejection of a different address, port, protocol, or stale session or network generation. The authorized socket must remain owned by the same connection and be closed on cancellation before releasing its route permit. Existing WARP and chain mode behavior must remain unchanged. Keep profile selection and authentication separate from authorizing endpoint traffic: the endpoint permit is not authorization to release application traffic before peer authentication and TUN verification.
