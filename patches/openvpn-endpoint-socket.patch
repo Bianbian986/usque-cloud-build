@@ -12,7 +12,7 @@ diff --git a/crates/usque-transport/src/lib.rs b/crates/usque-transport/src/lib.
 diff --git a/crates/usque-transport/src/socket.rs b/crates/usque-transport/src/socket.rs
 --- a/crates/usque-transport/src/socket.rs
 +++ b/crates/usque-transport/src/socket.rs
-@@ -261,6 +261,110 @@
+@@ -261,6 +261,166 @@
      socket.send_to(bytes, remote).await
  }
  
@@ -50,6 +50,62 @@ diff --git a/crates/usque-transport/src/socket.rs b/crates/usque-transport/src/s
 +            ));
 +        }
 +        Ok(prepared)
++    }
++
++    /// Binds one native OpenVPN dial generation to the prepared endpoint.
++    /// Pass the transport-only output from Session::split_packet_outputs.
++    /// The caller still owns the Session, its readiness checks, and shutdown.
++    pub async fn drive(
++        self,
++        input: usque_openvpn::Input,
++        mut output: usque_openvpn::Output,
++        dial_generation: u64,
++        stop: tokio_util::sync::CancellationToken,
++    ) -> std::io::Result<()> {
++        fn core_error(error: usque_openvpn::Error) -> std::io::Error {
++            std::io::Error::other(error)
++        }
++
++        let transfer = async {
++            input.transport_connected(dial_generation).await.map_err(core_error)?;
++            let mut datagram = vec![0u8; 65_536];
++            loop {
++                tokio::select! {
++                    event = output.next_event() => match event.map_err(core_error)? {
++                        usque_openvpn::Event::TransportPacket { generation, packet }
++                            if generation == dial_generation =>
++                        {
++                            if self.send(&packet).await? != packet.len() {
++                                return Err(std::io::Error::new(
++                                    std::io::ErrorKind::WriteZero,
++                                    "incomplete OpenVPN UDP datagram",
++                                ));
++                            }
++                        }
++                        usque_openvpn::Event::Stopped => return Ok(()),
++                        _ => return Err(std::io::Error::other(
++                            "unexpected OpenVPN transport event or dial generation",
++                        )),
++                    },
++                    length = self.recv(&mut datagram) => {
++                        let length = length?;
++                        if length != 0 {
++                            input.receive_transport(dial_generation, &datagram[..length])
++                                .await.map_err(core_error)?;
++                        }
++                    }
++                }
++            }
++        };
++        let result = tokio::select! {
++            biased;
++            _ = stop.cancelled() => Ok(()),
++            result = transfer => result,
++        };
++        if result.is_err() {
++            input.stop();
++        }
++        result
 +    }
 +
 +    pub async fn send(&self, datagram: &[u8]) -> std::io::Result<usize> {
