@@ -47,3 +47,4 @@ jobs:
           rustup toolchain install 1.97.1 --profile minimal
           cargo +1.97.1 test --locked -p usque-openvpn --features interop-test authenticated_openvpn_udp_uses_loopback_sockets_without_warp -- --color never | tee "$RUNNER_TEMP/openvpn-loopback.txt"
           grep -F 'authenticated_openvpn_udp_uses_loopback_sockets_without_warp ... ok' "$RUNNER_TEMP/openvpn-loopback.txt"
+          grep -F 'authenticated_openvpn_udp_uses_loopback_sockets_without_warp_ipv6 ... ok' "$RUNNER_TEMP/openvpn-loopback.txt"
