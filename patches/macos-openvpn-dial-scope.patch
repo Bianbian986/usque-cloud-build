@@ -1,7 +1,7 @@
 diff --git a/crates/usque-agent/src/macos/backend.rs b/crates/usque-agent/src/macos/backend.rs
 --- a/crates/usque-agent/src/macos/backend.rs
 +++ b/crates/usque-agent/src/macos/backend.rs
-@@ -21,6 +21,89 @@
+@@ -21,6 +21,111 @@
  };
  use usque_ipc::agent_v1::MacosSocketPurpose;
  
@@ -12,6 +12,18 @@ diff --git a/crates/usque-agent/src/macos/backend.rs b/crates/usque-agent/src/ma
 +    fence: Fence,
 +    profile_id: uuid::Uuid,
 +    endpoint: SocketAddr,
++}
++
++impl TryFrom<usque_ipc::agent_v1::MacosStandaloneOpenVpnPrepare> for StandaloneOpenVpnScope {
++    type Error = io::Error;
++
++    fn try_from(value: usque_ipc::agent_v1::MacosStandaloneOpenVpnPrepare) -> io::Result<Self> {
++        let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid OpenVPN prepare");
++        let fence = value.fence.ok_or_else(invalid)?.try_into()?;
++        let profile_id = uuid::Uuid::parse_str(&value.profile_id).map_err(|_| invalid())?;
++        let endpoint = value.udp_endpoint.parse::<SocketAddr>().map_err(|_| invalid())?;
++        Self::new(fence, profile_id, endpoint)
++    }
 +}
 +
 +impl StandaloneOpenVpnScope {
@@ -61,6 +73,16 @@ diff --git a/crates/usque-agent/src/macos/backend.rs b/crates/usque-agent/src/ma
 +            let peer = endpoint.parse::<SocketAddr>().unwrap();
 +            let other_port = SocketAddr::new(peer.ip(), 1195);
 +            let scope = StandaloneOpenVpnScope::new(fence, profile, peer).unwrap();
++            let prepare = usque_ipc::agent_v1::MacosStandaloneOpenVpnPrepare {
++                fence: Some(fence.into()),
++                profile_id: profile.to_string(),
++                udp_endpoint: endpoint.into(),
++            };
++            let from_wire = StandaloneOpenVpnScope::try_from(prepare.clone()).unwrap();
++            assert!(scope.check_finalization(&from_wire).is_ok());
++            let mut missing_fence = prepare;
++            missing_fence.fence = None;
++            assert!(StandaloneOpenVpnScope::try_from(missing_fence).is_err());
 +            assert!(scope.matches_udp(fence, peer, 17));
 +            assert!(!scope.matches_udp(fence, peer, 6));
 +            assert!(!scope.matches_udp(fence, other_port, 17));
@@ -91,3 +113,19 @@ diff --git a/crates/usque-agent/src/macos/backend.rs b/crates/usque-agent/src/ma
  #[derive(Debug, Clone)]
  pub struct MacosActiveProbeLease {
      pub lease_id: u64,
+diff --git a/proto/usque/agent/v1/agent.proto b/proto/usque/agent/v1/agent.proto
+--- a/proto/usque/agent/v1/agent.proto
++++ b/proto/usque/agent/v1/agent.proto
+@@ -807,6 +807,12 @@
+   uint64 configuration = 2;
+   uint64 network = 3;
+ }
++// Standalone OpenVPN has no WARP control-plane or MASQUE fields.
++message MacosStandaloneOpenVpnPrepare {
++  MacosFence fence = 1;
++  string profile_id = 2;
++  string udp_endpoint = 3;
++}
+ message MacosConfigure {
+   MacosFence fence = 1;
+   TunnelPlan plan = 2;
