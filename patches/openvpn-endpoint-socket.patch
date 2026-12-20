@@ -142,7 +142,7 @@ diff --git a/crates/usque-transport/src/socket.rs b/crates/usque-transport/src/s
 +        const CERT: &str = include_str!("../../usque-openvpn/tests/fixtures/client.crt");
 +        const KEY: &str = include_str!("../../usque-openvpn/tests/fixtures/client.key");
 +        let profile = format!(
-+            "client\ndev tun\nproto udp\nremote 192.0.2.1 1194\n             cipher AES-128-CBC\ndata-ciphers AES-128-CBC\nauth SHA1\n             tls-version-min 1.2\nremote-cert-tls server\n             <ca>\n{CA}</ca>\n<cert>\n{CERT}</cert>\n<key>\n{KEY}</key>\n"
++            "client\ndev tun\nproto udp\nremote 192.0.2.1 1194\ncipher AES-128-CBC\ndata-ciphers AES-128-CBC\nauth SHA1\ntls-version-min 1.2\nremote-cert-tls server\n<ca>\n{CA}</ca>\n<cert>\n{CERT}</cert>\n<key>\n{KEY}</key>\n"
 +        );
 +        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 +        let endpoint = server.local_addr().unwrap();
