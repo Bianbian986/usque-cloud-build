@@ -1,0 +1,61 @@
+diff --git a/proto/usque/agent/v1/agent.proto b/proto/usque/agent/v1/agent.proto
+--- a/proto/usque/agent/v1/agent.proto
++++ b/proto/usque/agent/v1/agent.proto
+@@ -824,6 +824,7 @@
+   MACOS_SOCKET_PURPOSE_DIRECT = 3;
+   MACOS_SOCKET_PURPOSE_CONTROL = 4;
+   MACOS_SOCKET_PURPOSE_ENDPOINT_PROBE = 5;
++  MACOS_SOCKET_PURPOSE_OPEN_VPN_ENDPOINT = 6;
+ }
+ message MacosEndpointCandidates {
+   MacosFence fence = 1;
+diff --git a/crates/usque-transport/src/socket.rs b/crates/usque-transport/src/socket.rs
+--- a/crates/usque-transport/src/socket.rs
++++ b/crates/usque-transport/src/socket.rs
+@@ -108,6 +108,7 @@
+     DirectDns,
+     Direct,
+     Control,
++    OpenVpnEndpoint,
+ }
+ 
+ impl DirectProtocol {
+@@ -378,6 +379,9 @@
+             return Err("platform requires an Agent-created socket".into());
+         }
+         match purpose {
++            PhysicalSocketPurpose::OpenVpnEndpoint => {
++                Err("standalone OpenVPN requires an explicitly authorized socket".into())
++            }
+             PhysicalSocketPurpose::Masque => {
+                 self.protect_masque_endpoint_generation(socket, remote, protocol, generation)
+                     .await
+diff --git a/crates/usque-engine/src/macos_socket.rs b/crates/usque-engine/src/macos_socket.rs
+--- a/crates/usque-engine/src/macos_socket.rs
++++ b/crates/usque-engine/src/macos_socket.rs
+@@ -126,6 +126,12 @@
+                 p::MacosSocketPurpose::Direct
+             }
+             PhysicalSocketPurpose::Control => p::MacosSocketPurpose::Control,
++            PhysicalSocketPurpose::OpenVpnEndpoint if protocol == 17 => {
++                p::MacosSocketPurpose::OpenVpnEndpoint
++            }
++            PhysicalSocketPurpose::OpenVpnEndpoint => {
++                return Err("standalone OpenVPN endpoint requires UDP".into());
++            }
+         };
+         self.open_with_purpose(remote, protocol, purpose, generation)
+             .await
+diff --git a/crates/usque-agent/src/macos/backend.rs b/crates/usque-agent/src/macos/backend.rs
+--- a/crates/usque-agent/src/macos/backend.rs
++++ b/crates/usque-agent/src/macos/backend.rs
+@@ -460,6 +460,9 @@
+                     })
+             }
+             MacosSocketPurpose::BootstrapDns => network.dns.contains(&remote),
++            // No standalone OpenVPN plan exists yet. Never use a WARP or
++            // direct-egress policy to authorize this distinct request.
++            MacosSocketPurpose::OpenVpnEndpoint => false,
+             MacosSocketPurpose::Direct => self.active,
+             MacosSocketPurpose::Control => {
+                 protocol == 6 && plan.control_api_candidates.contains(&remote)
