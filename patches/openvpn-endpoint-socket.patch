@@ -12,7 +12,7 @@ diff --git a/crates/usque-transport/src/lib.rs b/crates/usque-transport/src/lib.
 diff --git a/crates/usque-transport/src/socket.rs b/crates/usque-transport/src/socket.rs
 --- a/crates/usque-transport/src/socket.rs
 +++ b/crates/usque-transport/src/socket.rs
-@@ -261,6 +261,214 @@
+@@ -261,6 +261,213 @@
      socket.send_to(bytes, remote).await
  }
  
@@ -102,9 +102,8 @@ diff --git a/crates/usque-transport/src/socket.rs b/crates/usque-transport/src/s
 +            _ = stop.cancelled() => Ok(()),
 +            result = transfer => result,
 +        };
-+        if result.is_err() {
-+            input.stop();
-+        }
++        // A cancelled transport cannot leave the native worker waiting to redial.
++        input.stop();
 +        result
 +    }
 +
