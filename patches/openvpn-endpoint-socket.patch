@@ -12,7 +12,7 @@ diff --git a/crates/usque-transport/src/lib.rs b/crates/usque-transport/src/lib.
 diff --git a/crates/usque-transport/src/socket.rs b/crates/usque-transport/src/socket.rs
 --- a/crates/usque-transport/src/socket.rs
 +++ b/crates/usque-transport/src/socket.rs
-@@ -261,6 +261,213 @@
+@@ -261,6 +261,222 @@
      socket.send_to(bytes, remote).await
  }
  
@@ -175,6 +175,15 @@ diff --git a/crates/usque-transport/src/socket.rs b/crates/usque-transport/src/s
 +        timeout(Duration::from_secs(2), task).await.unwrap().unwrap().unwrap();
 +        assert!(dropped.load(Ordering::SeqCst));
 +        drop(UdpSocket::bind(caller).await.unwrap());
++        // Wait for the worker to stop before calling shutdown, which would
++        // itself request stop and could mask a cancellation regression.
++        timeout(Duration::from_secs(5), async {
++            loop {
++                if matches!(session.next_event().await.unwrap(), Event::Stopped) {
++                    break;
++                }
++            }
++        }).await.unwrap();
 +        session.shutdown().await.unwrap();
 +    }
 +
