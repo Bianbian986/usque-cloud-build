@@ -77,6 +77,13 @@ jobs:
           xmllint --noout "$project/xcshareddata/xcschemes/Runner.xcscheme"
           grep -F 'BuildableName = "AetherLinkNative.app"' "$project/xcshareddata/xcschemes/Runner.xcscheme"
           grep -F '.aetherlink-native-update' upstream/tool/macos-maintenance/Maintenance.swift
+      - name: Verify WARP cannot grant an OpenVPN physical endpoint
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.97.1 test --locked -p usque-agent --lib standalone_openvpn_never_inherits_a_warp_endpoint_grant -- --color never | tee "$RUNNER_TEMP/native-openvpn-purpose.txt"
+          grep -F 'standalone_openvpn_never_inherits_a_warp_endpoint_grant ... ok' "$RUNNER_TEMP/native-openvpn-purpose.txt"
       - name: Verify this edition cannot discover original USQUE releases
         working-directory: upstream
         shell: bash
