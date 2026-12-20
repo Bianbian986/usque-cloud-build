@@ -1,0 +1,33 @@
+diff --git a/proto/usque/agent/v1/agent.proto b/proto/usque/agent/v1/agent.proto
+--- a/proto/usque/agent/v1/agent.proto
++++ b/proto/usque/agent/v1/agent.proto
+@@ -886,6 +886,7 @@
+     MacosHostnameEndpointCandidates set_hostname_endpoint_candidates = 24;
+     MacosAcquireProbeLease acquire_probe_lease = 25;
+     MacosReleaseProbeLease release_probe_lease = 26;
++    MacosStandaloneOpenVpnPrepare prepare_standalone_open_vpn = 27;
+   }
+ }
+ enum MacosFailure {
+diff --git a/crates/usque-agent/src/macos/server.rs b/crates/usque-agent/src/macos/server.rs
+--- a/crates/usque-agent/src/macos/server.rs
++++ b/crates/usque-agent/src/macos/server.rs
+@@ -452,6 +452,18 @@
+                 .as_mut()
+                 .ok_or(p::MacosFailure::Journal)?
+                 .release(owner, connection, None)?,
++            Op::PrepareStandaloneOpenVpn(value) => {
++                let fence = parse(value.fence.clone())?;
++                // Decode fully in the standalone path. Until its own
++                // protection transaction is implemented, fail without
++                // creating a socket, TUN device, or filesystem state.
++                super::backend::StandaloneOpenVpnScope::try_from(value)
++                    .map_err(|_| p::MacosFailure::Protocol)?;
++                if fence.network != self.network_generation {
++                    return Err(p::MacosFailure::StaleFence);
++                }
++                return Err(p::MacosFailure::ReleaseGated);
++            }
+             Op::Prepare(value) => {
+                 let fence = parse(value.fence)?;
+                 if fence.network != self.network_generation {
