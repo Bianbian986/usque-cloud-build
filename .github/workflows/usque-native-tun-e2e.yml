@@ -62,6 +62,9 @@ jobs:
           openvpn_scope="$GITHUB_WORKSPACE/patches/macos-openvpn-dial-scope.patch"
           git apply --check "$openvpn_scope"
           git apply "$openvpn_scope"
+          openvpn_dispatch="$GITHUB_WORKSPACE/patches/macos-openvpn-prepare-dispatch.patch"
+          git apply --check "$openvpn_dispatch"
+          git apply "$openvpn_dispatch"
           rustup toolchain install 1.97.1 --profile minimal
       - name: Prepare independent helper and user namespaces
         shell: bash
