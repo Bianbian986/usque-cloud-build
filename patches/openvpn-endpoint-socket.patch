@@ -1,0 +1,125 @@
+diff --git a/crates/usque-transport/src/lib.rs b/crates/usque-transport/src/lib.rs
+--- a/crates/usque-transport/src/lib.rs
++++ b/crates/usque-transport/src/lib.rs
+@@ -138,6 +138,7 @@
+ pub use pin_refresh::{EndpointPinRefresher, refresh_endpoint_pin_over_protected_socket};
+ pub use proxy::ProxyRuntime;
+ pub use queue_metrics::QueueKind;
++pub use socket::OpenVpnEndpointUdp;
+ pub use socket::{
+     DirectEgressLease, DirectProtocol, ENDPOINT_UNREACHABLE_REASON, EndpointProbeLeaseHandle,
+     NoopSocketProtector, PhysicalNetworkAvailability, PhysicalNetworkSnapshot,
+diff --git a/crates/usque-transport/src/socket.rs b/crates/usque-transport/src/socket.rs
+--- a/crates/usque-transport/src/socket.rs
++++ b/crates/usque-transport/src/socket.rs
+@@ -261,6 +261,110 @@
+     socket.send_to(bytes, remote).await
+ }
+ 
++/// Connected UDP I/O for a single, already authorized OpenVPN endpoint.
++///
++/// The caller must obtain the connected socket and exact-generation lease
++/// together from the platform owner. This API does not grant a physical path,
++/// create a socket, or fall back when the peer or generation is wrong.
++pub struct OpenVpnEndpointUdp {
++    // Close the socket before releasing the platform's egress authorization.
++    socket: tokio::net::UdpSocket,
++    _lease: DirectEgressLease,
++}
++
++impl OpenVpnEndpointUdp {
++    pub fn from_prepared(
++        socket: tokio::net::UdpSocket,
++        lease: DirectEgressLease,
++        endpoint: SocketAddr,
++        expected_generation: u64,
++    ) -> std::io::Result<Self> {
++        // Own both resources before validating so early returns have the same
++        // close order as the success path.
++        let prepared = Self { socket, _lease: lease };
++        if prepared._lease.generation() != Some(expected_generation) {
++            return Err(std::io::Error::new(
++                std::io::ErrorKind::PermissionDenied,
++                STALE_GENERATION_REASON,
++            ));
++        }
++        if !connected_peer_matches(prepared.socket.peer_addr()?, endpoint) {
++            return Err(std::io::Error::new(
++                std::io::ErrorKind::PermissionDenied,
++                "OpenVPN UDP endpoint mismatch",
++            ));
++        }
++        Ok(prepared)
++    }
++
++    pub async fn send(&self, datagram: &[u8]) -> std::io::Result<usize> {
++        self.socket.send(datagram).await
++    }
++
++    pub async fn recv(&self, buffer: &mut [u8]) -> std::io::Result<usize> {
++        self.socket.recv(buffer).await
++    }
++}
++
++#[cfg(test)]
++mod openvpn_endpoint_udp_tests {
++    use super::*;
++    use std::sync::atomic::{AtomicBool, Ordering};
++    use tokio::net::UdpSocket;
++
++    struct DropFlag(Arc<AtomicBool>);
++
++    impl Drop for DropFlag {
++        fn drop(&mut self) {
++            self.0.store(true, Ordering::SeqCst);
++        }
++    }
++
++    #[tokio::test]
++    async fn openvpn_endpoint_udp_exact_peer_and_generation() {
++        for local in ["127.0.0.1:0", "[::1]:0"] {
++            let server = UdpSocket::bind(local).await.unwrap();
++            let endpoint = server.local_addr().unwrap();
++            let generation = 23;
++            let socket = UdpSocket::bind(local).await.unwrap();
++            socket.connect(endpoint).await.unwrap();
++            let dropped = Arc::new(AtomicBool::new(false));
++            let lease = DirectEgressLease::hold_for_generation(
++                DropFlag(Arc::clone(&dropped)), generation,
++            );
++            let io = OpenVpnEndpointUdp::from_prepared(socket, lease, endpoint, generation)
++                .unwrap();
++            let mut buf = [0; 16];
++            tokio::time::timeout(std::time::Duration::from_secs(2), async {
++                io.send(b"test").await.unwrap();
++                let (n, caller) = server.recv_from(&mut buf).await.unwrap();
++                assert_eq!(&buf[..n], b"test");
++                server.send_to(b"reply", caller).await.unwrap();
++                let n = io.recv(&mut buf).await.unwrap();
++                assert_eq!(&buf[..n], b"reply");
++            }).await.unwrap();
++            assert!(!dropped.load(Ordering::SeqCst));
++            drop(io);
++            assert!(dropped.load(Ordering::SeqCst));
++
++            for (target, tagged_generation) in [
++                (endpoint, generation - 1),
++                (SocketAddr::new(endpoint.ip(), 0), generation),
++            ] {
++                let socket = UdpSocket::bind(local).await.unwrap();
++                socket.connect(endpoint).await.unwrap();
++                let dropped = Arc::new(AtomicBool::new(false));
++                let lease = DirectEgressLease::hold_for_generation(
++                    DropFlag(Arc::clone(&dropped)), tagged_generation,
++                );
++                let bad = OpenVpnEndpointUdp::from_prepared(socket, lease, target, generation);
++                assert_eq!(bad.err().unwrap().kind(), std::io::ErrorKind::PermissionDenied);
++                assert!(dropped.load(Ordering::SeqCst));
++            }
++        }
++    }
++}
++
+ /// A platform may initiate a root-owned connection before descriptor handoff.
+ /// Waiting for it must not call connect a second time (EISCONN/EALREADY).
+ pub enum PreparedTcpSocket {
