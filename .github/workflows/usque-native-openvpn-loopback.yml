@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/usque-native-openvpn-loopback.yml'
       - 'patches/openvpn-loopback-udp-interop.patch'
+      - 'patches/openvpn-endpoint-socket.patch'
   workflow_dispatch:
 permissions:
   contents: read
@@ -48,3 +49,13 @@ jobs:
           cargo +1.97.1 test --locked -p usque-openvpn --features interop-test authenticated_openvpn_udp_uses_loopback_sockets_without_warp -- --color never | tee "$RUNNER_TEMP/openvpn-loopback.txt"
           grep -F 'authenticated_openvpn_udp_uses_loopback_sockets_without_warp ... ok' "$RUNNER_TEMP/openvpn-loopback.txt"
           grep -F 'authenticated_openvpn_udp_uses_loopback_sockets_without_warp_ipv6 ... ok' "$RUNNER_TEMP/openvpn-loopback.txt"
+      - name: Verify exact-peer UDP socket ownership and release
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          p="$GITHUB_WORKSPACE/patches/openvpn-endpoint-socket.patch"
+          git apply --check "$p"
+          git apply "$p"
+          cargo +1.97.1 test --locked -p usque-transport --lib openvpn_endpoint_udp_exact_peer_and_generation -- --color never | tee "$RUNNER_TEMP/openvpn-endpoint.txt"
+          grep -F 'openvpn_endpoint_udp_exact_peer_and_generation ... ok' "$RUNNER_TEMP/openvpn-endpoint.txt"
