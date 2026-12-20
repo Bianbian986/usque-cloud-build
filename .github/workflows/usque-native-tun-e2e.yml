@@ -56,6 +56,9 @@ jobs:
           repeated="$GITHUB_WORKSPACE/patches/macos-repeat-clean-disconnect.patch"
           git apply --check "$repeated"
           git apply "$repeated"
+          openvpn_purpose="$GITHUB_WORKSPACE/patches/macos-openvpn-purpose-deny.patch"
+          git apply --check "$openvpn_purpose"
+          git apply "$openvpn_purpose"
           rustup toolchain install 1.97.1 --profile minimal
       - name: Prepare independent helper and user namespaces
         shell: bash
