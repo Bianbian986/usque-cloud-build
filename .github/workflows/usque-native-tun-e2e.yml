@@ -59,6 +59,9 @@ jobs:
           openvpn_purpose="$GITHUB_WORKSPACE/patches/macos-openvpn-purpose-deny.patch"
           git apply --check "$openvpn_purpose"
           git apply "$openvpn_purpose"
+          openvpn_scope="$GITHUB_WORKSPACE/patches/macos-openvpn-dial-scope.patch"
+          git apply --check "$openvpn_scope"
+          git apply "$openvpn_scope"
           rustup toolchain install 1.97.1 --profile minimal
       - name: Prepare independent helper and user namespaces
         shell: bash
@@ -84,6 +87,8 @@ jobs:
           set -euo pipefail
           cargo +1.97.1 test --locked -p usque-agent --lib standalone_openvpn_never_inherits_a_warp_endpoint_grant -- --color never | tee "$RUNNER_TEMP/native-openvpn-purpose.txt"
           grep -F 'standalone_openvpn_never_inherits_a_warp_endpoint_grant ... ok' "$RUNNER_TEMP/native-openvpn-purpose.txt"
+          cargo +1.97.1 test --locked -p usque-agent --lib standalone_openvpn_scope_requires_exact_session_profile_and_udp_peer -- --color never | tee "$RUNNER_TEMP/native-openvpn-scope.txt"
+          grep -F 'standalone_openvpn_scope_requires_exact_session_profile_and_udp_peer ... ok' "$RUNNER_TEMP/native-openvpn-scope.txt"
       - name: Verify this edition cannot discover original USQUE releases
         working-directory: upstream
         shell: bash
