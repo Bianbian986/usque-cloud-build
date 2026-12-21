@@ -1,0 +1,43 @@
+diff --git a/crates/usque-engine/src/network_settings.rs b/crates/usque-engine/src/network_settings.rs
+--- a/crates/usque-engine/src/network_settings.rs
++++ b/crates/usque-engine/src/network_settings.rs
+@@ -379,7 +379,16 @@
+                         service.settings_applying.store(false, Ordering::SeqCst);
+                         if service.settings_intent.load(Ordering::SeqCst) != intent {
+-                            if !service.protected_chain_present().await {
+-                                let _ = service.disconnect_locked().await;
+-                            }
++                            if !service.protected_chain_present().await
++                                && service.disconnect_locked().await.is_err()
++                            {
++                                service
++                                    .finish_settings_error(
++                                        patch.operation_id,
++                                        "NETWORK_SETTINGS_PLATFORM_RECOVERY_PENDING",
++                                        ApplyStatus::Failed,
++                                        true,
++                                    )
++                                    .await;
++                            }
+                             return;
+                         }
+@@ -554,7 +563,16 @@
+             }
+             if self.settings_intent.load(Ordering::SeqCst) != pending.intent {
+-                if !self.protected_chain_present().await {
+-                    let _ = self.disconnect_locked().await;
+-                }
++                if !self.protected_chain_present().await
++                    && self.disconnect_locked().await.is_err()
++                {
++                    self
++                        .finish_settings_error(
++                            pending.operation_id,
++                            "NETWORK_SETTINGS_PLATFORM_RECOVERY_PENDING",
++                            ApplyStatus::Failed,
++                            true,
++                        )
++                        .await;
++                }
+                 continue;
+             }
