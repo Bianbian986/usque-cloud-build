@@ -1,0 +1,115 @@
+diff --git a/crates/usque-openvpn/src/lib.rs b/crates/usque-openvpn/src/lib.rs
+--- a/crates/usque-openvpn/src/lib.rs
++++ b/crates/usque-openvpn/src/lib.rs
+@@ -2,8 +2,10 @@
+ //! packets over its own TCP stream and owns all platform network configuration.
+ #[cfg(all(feature = "interop-test", not(debug_assertions), not(test)))]
+ compile_error!("the memory test peer must not be included in release binaries");
+-#[cfg(all(test, feature = "interop-test"))]
+-mod interop_tests;
++#[cfg(feature = "interop-test")]
++#[cfg_attr(not(test), allow(dead_code))]
++#[doc(hidden)]
++pub mod interop_tests;
+ use bytes::Bytes;
+ use std::ffi::{CString, c_char, c_void};
+ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+diff --git a/crates/usque-openvpn/src/interop_tests.rs b/crates/usque-openvpn/src/interop_tests.rs
+--- a/crates/usque-openvpn/src/interop_tests.rs
++++ b/crates/usque-openvpn/src/interop_tests.rs
+@@ -113,6 +113,31 @@
+         unsafe { usque_test_peer_destroy(self.0.as_ptr()) };
+     }
+ }
++/// Controlled certificate-authenticated UDP peer, for downstream adapter tests only.
++pub struct UdpFixture(Peer);
++
++impl UdpFixture {
++    pub fn new() -> Self {
++        Self(Peer::with_transport(false, None, true))
++    }
++
++    pub fn receive(&self, packet: &[u8]) {
++        assert!(self.0.receive(packet), "{}", peer_error());
++    }
++
++    pub fn pop(&self, packet: &mut [u8]) -> usize {
++        self.0.pop(packet)
++    }
++
++    pub fn received_ip_packets(&self) -> u32 {
++        self.0.count()
++    }
++
++    pub fn ip_packet(sequence: u8) -> Vec<u8> {
++        udp_packet(sequence)
++    }
++}
++
+ fn peer_error() -> String {
+     // SAFETY: The peer returns a NUL-terminated thread-local string that remains
+     // live until the next peer call. Copy it immediately on this same thread.
+diff --git a/crates/usque-transport/src/socket.rs b/crates/usque-transport/src/socket.rs
+--- a/crates/usque-transport/src/socket.rs
++++ b/crates/usque-transport/src/socket.rs
+@@ -428,4 +428,4 @@
+-        let (transport, _ip) = session.split_packet_outputs().unwrap();
++        let (transport, mut ip) = session.split_packet_outputs().unwrap();
+         let generation = timeout(Duration::from_secs(5), async {
+             loop {
+                 match session.next_event().await.unwrap() {
+@@ -438,11 +438,49 @@
+         }).await.unwrap();
+         let cancel = CancellationToken::new();
+         let task = tokio::spawn(io.drive(session.input(), transport, generation, cancel.clone()));
+-        let mut packet = [0; 2048];
+-        let (n, source) = timeout(Duration::from_secs(5), server.recv_from(&mut packet))
+-            .await.unwrap().unwrap();
+-        assert!(n > 0);
+-        assert_eq!(source, caller);
++        let fixture = usque_openvpn::interop_tests::UdpFixture::new();
++        let mut wire = vec![0; 2048];
++        let expected = usque_openvpn::interop_tests::UdpFixture::ip_packet(0);
++        let mut configured = false;
++        let mut connected = false;
++        let mut submitted = false;
++        timeout(Duration::from_secs(10), async {
++            loop {
++                while let len @ 1.. = fixture.pop(&mut wire) {
++                    assert_eq!(server.send_to(&wire[..len], caller).await.unwrap(), len);
++                }
++                if configured && connected && !submitted {
++                    session.input().send_ip(generation, &expected).await.unwrap();
++                    submitted = true;
++                }
++                tokio::select! {
++                    frame = server.recv_from(&mut wire) => {
++                        let (n, source) = frame.unwrap();
++                        assert_eq!(source, caller);
++                        fixture.receive(&wire[..n]);
++                    }
++                    event = session.next_event() => match event.unwrap() {
++                        Event::Network { .. } => configured = true,
++                        Event::State { name, error, fatal, .. } => {
++                            assert!(!error && !fatal, "OpenVPN: {name}");
++                            connected |= name == "CONNECTED";
++                        }
++                        Event::Stopped => panic!("OpenVPN stopped before authenticated transfer"),
++                        _ => {}
++                    },
++                    output = ip.next_event() => match output.unwrap() {
++                        Event::IpPacket { packet, .. } => {
++                            assert!(submitted);
++                            assert_eq!(packet.as_ref(), expected.as_slice());
++                            break;
++                        }
++                        Event::Stopped => panic!("OpenVPN IP output closed before transfer"),
++                        _ => {}
++                    }
++                }
++            }
++        }).await.unwrap();
++        assert_eq!(fixture.received_ip_packets(), 1);
+         assert!(!dropped.load(Ordering::SeqCst));
+         cancel.cancel();
+         timeout(Duration::from_secs(2), task).await.unwrap().unwrap().unwrap();
