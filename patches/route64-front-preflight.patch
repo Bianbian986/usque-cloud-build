@@ -1,0 +1,87 @@
+diff --git a/crates/usque-core/src/chain_exit/wireguard.rs b/crates/usque-core/src/chain_exit/wireguard.rs
+--- a/crates/usque-core/src/chain_exit/wireguard.rs
++++ b/crates/usque-core/src/chain_exit/wireguard.rs
+@@ -23,4 +23,74 @@
+     }
+ }
++/// Validated numeric topology for a WireGuard IPv6 front hop.
++pub struct WireGuardIpv6Front {
++    profile: WireGuardProfile,
++    outer: SocketAddr,
++    inner: std::net::SocketAddrV6,
++}
++
++impl WireGuardIpv6Front {
++    /// The caller supplies an already authorized inner UDP endpoint.
++    /// This only checks topology; it opens no sockets or changes routes.
++    pub fn prepare(text: &str, inner: std::net::SocketAddrV6) -> Result<Self, ImportError> {
++        if text.len() > super::MAX_CONFIG_BYTES {
++            return Err(ImportError::new(0, "config", "size_limit"));
++        }
++        let profile = parse(text)?;
++        let usable = |ip: std::net::Ipv6Addr| {
++            !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast()
++                && !ip.is_unicast_link_local() && ip.to_ipv4_mapped().is_none()
++        };
++        if inner.port() == 0 || inner.scope_id() != 0 || inner.flowinfo() != 0 || !usable(*inner.ip()) {
++            return Err(ImportError::new(0, "inner_endpoint", "invalid_ipv6_endpoint"));
++        }
++        let outer_ip = profile.endpoint.host.parse::<IpAddr>()
++            .map_err(|_| ImportError::new(0, "Endpoint", "numeric_front_endpoint_required"))?;
++        let inner_ip = IpAddr::V6(*inner.ip());
++        if outer_ip == inner_ip || profile.addresses.iter().any(|a| a.addr() == inner_ip || a.addr() == outer_ip) {
++            return Err(ImportError::new(0, "Endpoint", "front_endpoint_overlap"));
++        }
++        if !profile.addresses.iter().any(|a| matches!(a.addr(), IpAddr::V6(ip) if usable(ip))) {
++            return Err(ImportError::new(0, "Address", "front_ipv6_address_required"));
++        }
++        if !profile.allows(inner_ip) {
++            return Err(ImportError::new(0, "AllowedIPs", "inner_endpoint_outside_front_routes"));
++        }
++        let outer = SocketAddr::new(outer_ip, profile.endpoint.port);
++        Ok(Self { profile, outer, inner })
++    }
++
++    pub fn endpoints(&self) -> (SocketAddr, std::net::SocketAddrV6) {
++        (self.outer, self.inner)
++    }
++
++    pub fn profile(&self) -> &WireGuardProfile {
++        &self.profile
++    }
++}
++
++#[cfg(test)]
++mod ipv6_front_tests {
++    use super::*;
++
++    #[test]
++    fn ipv6_front_import_preserves_and_separates_numeric_peers() {
++        let key = base64::engine::general_purpose::STANDARD.encode([1; 32]);
++        let conf = format!("[Interface]\nPrivateKey = {key}\nAddress = 2001:db8:1::2/128\n\n[Peer]\nPublicKey = {key}\nAllowedIPs = 2001:db8:2::/64\nEndpoint = 192.0.2.9:51820");
++        let inner = "[2001:db8:2::3]:443".parse().unwrap();
++        let front = WireGuardIpv6Front::prepare(&conf, inner).ok().unwrap();
++        assert_eq!(front.endpoints(), ("192.0.2.9:51820".parse().unwrap(), inner));
++        assert_eq!(front.profile().allowed_ips.len(), 1);
++        for bad in [
++            conf.replace("192.0.2.9:51820", "[2001:db8:2::3]:51820"),
++            conf.replace("2001:db8:2::/64", "2001:db8:3::/64"),
++            conf.replace("2001:db8:1::2/128", "fe80::2/128"),
++            conf.replace("192.0.2.9", "front.example"),
++        ] {
++            assert!(WireGuardIpv6Front::prepare(&bad, inner).is_err());
++        }
++    }
++}
++
+ pub(super) fn parse(text: &str) -> Result<WireGuardProfile, ImportError> {
+     let mut section = "";
+diff --git a/crates/usque-core/src/chain_exit/mod.rs b/crates/usque-core/src/chain_exit/mod.rs
+--- a/crates/usque-core/src/chain_exit/mod.rs
++++ b/crates/usque-core/src/chain_exit/mod.rs
+@@ -15,4 +15,4 @@
+ pub use proxy::{ProxyAuthMode, ProxyDnsTransport, ProxyExitConfiguration, ProxyProfile};
+-pub use wireguard::WireGuardProfile;
++pub use wireguard::{WireGuardIpv6Front, WireGuardProfile};
+ pub const MAX_CONFIG_BYTES: usize = 128 * 1024;
+ pub const MAX_IMPORTED_PROFILES: usize = 128;
