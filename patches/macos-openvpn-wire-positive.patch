@@ -60,7 +60,7 @@ diff --git a/crates/usque-agent/src/macos/backend/tests.rs b/crates/usque-agent/
 +        udp_endpoint: "192.0.2.50:1194".into(),
 +    };
 +    let encoded = encode_frame(&request).unwrap();
-+    darwin_fd::send_frame(&client, &encoded, None).unwrap();
++    darwin_fd::send_frame(&client, &encoded, None::<&std::os::fd::OwnedFd>).unwrap();
 +    let mut received = vec![0; encoded.len()];
 +    server.read_exact(&mut received).unwrap();
 +    let decoded: p::MacosStandaloneOpenVpnPrepare = decode_frame(bytes::Bytes::from(received)).unwrap();
