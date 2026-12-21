@@ -1,0 +1,56 @@
+diff --git a/crates/usque-agent/src/macos/transaction.rs b/crates/usque-agent/src/macos/transaction.rs
+--- a/crates/usque-agent/src/macos/transaction.rs
++++ b/crates/usque-agent/src/macos/transaction.rs
+@@ -244,15 +244,15 @@
+         self.authorize(owner, fence)?;
+         self.recover_as_administrator()
+     }
+-    pub fn suspend(&mut self, owner: Owner, fence: Fence) -> io::Result<()> {
+-        self.authorize(owner, fence)?;
+-        let _ = self.backend.stop_io();
+-        let t = self.transaction.as_mut().expect("authorized transaction");
+-        if !matches!(t.phase, Phase::Active | Phase::Preparing) {
+-            return Err(denied("session cannot be suspended"));
+-        }
+-        t.phase = Phase::Retained;
+-        self.persist()?;
++    pub fn suspend(&mut self, owner: Owner, fence: Fence) -> io::Result<()> {
++        self.authorize(owner, fence)?;
++        let t = self.transaction.as_mut().expect("authorized transaction");
++        if !matches!(t.phase, Phase::Active | Phase::Preparing) {
++            return Err(denied("session cannot be suspended"));
++        }
++        let _ = self.backend.stop_io();
++        t.phase = Phase::Retained;
++        self.persist()?;
+         if let Err(error) = self.backend.quiesce_and_revoke_egress(fence) {
+             self.failed();
+             return Err(error);
+diff --git a/crates/usque-agent/src/macos/transaction/tests.rs b/crates/usque-agent/src/macos/transaction/tests.rs
+--- a/crates/usque-agent/src/macos/transaction/tests.rs
++++ b/crates/usque-agent/src/macos/transaction/tests.rs
+@@ -149,6 +149,24 @@
+ }
+ 
+ #[test]
++fn rejected_suspend_does_not_stop_io_or_mutate_recovery_evidence() {
++    let (mut c, e, owner, fence) = setup();
++    c.prepare(owner, fence, true).unwrap();
++    e.borrow_mut().fail_apply = Some(Step::Utun);
++    assert!(c.configure(owner, fence).is_err());
++    assert_eq!(c.state().unwrap().phase, Phase::RecoveryRequired);
++    let before = e.borrow().persisted.clone();
++    let events = e.borrow().events.clone();
++    let stopped = e.borrow().stopped;
++    assert_eq!(c.suspend(owner, fence).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
++    assert_eq!(e.borrow().persisted, before);
++    assert_eq!(e.borrow().events, events);
++    assert_eq!(e.borrow().stopped, stopped);
++    c.disconnect(owner, fence).unwrap();
++    assert!(c.state().is_none());
++}
++
++#[test]
+ fn engine_loss_retains_guard_and_never_claims_clean() {
+     let (mut c, e, owner, fence) = setup();
+     c.prepare(owner, fence, true).unwrap();
