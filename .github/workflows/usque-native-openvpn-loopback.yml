@@ -8,6 +8,7 @@ on:
       - 'patches/openvpn-endpoint-socket.patch'
       - 'patches/macos-openvpn-profile-prepare.patch'
       - 'patches/macos-openvpn-import-to-dial.patch'
+      - 'patches/macos-openvpn-import-auth-roundtrip.patch'
   workflow_dispatch:
 permissions:
   contents: read
@@ -62,7 +63,7 @@ jobs:
           p="$GITHUB_WORKSPACE/patches/openvpn-endpoint-socket.patch"
           git apply --check "$p"
           git apply "$p"
-          for patch in macos-openvpn-profile-prepare macos-openvpn-import-to-dial; do
+          for patch in macos-openvpn-profile-prepare macos-openvpn-import-to-dial macos-openvpn-import-auth-roundtrip; do
             p="$GITHUB_WORKSPACE/patches/$patch.patch"
             git apply --check "$p"
             git apply "$p"
@@ -76,6 +77,6 @@ jobs:
             sudo ip address add 192.0.2.42/32 dev lo
             trap 'sudo ip address del 192.0.2.42/32 dev lo' EXIT
           fi
-          cargo +1.97.1 test --locked -p usque-transport --lib openvpn_endpoint_udp_ -- --color never | tee "$RUNNER_TEMP/openvpn-endpoint.txt"
+          cargo +1.97.1 test --locked -p usque-transport --features usque-openvpn/interop-test --lib openvpn_endpoint_udp_ -- --color never | tee "$RUNNER_TEMP/openvpn-endpoint.txt"
           grep -F 'openvpn_endpoint_udp_exact_peer_and_generation ... ok' "$RUNNER_TEMP/openvpn-endpoint.txt"
           grep -F 'openvpn_endpoint_udp_drive_sends_then_cancels ... ok' "$RUNNER_TEMP/openvpn-endpoint.txt"
