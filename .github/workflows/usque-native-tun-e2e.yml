@@ -77,6 +77,9 @@ jobs:
           split_dns="$GITHUB_WORKSPACE/patches/native-split-conflicting-aliases.patch"
           git apply --check "$split_dns"
           git apply "$split_dns"
+          split_ttl="$GITHUB_WORKSPACE/patches/native-split-answer-ttl.patch"
+          git apply --check "$split_ttl"
+          git apply "$split_ttl"
           rustup toolchain install 1.97.1 --profile minimal
       - name: Prepare independent helper and user namespaces
         shell: bash
@@ -110,6 +113,8 @@ jobs:
           grep -F 'interrupted_handoff_cannot_be_overwritten_by_another_start ... ok' "$RUNNER_TEMP/native-pending-handoff.txt"
           cargo +1.97.1 test --locked -p usque-transport --lib conflicting_alias_answers_do_not_publish_dns_route_hints -- --color never | tee "$RUNNER_TEMP/native-split-dns.txt"
           grep -F 'conflicting_alias_answers_do_not_publish_dns_route_hints ... ok' "$RUNNER_TEMP/native-split-dns.txt"
+          cargo +1.97.1 test --locked -p usque-transport --lib duplicate_dns_addresses_use_shortest_route_hint_lifetime -- --color never | tee "$RUNNER_TEMP/native-split-ttl.txt"
+          grep -F 'duplicate_dns_addresses_use_shortest_route_hint_lifetime ... ok' "$RUNNER_TEMP/native-split-ttl.txt"
       - name: Verify this edition cannot discover original USQUE releases
         working-directory: upstream
         shell: bash
