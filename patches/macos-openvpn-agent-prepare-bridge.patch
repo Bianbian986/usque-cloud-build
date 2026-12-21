@@ -1,0 +1,50 @@
+diff --git a/crates/usque-agent/src/macos/backend.rs b/crates/usque-agent/src/macos/backend.rs
+--- a/crates/usque-agent/src/macos/backend.rs
++++ b/crates/usque-agent/src/macos/backend.rs
+@@ -120,5 +120,5 @@
+     }
+     #[cfg(test)]
+-    fn stage_standalone_start(&mut self, scope: StandaloneOpenVpnScope) -> io::Result<()> {
++    pub(super) fn stage_standalone_start(&mut self, scope: StandaloneOpenVpnScope) -> io::Result<()> {
+         self.require_certain()?;
+         if self.plan.is_some() || self.receipts.is_some() || self.standalone_stage.is_some() {
+diff --git a/crates/usque-agent/src/macos/server.rs b/crates/usque-agent/src/macos/server.rs
+--- a/crates/usque-agent/src/macos/server.rs
++++ b/crates/usque-agent/src/macos/server.rs
+@@ -455,14 +455,32 @@
+             Op::PrepareStandaloneOpenVpn(value) => {
+                 let fence = parse(value.fence.clone())?;
+-                // Decode fully in the standalone path. Until its own
+-                // protection transaction is implemented, fail without
+-                // creating a socket, TUN device, or filesystem state.
+-                super::backend::StandaloneOpenVpnScope::try_from(value)
++                let _scope = super::backend::StandaloneOpenVpnScope::try_from(value)
+                     .map_err(|_| p::MacosFailure::Protocol)?;
+                 if fence.network != self.network_generation {
+                     return Err(p::MacosFailure::StaleFence);
+                 }
++                // No production build can enter the standalone preparation path.
++                #[cfg(not(test))]
+                 return Err(p::MacosFailure::ReleaseGated);
++                #[cfg(test)]
++                {
++                    // Preserve the native TUN and system-proxy safety gates.
++                    if !super::TEST_TUN_ENABLED {
++                        return Err(p::MacosFailure::ReleaseGated);
++                    }
++                    if self.proxy.as_mut().is_none_or(|proxy| proxy.pending()) {
++                        return Err(p::MacosFailure::RecoveryIncomplete);
++                    }
++                    let state = self.state.as_mut().ok_or(p::MacosFailure::RecoveryIncomplete)?;
++                    if state.state().is_some() || self.owner_connection.is_some() {
++                        return Err(p::MacosFailure::Busy);
++                    }
++                    state.backend_mut().stage_standalone_start(_scope).map_err(map_error)?;
++                    // Keep connection ownership even on prepare error: the
++                    // existing Disconnect/recovery protocol still owns rollback.
++                    self.owner_connection = Some(connection);
++                    state.prepare(owner, fence, false).map_err(map_error)?;
++                }
+             }
+             Op::Prepare(value) => {
+                 let fence = parse(value.fence)?;
