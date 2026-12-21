@@ -68,6 +68,9 @@ jobs:
           protection="$GITHUB_WORKSPACE/patches/macos-startup-protection.patch"
           git apply --check "$protection"
           git apply "$protection"
+          standalone_guard="$GITHUB_WORKSPACE/patches/macos-standalone-guard-regression.patch"
+          git apply --check "$standalone_guard"
+          git apply "$standalone_guard"
           rustup toolchain install 1.97.1 --profile minimal
       - name: Prepare independent helper and user namespaces
         shell: bash
@@ -95,6 +98,8 @@ jobs:
           grep -F 'standalone_openvpn_never_inherits_a_warp_endpoint_grant ... ok' "$RUNNER_TEMP/native-openvpn-purpose.txt"
           cargo +1.97.1 test --locked -p usque-agent --lib standalone_openvpn_scope_requires_exact_session_profile_and_udp_peer -- --color never | tee "$RUNNER_TEMP/native-openvpn-scope.txt"
           grep -F 'standalone_openvpn_scope_requires_exact_session_profile_and_udp_peer ... ok' "$RUNNER_TEMP/native-openvpn-scope.txt"
+          cargo +1.97.1 test --locked -p usque-agent --lib standalone_bootstrap_guard_restores_without_any_warp_plan -- --color never | tee "$RUNNER_TEMP/standalone-guard.txt"
+          grep -F 'standalone_bootstrap_guard_restores_without_any_warp_plan ... ok' "$RUNNER_TEMP/standalone-guard.txt"
       - name: Verify this edition cannot discover original USQUE releases
         working-directory: upstream
         shell: bash
