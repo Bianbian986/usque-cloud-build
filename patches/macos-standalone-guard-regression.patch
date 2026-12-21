@@ -1,0 +1,27 @@
+diff --git a/crates/usque-agent/src/macos/backend/tests.rs b/crates/usque-agent/src/macos/backend/tests.rs
+--- a/crates/usque-agent/src/macos/backend/tests.rs
++++ b/crates/usque-agent/src/macos/backend/tests.rs
+@@ -150,4 +150,23 @@
+ 
+ #[test]
++fn standalone_bootstrap_guard_restores_without_any_warp_plan() {
++    let (_dir, mut backend, fence) = fixture();
++    assert!(backend.plan.is_none());
++    backend.install_startup_protection(fence, Vec::new()).unwrap();
++    backend.apply_and_verify(fence, Step::Egress).unwrap();
++    let receipts = backend.receipts().unwrap();
++    assert_eq!(receipts.fence, fence);
++    assert!(receipts.control_api_candidates.is_empty());
++    assert!(receipts.interface.is_none());
++    assert!(receipts.dns.is_empty() && receipts.routes.is_empty());
++    assert!(backend.apply_and_verify(fence, Step::Utun).is_err());
++    assert!(backend.install_startup_protection(fence, Vec::new()).is_err());
++    backend.restore_and_verify(fence, Step::Protection).unwrap();
++    assert!(backend.receipts().is_none());
++    assert!(backend.runner.rules.is_empty());
++    assert!(!backend.runner.reference);
++}
++
++#[test]
+ fn an_expired_probe_lease_retries_incomplete_socket_revocation() {
+     let (_dir, mut backend, fence) = fixture();
