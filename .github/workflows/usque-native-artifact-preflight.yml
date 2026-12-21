@@ -1,0 +1,60 @@
+name: Native edition - bundle artifact preflight
+on:
+  push:
+    branches: [dev/usque-native-edition]
+    paths:
+      - tools/check_macos_app_artifact.py
+      - .github/workflows/usque-native-artifact-preflight.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  app-fixtures:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Require correct bundle metadata and reject foreign identities
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import plistlib, subprocess, sys, tempfile
+
+          with tempfile.TemporaryDirectory() as folder:
+              root = Path(folder)
+              app = root / "AetherLinkNative.app"
+              contents = app / "Contents"
+              binaries = contents / "MacOS"
+              binaries.mkdir(parents=True)
+              executable = binaries / "AetherLinkNative"
+              executable.write_text("metadata fixture only")
+              info = contents / "Info.plist"
+              args = [sys.executable, "tools/check_macos_app_artifact.py", str(app),
+                      "--bundle-id", "example.test.aetherlink"]
+              def plist(file, ident):
+                  with file.open("wb") as stream:
+                      plistlib.dump({"CFBundleIdentifier": ident,
+                                     "CFBundleExecutable": executable.name}, stream)
+              def status(expected):
+                  got = subprocess.run(args, check=False).returncode
+                  assert got == expected, (got, expected)
+              plist(info, "example.test.aetherlink")
+              status(0)
+              plist(info, "io.github.georgexie2333.usque")
+              status(1)
+              plist(info, "example.test.aetherlink")
+              nested = contents / "PlugIns" / "Old.appex" / "Contents"
+              nested.mkdir(parents=True)
+              plist(nested / "Info.plist", "com.usque.agent")
+              status(1)
+              (nested / "Info.plist").unlink()
+              executable.unlink()
+              outside = root / "external-executable"
+              outside.write_text("outside bundle")
+              executable.symlink_to(outside)
+              status(1)
+          PY
