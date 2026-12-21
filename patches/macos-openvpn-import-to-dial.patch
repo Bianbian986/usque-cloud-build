@@ -45,7 +45,15 @@ diff --git a/crates/usque-transport/src/socket.rs b/crates/usque-transport/src/s
  
          const CA: &str = include_str!("../../usque-openvpn/tests/fixtures/ca.crt");
          const CERT: &str = include_str!("../../usque-openvpn/tests/fixtures/client.crt");
-@@ -394,11 +417,16 @@
+@@ -388,17 +411,22 @@
+         let profile = format!(
+             "client\ndev tun\nproto udp\nremote 192.0.2.1 1194\ncipher AES-128-CBC\ndata-ciphers AES-128-CBC\nauth SHA1\ntls-version-min 1.2\nremote-cert-tls server\n<ca>\n{CA}</ca>\n<cert>\n{CERT}</cert>\n<key>\n{KEY}</key>\n"
+         );
+-        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
++        let server = UdpSocket::bind("192.0.2.42:0").await.unwrap();
+         let endpoint = server.local_addr().unwrap();
+-        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
++        let client = UdpSocket::bind("192.0.2.42:0").await.unwrap();
          let caller = client.local_addr().unwrap();
          client.connect(endpoint).await.unwrap();
          let dropped = Arc::new(AtomicBool::new(false));
