@@ -1,0 +1,157 @@
+diff --git a/crates/usque-agent/src/macos/server.rs b/crates/usque-agent/src/macos/server.rs
+--- a/crates/usque-agent/src/macos/server.rs
++++ b/crates/usque-agent/src/macos/server.rs
+@@ -796,6 +796,53 @@
+         count => Ok(count != 0),
+     }
+ }
++/// Process one descriptor-free frame only after caller authentication.
++fn dispatch_authenticated_frame(
++    bytes: Vec<u8>,
++    sequence: &mut u64,
++    administrator: bool,
++    owner: Owner,
++    connection: Uuid,
++    service: &Mutex<Service>,
++) -> io::Result<(p::AgentResponse, Option<OwnedFd>)> {
++    let request: p::AgentRequest =
++        decode_frame(bytes::Bytes::from(bytes)).map_err(|_| denied())?;
++    validate_request(&request, sequence)?;
++    let Some(agent_request::Payload::Macos(value)) = request.payload else {
++        return Err(denied());
++    };
++    if administrator && !matches!(value.operation, Some(Op::Status(_))) {
++        return Err(denied());
++    }
++    let result = service.lock().map_err(|_| denied())?.execute(
++        owner,
++        connection,
++        value.operation.ok_or_else(denied)?,
++    );
++    let (response, descriptor) = match result {
++        Ok((payload, descriptor)) => (
++            p::MacosAgentResponse {
++                failure: 0,
++                payload: Some(payload),
++            },
++            descriptor,
++        ),
++        Err(failure) => (
++            p::MacosAgentResponse {
++                failure: failure as i32,
++                payload: None,
++            },
++            None,
++        ),
++    };
++    let response = p::AgentResponse {
++        request_id: request.request_id,
++        error: None,
++        payload: Some(agent_response::Payload::Macos(response)),
++    };
++    Ok((response, descriptor))
++}
++
+ fn serve_connection(
+     stream: UnixStream,
+     policy: &CallerPolicy,
+@@ -837,46 +884,14 @@
+         if !administrator && policy.authenticate(darwin_fd::peer_identity(&stream)?)? != owner {
+             return Err(denied());
+         }
+-        let request: p::AgentRequest =
+-            decode_frame(bytes::Bytes::from(frame.bytes)).map_err(|_| denied())?;
+-        validate_request(&request, &mut sequence)?;
+-        let Some(agent_request::Payload::Macos(value)) = request.payload else {
+-            return Err(denied());
+-        };
+-        if administrator && !matches!(value.operation, Some(Op::Status(_))) {
+-            return Err(denied());
+-        }
+-        let result = service.lock().map_err(|_| denied())?.execute(
+-            owner,
+-            connection,
+-            value.operation.ok_or_else(denied)?,
+-        );
+-        let (response, descriptor) = match result {
+-            Ok((payload, descriptor)) => (
+-                p::MacosAgentResponse {
+-                    failure: 0,
+-                    payload: Some(payload),
+-                },
+-                descriptor,
+-            ),
+-            Err(failure) => (
+-                p::MacosAgentResponse {
+-                    failure: failure as i32,
+-                    payload: None,
+-                },
+-                None,
+-            ),
+-        };
+-        let response = p::AgentResponse {
+-            request_id: request.request_id,
+-            error: None,
+-            payload: Some(agent_response::Payload::Macos(response)),
+-        };
+-        darwin_fd::send_frame(
+-            &stream,
+-            &encode_frame(&response).map_err(|_| denied())?,
+-            descriptor.as_ref(),
+-        )?;
++        let (response, descriptor) = dispatch_authenticated_frame(
++            frame.bytes, &mut sequence, administrator, owner, connection, service,
++        )?;
++        darwin_fd::send_frame(
++            &stream,
++            &encode_frame(&response).map_err(|_| denied())?,
++            descriptor.as_ref(),
++        )?;
+     }
+     Ok(())
+ }
+@@ -1015,6 +1030,44 @@
+ mod tests {
+     use super::*;
+     #[test]
++    fn standalone_openvpn_wire_dispatch_denies_missing_state_and_replay() {
++        let service = Mutex::new(Service {
++            proxy: None,
++            state: None,
++            failure: p::MacosFailure::Journal,
++            owner_connection: None,
++            network_generation: 1,
++        });
++        let owner = Owner { uid: 501, pid: 42, pid_version: 5 };
++        let connection = Uuid::new_v4();
++        let request = p::AgentRequest {
++            request_id: Uuid::new_v4().to_string(),
++            protocol_version: crate::AGENT_PROTOCOL_VERSION,
++            payload: Some(agent_request::Payload::Macos(p::MacosAgentRequest {
++                sequence: 1,
++                operation: Some(Op::PrepareStandaloneOpenVpn(p::MacosStandaloneOpenVpnPrepare {
++                    fence: Some(Fence { session: Uuid::new_v4(), configuration: 1, network: 1 }.into()),
++                    profile_id: Uuid::new_v4().to_string(),
++                    udp_endpoint: "192.0.2.1:1194".into(),
++                })),
++            })),
++        };
++        let bytes = encode_frame(&request).unwrap().to_vec();
++        let mut sequence = 0;
++        let (reply, fd) = dispatch_authenticated_frame(bytes.clone(), &mut sequence, false, owner, connection, &service).unwrap();
++        assert!(fd.is_none());
++        let reply: p::AgentResponse = decode_frame(encode_frame(&reply).unwrap()).unwrap();
++        assert_eq!(reply.request_id, request.request_id);
++        let Some(agent_response::Payload::Macos(result)) = reply.payload else {
++            panic!("missing native reply");
++        };
++        assert_eq!(result.failure, p::MacosFailure::RecoveryIncomplete as i32);
++        assert!(result.payload.is_none());
++        assert!(dispatch_authenticated_frame(bytes.clone(), &mut sequence, false, owner, connection, &service).is_err());
++        assert!(dispatch_authenticated_frame(bytes, &mut 0u64, true, owner, connection, &service).is_err());
++        assert!(service.lock().unwrap().owner_connection.is_none());
++    }
++    #[test]
+     fn only_endpoint_connect_errors_are_retryable_after_socket_setup() {
+         use super::super::socket::endpoint_connect_error;
+         for errno in [
