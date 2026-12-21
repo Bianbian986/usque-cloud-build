@@ -1,0 +1,25 @@
+diff --git a/apps/usque_gui/lib/screens/home_screen.dart b/apps/usque_gui/lib/screens/home_screen.dart
+--- a/apps/usque_gui/lib/screens/home_screen.dart
++++ b/apps/usque_gui/lib/screens/home_screen.dart
+@@ -111,7 +111,20 @@
+         child: _DesktopHome(
+           controller: controller,
+           strings: strings,
+-          header: [notice, errorSlot],
++          header: [
++            notice,
++            errorSlot,
++            if (defaultTargetPlatform == TargetPlatform.macOS)
++              Align(
++                alignment: AlignmentDirectional.centerEnd,
++                child: TextButton.icon(
++                  key: const ValueKey('mac-home-diagnostics'),
++                  onPressed: diagnose,
++                  icon: const Icon(LucideIcons.activity, size: 16),
++                  label: Text(strings.get('diag_start')),
++                ),
++              ),
++          ],
+           onOpenChainProxy: onOpenChainProxy ?? openChainProxy,
+         ),
+       ),
