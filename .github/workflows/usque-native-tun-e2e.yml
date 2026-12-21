@@ -83,6 +83,12 @@ jobs:
           split_ttl="$GITHUB_WORKSPACE/patches/native-split-answer-ttl.patch"
           git apply --check "$split_ttl"
           git apply "$split_ttl"
+          stage_openvpn="$GITHUB_WORKSPACE/patches/macos-openvpn-stage-coordinator.patch"
+          git apply --check "$stage_openvpn"
+          git apply "$stage_openvpn"
+          resume_dns="$GITHUB_WORKSPACE/patches/native-switch-resume-dns-recovery.patch"
+          git apply --check "$resume_dns"
+          git apply "$resume_dns"
           rustup toolchain install 1.97.1 --profile minimal
       - name: Prepare independent helper and user namespaces
         shell: bash
@@ -112,10 +118,14 @@ jobs:
           grep -F 'standalone_openvpn_scope_requires_exact_session_profile_and_udp_peer ... ok' "$RUNNER_TEMP/native-openvpn-scope.txt"
           cargo +1.97.1 test --locked -p usque-agent --lib standalone_bootstrap_guard_restores_without_any_warp_plan -- --color never | tee "$RUNNER_TEMP/standalone-guard.txt"
           grep -F 'standalone_bootstrap_guard_restores_without_any_warp_plan ... ok' "$RUNNER_TEMP/standalone-guard.txt"
+          cargo +1.97.1 test --locked -p usque-agent --lib staged_openvpn_uses_owned_coordinator_startup -- --color never | tee "$RUNNER_TEMP/stage_openvpn.txt"
+          grep -F 'staged_openvpn_uses_owned_coordinator_startup ... ok' "$RUNNER_TEMP/stage_openvpn.txt"
           cargo +1.97.1 test --locked -p usque-agent --lib interrupted_handoff_cannot_be_overwritten_by_another_start -- --color never | tee "$RUNNER_TEMP/native-pending-handoff.txt"
           grep -F 'interrupted_handoff_cannot_be_overwritten_by_another_start ... ok' "$RUNNER_TEMP/native-pending-handoff.txt"
           cargo +1.97.1 test --locked -p usque-agent --lib rejected_suspend_does_not_stop_io_or_mutate_recovery_evidence -- --color never | tee "$RUNNER_TEMP/native-suspend-guard.txt"
           grep -F 'rejected_suspend_does_not_stop_io_or_mutate_recovery_evidence ... ok' "$RUNNER_TEMP/native-suspend-guard.txt"
+          cargo +1.97.1 test --locked -p usque-agent --lib interrupted_resume_recovers_dns_despite_route_conflict -- --color never | tee "$RUNNER_TEMP/resume_dns.txt"
+          grep -F 'interrupted_resume_recovers_dns_despite_route_conflict ... ok' "$RUNNER_TEMP/resume_dns.txt"
           cargo +1.97.1 test --locked -p usque-transport --lib conflicting_alias_answers_do_not_publish_dns_route_hints -- --color never | tee "$RUNNER_TEMP/native-split-dns.txt"
           grep -F 'conflicting_alias_answers_do_not_publish_dns_route_hints ... ok' "$RUNNER_TEMP/native-split-dns.txt"
           cargo +1.97.1 test --locked -p usque-transport --lib duplicate_dns_addresses_use_shortest_route_hint_lifetime -- --color never | tee "$RUNNER_TEMP/native-split-ttl.txt"
