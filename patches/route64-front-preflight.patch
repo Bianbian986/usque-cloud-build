@@ -1,7 +1,7 @@
 diff --git a/crates/usque-core/src/chain_exit/wireguard.rs b/crates/usque-core/src/chain_exit/wireguard.rs
 --- a/crates/usque-core/src/chain_exit/wireguard.rs
 +++ b/crates/usque-core/src/chain_exit/wireguard.rs
-@@ -23,4 +23,74 @@
+@@ -23,4 +23,99 @@
      }
  }
 +/// Validated numeric topology for a WireGuard IPv6 front hop.
@@ -18,7 +18,21 @@ diff --git a/crates/usque-core/src/chain_exit/wireguard.rs b/crates/usque-core/s
 +        if text.len() > super::MAX_CONFIG_BYTES {
 +            return Err(ImportError::new(0, "config", "size_limit"));
 +        }
-+        let profile = parse(text)?;
++        // Route64 exports an optional final connectivity hint, not a WG field.
++        // Accept only a single final "ping <numeric IPv6>" line and never run it.
++        let trimmed = text.trim_end();
++        let profile_text = trimmed.rsplit_once('\n').map_or(trimmed, |(rest, tail)| {
++            let mut fields = tail.split_ascii_whitespace();
++            if fields.next() == Some("ping")
++                && fields.next().is_some_and(|field| field.parse::<std::net::Ipv6Addr>().is_ok())
++                && fields.next().is_none()
++            {
++                rest
++            } else {
++                trimmed
++            }
++        });
++        let profile = parse(profile_text)?;
 +        let usable = |ip: std::net::Ipv6Addr| {
 +            !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast()
 +                && !ip.is_unicast_link_local() && ip.to_ipv4_mapped().is_none()
@@ -63,6 +77,17 @@ diff --git a/crates/usque-core/src/chain_exit/wireguard.rs b/crates/usque-core/s
 +        let front = WireGuardIpv6Front::prepare(&conf, inner).ok().unwrap();
 +        assert_eq!(front.endpoints(), ("192.0.2.9:51820".parse().unwrap(), inner));
 +        assert_eq!(front.profile().allowed_ips.len(), 1);
++        let route64 = conf.replace("2001:db8:2::/64", "::/1, 8000::/1");
++        let export = format!("{route64}\n\nping 2001:db8:1::1\r\n");
++        let imported = WireGuardIpv6Front::prepare(&export, inner).ok().unwrap();
++        assert_eq!(imported.endpoints(), front.endpoints());
++        assert_eq!(imported.profile().allowed_ips.len(), 2);
++        assert!(WireGuardIpv6Front::prepare(
++            &format!("{route64}\nping 2001:db8:1::1 ; extra"), inner,
++        ).is_err());
++        assert!(WireGuardIpv6Front::prepare(
++            &format!("{route64}\nPostUp = ping 2001:db8:1::1"), inner,
++        ).is_err());
 +        for bad in [
 +            conf.replace("192.0.2.9:51820", "[2001:db8:2::3]:51820"),
 +            conf.replace("2001:db8:2::/64", "2001:db8:3::/64"),
