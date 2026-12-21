@@ -4,6 +4,7 @@ on:
     branches: [dev/usque-native-edition]
     paths:
       - patches/stale-settings-reconnect.patch
+      - patches/native-switch-report-cancelled-cleanup.patch
       - .github/workflows/usque-native-settings-switch.yml
   workflow_dispatch:
 permissions:
@@ -33,7 +34,11 @@ jobs:
           test "$(git rev-parse HEAD)" = f0358c5638929e7ad76565fcbdf3a38270498bda
           git apply --check "$GITHUB_WORKSPACE/patches/stale-settings-reconnect.patch"
           git apply "$GITHUB_WORKSPACE/patches/stale-settings-reconnect.patch"
+          recovery="$GITHUB_WORKSPACE/patches/native-switch-report-cancelled-cleanup.patch"
+          git apply --check "$recovery"
+          git apply "$recovery"
           rustup toolchain install 1.97.1 --profile minimal
           name=network_settings::tests::stale_cold_reconnect_preserves_the_current_session
           cargo +1.97.1 test --locked -p usque-engine --lib "$name" -- --exact --test-threads=1 --color=never | tee "$RUNNER_TEMP/settings-switch.txt"
           grep -Fx "test $name ... ok" "$RUNNER_TEMP/settings-switch.txt"
+          cargo +1.97.1 test --locked -p usque-engine --lib network_settings::tests -- --test-threads=1 --color never
