@@ -1,0 +1,47 @@
+diff --git a/crates/usque-transport/src/socket.rs b/crates/usque-transport/src/socket.rs
+--- a/crates/usque-transport/src/socket.rs
++++ b/crates/usque-transport/src/socket.rs
+@@ -298,4 +298,27 @@
+     }
+ 
++    /// Start the imported profile only on this already-protected physical peer.
++    /// Authentication inputs are not yet wired to this entry point.
++    pub fn start_imported_session(
++        &self,
++        imported: usque_core::chain_exit::StandaloneOpenVpnProfile,
++    ) -> std::io::Result<usque_openvpn::Session> {
++        let peer = imported.peer();
++        if !connected_peer_matches(self.socket.peer_addr()?, peer) {
++            return Err(std::io::Error::new(
++                std::io::ErrorKind::PermissionDenied,
++                "OpenVPN imported profile does not match the protected peer",
++            ));
++        }
++        let profile = imported.into_profile();
++        if profile.requires_auth || profile.requires_key_password {
++            return Err(std::io::Error::new(
++                std::io::ErrorKind::Unsupported,
++                "OpenVPN standalone credentials are not configured",
++            ));
++        }
++        usque_openvpn::Session::start(profile.content.as_str(), peer).map_err(std::io::Error::other)
++    }
++
+     /// Binds one native OpenVPN dial generation to the prepared endpoint.
+     /// Pass the transport-only output from Session::split_packet_outputs.
+@@ -382,3 +406,3 @@
+         use tokio_util::sync::CancellationToken;
+-        use usque_openvpn::{Event, Session};
++        use usque_openvpn::Event;
+@@ -397,5 +420,10 @@
+         let lease = DirectEgressLease::hold_for_generation(DropFlag(Arc::clone(&dropped)), 23);
+         let io = OpenVpnEndpointUdp::from_prepared(client, lease, endpoint, 23).unwrap();
+-        let mut session = Session::start(&profile, endpoint).unwrap();
++        let configuration = profile.replace("192.0.2.1 1194", &format!("{} {}", endpoint.ip(), endpoint.port()));
++        let imported = usque_core::chain_exit::StandaloneOpenVpnProfile::prepare(
++            &usque_core::chain_exit::ImportSecrets::new(configuration),
++            endpoint,
++        ).unwrap();
++        let mut session = io.start_imported_session(imported).unwrap();
+         let (transport, _ip) = session.split_packet_outputs().unwrap();
+         let generation = timeout(Duration::from_secs(5), async {
