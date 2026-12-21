@@ -35,6 +35,9 @@ jobs:
           patch="$GITHUB_WORKSPACE/patches/macos-native-ui-appearance.patch"
           git apply --check "$patch"
           git apply "$patch"
+          controls="$GITHUB_WORKSPACE/patches/macos-native-ui-controls.patch"
+          git apply --check "$controls"
+          git apply "$controls"
           git diff --check
       - name: Use pinned upstream Flutter SDK and run interface tests
         working-directory: upstream/apps/usque_gui
