@@ -53,9 +53,12 @@ jobs:
           grep -F 'authenticated_openvpn_udp_uses_loopback_sockets_without_warp_ipv6 ... ok' "$RUNNER_TEMP/openvpn-loopback.txt"
       - name: Verify exact-peer UDP socket ownership and release
         working-directory: upstream
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
         shell: bash
         run: |
           set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
           p="$GITHUB_WORKSPACE/patches/openvpn-endpoint-socket.patch"
           git apply --check "$p"
           git apply "$p"
@@ -64,6 +67,15 @@ jobs:
             git apply --check "$p"
             git apply "$p"
           done
+          # The production importer rejects 127/8. Bind a documentation
+          # address locally on the hosted runner; no external peer or route.
+          if [ "$(uname -s)" = Darwin ]; then
+            sudo /sbin/ifconfig lo0 alias 192.0.2.42 255.255.255.255
+            trap 'sudo /sbin/ifconfig lo0 -alias 192.0.2.42' EXIT
+          else
+            sudo ip address add 192.0.2.42/32 dev lo
+            trap 'sudo ip address del 192.0.2.42/32 dev lo' EXIT
+          fi
           cargo +1.97.1 test --locked -p usque-transport --lib openvpn_endpoint_udp_ -- --color never | tee "$RUNNER_TEMP/openvpn-endpoint.txt"
           grep -F 'openvpn_endpoint_udp_exact_peer_and_generation ... ok' "$RUNNER_TEMP/openvpn-endpoint.txt"
           grep -F 'openvpn_endpoint_udp_drive_sends_then_cancels ... ok' "$RUNNER_TEMP/openvpn-endpoint.txt"
