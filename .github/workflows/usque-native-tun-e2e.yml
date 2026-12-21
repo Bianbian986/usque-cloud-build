@@ -71,6 +71,9 @@ jobs:
           standalone_guard="$GITHUB_WORKSPACE/patches/macos-standalone-guard-regression.patch"
           git apply --check "$standalone_guard"
           git apply "$standalone_guard"
+          pending_handoff="$GITHUB_WORKSPACE/patches/native-switch-pending-handoff.patch"
+          git apply --check "$pending_handoff"
+          git apply "$pending_handoff"
           rustup toolchain install 1.97.1 --profile minimal
       - name: Prepare independent helper and user namespaces
         shell: bash
@@ -100,6 +103,8 @@ jobs:
           grep -F 'standalone_openvpn_scope_requires_exact_session_profile_and_udp_peer ... ok' "$RUNNER_TEMP/native-openvpn-scope.txt"
           cargo +1.97.1 test --locked -p usque-agent --lib standalone_bootstrap_guard_restores_without_any_warp_plan -- --color never | tee "$RUNNER_TEMP/standalone-guard.txt"
           grep -F 'standalone_bootstrap_guard_restores_without_any_warp_plan ... ok' "$RUNNER_TEMP/standalone-guard.txt"
+          cargo +1.97.1 test --locked -p usque-agent --lib interrupted_handoff_cannot_be_overwritten_by_another_start -- --color never | tee "$RUNNER_TEMP/native-pending-handoff.txt"
+          grep -F 'interrupted_handoff_cannot_be_overwritten_by_another_start ... ok' "$RUNNER_TEMP/native-pending-handoff.txt"
       - name: Verify this edition cannot discover original USQUE releases
         working-directory: upstream
         shell: bash
