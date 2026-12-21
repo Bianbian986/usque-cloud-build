@@ -44,6 +44,9 @@ jobs:
           cleanup_status="$GITHUB_WORKSPACE/patches/macos-native-ui-cleanup-status.patch"
           git apply --check "$cleanup_status"
           git apply "$cleanup_status"
+          cleanup_action="$GITHUB_WORKSPACE/patches/macos-native-ui-cleanup-diagnostics-action.patch"
+          git apply --check "$cleanup_action"
+          git apply "$cleanup_action"
           git diff --check
       - name: Use pinned upstream Flutter SDK and run interface tests
         working-directory: upstream/apps/usque_gui
