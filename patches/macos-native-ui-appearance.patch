@@ -1,0 +1,165 @@
+diff --git a/apps/usque_gui/lib/core/usque_theme.dart b/apps/usque_gui/lib/core/usque_theme.dart
+--- a/apps/usque_gui/lib/core/usque_theme.dart
++++ b/apps/usque_gui/lib/core/usque_theme.dart
+@@ -1,3 +1,4 @@
+-import 'package:flutter/material.dart';
++import 'package:flutter/foundation.dart';
++import 'package:flutter/material.dart';
+ 
+ import 'usque_motion.dart';
+@@ -255,7 +256,41 @@
+   const UsqueTheme._();
+ 
+-  static ThemeData light() => _build(_lightScheme, UsqueTokens._light);
+-
+-  static ThemeData dark() => _build(_darkScheme, UsqueTokens._dark);
++  static ThemeData light() => _platformTheme(_lightScheme, UsqueTokens._light);
++
++  static ThemeData dark() => _platformTheme(_darkScheme, UsqueTokens._dark);
++
++  static bool get _usesMacLook =>
++      !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
++
++  static ThemeData _platformTheme(ColorScheme scheme, UsqueTokens tokens) {
++    if (!_usesMacLook) return _build(scheme, tokens);
++    final dark = scheme.brightness == Brightness.dark;
++    final accent = dark ? const Color(0xFF78B6FF) : const Color(0xFF005DB6);
++    final canvas = dark ? const Color(0xFF18191B) : const Color(0xFFF2F3F5);
++    final selection = dark ? const Color(0xFF243B57) : const Color(0xFFE1EEFF);
++    return _build(
++      scheme.copyWith(
++        primary: accent,
++        onPrimary: dark ? const Color(0xFF07192E) : Colors.white,
++        primaryContainer: selection,
++        onPrimaryContainer:
++            dark ? const Color(0xFFD6E9FF) : const Color(0xFF173A60),
++        inversePrimary: dark ? const Color(0xFF005DB6) : const Color(0xFF78B6FF),
++        surface: dark ? const Color(0xFF222326) : Colors.white,
++        surfaceContainerLow:
++            dark ? const Color(0xFF25262A) : const Color(0xFFF8F9FA),
++        surfaceContainer:
++            dark ? const Color(0xFF2B2C30) : const Color(0xFFEEF0F3),
++        outlineVariant:
++            dark ? const Color(0xFF3E4046) : const Color(0xFFD8DCE2),
++      ),
++      tokens.copyWith(
++        canvas: canvas,
++        brand: accent,
++        brandSoft: selection,
++        hairline: dark ? const Color(0xFF3E4046) : const Color(0xFFD8DCE2),
++      ),
++    );
++  }
+ 
+   static const ColorScheme _lightScheme = ColorScheme(
+@@ -522,5 +557,6 @@
+     final TextTheme text = _textTheme.apply(
+       bodyColor: scheme.onSurface,
+-      displayColor: scheme.onSurface,
++      displayColor: scheme.onSurface,
++      fontFamily: _usesMacLook ? 'Helvetica Neue' : null,
+     );
+ 
+@@ -531,5 +567,5 @@
+       scaffoldBackgroundColor: tokens.canvas,
+       canvasColor: tokens.canvas,
+-      splashFactory: InkSparkle.splashFactory,
++      splashFactory: _usesMacLook ? NoSplash.splashFactory : InkSparkle.splashFactory,
+       visualDensity: VisualDensity.standard,
+       textTheme: text,
+diff --git a/apps/usque_gui/lib/screens/settings_screen.dart b/apps/usque_gui/lib/screens/settings_screen.dart
+--- a/apps/usque_gui/lib/screens/settings_screen.dart
++++ b/apps/usque_gui/lib/screens/settings_screen.dart
+@@ -55,5 +55,5 @@
+     return PageFrame(
+       title: strings.get('settings'),
+-      contentWidth: 880,
++      contentWidth: defaultTargetPlatform == TargetPlatform.macOS ? 748 : 880,
+       subtitle: strings.get('settings_subtitle'),
+       child: Column(
+@@ -82,5 +82,5 @@
+           RowTileTheme(
+             child: PanelStack(
+-              spacing: 32,
++              spacing: defaultTargetPlatform == TargetPlatform.macOS ? 20 : 32,
+               children: <Widget>[
+                 ContentGroup(
+diff --git a/apps/usque_gui/lib/screens/home_screen.dart b/apps/usque_gui/lib/screens/home_screen.dart
+--- a/apps/usque_gui/lib/screens/home_screen.dart
++++ b/apps/usque_gui/lib/screens/home_screen.dart
+@@ -161,5 +161,7 @@
+   Widget build(BuildContext context) => LayoutBuilder(
+     builder: (context, constraints) {
+-      final width = constraints.maxWidth;
++      final width = constraints.maxWidth;
++      final mac = defaultTargetPlatform == TargetPlatform.macOS;
++      final spacing = mac ? UsqueSpace.s : _cardGap;
+       final largeText = MediaQuery.textScalerOf(context).scale(14) > 21;
+       final details = HomeDetails(controller: controller, strings: strings);
+@@ -179,10 +181,6 @@
+       );
+       const outputsPadding = EdgeInsets.fromLTRB(20, 6, 20, 16);
+-      const heroPadding = EdgeInsets.fromLTRB(
+-        _heroPadding,
+-        _heroPadding,
+-        _heroPadding,
+-        UsqueSpace.xs,
+-      );
++      final pad = mac ? UsqueSpace.m : _heroPadding;
++      final heroPadding = EdgeInsets.fromLTRB(pad, pad, pad, UsqueSpace.xs);
+       final traffic = HomeTrafficCard(controller: controller);
+ 
+@@ -189,5 +187,5 @@
+       if (width >= _sideBySide && !largeText) {
+         final outputsWidth = width >= 960 ? 340.0 : 312.0;
+-        final heroInner = width - _cardGap - outputsWidth - 2 * _heroPadding;
++        final heroInner = width - spacing - outputsWidth - 2 * pad;
+         final ring = (heroInner - _readoutMin - UsqueSpace.xl).clamp(
+           200.0,
+@@ -214,5 +212,5 @@
+                     ),
+                   ),
+-                  const SizedBox(width: _cardGap),
++                  SizedBox(width: spacing),
+                   SizedBox(
+                     width: outputsWidth,
+@@ -233,5 +231,5 @@
+       // Stacked: the ring stays beside its readouts while the card is wide
+       // enough, and moves above them otherwise.
+-      final heroInner = width - 2 * _heroPadding;
++      final heroInner = width - 2 * pad;
+       final ring = heroInner >= 520 && !largeText
+           ? (heroInner - _readoutMin - UsqueSpace.xl).clamp(200.0, 264.0)
+diff --git a/apps/usque_gui/test/native_macos_appearance_test.dart b/apps/usque_gui/test/native_macos_appearance_test.dart
+new file mode 100644
+--- /dev/null
++++ b/apps/usque_gui/test/native_macos_appearance_test.dart
+@@ -0,0 +1,28 @@
++import 'package:flutter/foundation.dart';
++import 'package:flutter/material.dart';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:usque/core/usque_theme.dart';
++
++void main() {
++  tearDown(() => debugDefaultTargetPlatformOverride = null);
++
++  test('macOS style keeps readable themed controls', () {
++    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
++    for (final theme in [UsqueTheme.light(), UsqueTheme.dark()]) {
++      final scheme = theme.colorScheme;
++      final a = scheme.primary.computeLuminance();
++      final b = scheme.onPrimary.computeLuminance();
++      expect(a > b ? (a + 0.05) / (b + 0.05) : (b + 0.05) / (a + 0.05),
++          greaterThanOrEqualTo(4.5));
++      expect(theme.extension<UsqueTokens>()!.brand, scheme.primary);
++      expect(theme.textTheme.bodyMedium!.fontFamily, 'Helvetica Neue');
++      expect(theme.splashFactory, NoSplash.splashFactory);
++    }
++  });
++
++  test('Windows keeps the previous blue-independent brand palette', () {
++    debugDefaultTargetPlatformOverride = TargetPlatform.windows;
++    expect(UsqueTheme.light().colorScheme.primary, UsqueColors.ember);
++    expect(UsqueTheme.dark().colorScheme.primary, UsqueColors.emberLight);
++  });
++}
