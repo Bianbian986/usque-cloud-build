@@ -1,0 +1,55 @@
+diff --git a/crates/usque-agent/src/macos/transaction.rs b/crates/usque-agent/src/macos/transaction.rs
+--- a/crates/usque-agent/src/macos/transaction.rs
++++ b/crates/usque-agent/src/macos/transaction.rs
+@@ -320,6 +320,20 @@
+             let record = self.transaction.as_ref().unwrap().records[index].clone();
+             if record.state != StepState::Restored {
+                 if let Err(error) = self.backend.restore_and_verify(previous, record.step) {
++                    // DNS is independently owned and verifiable. Do not leave
++                    // a stale resolver pointed into a tunnel that cannot resume.
++                    let dns_error = if record.step == Step::Routes {
++                        self.backend.restore_and_verify(previous, Step::Dns).err()
++                    } else {
++                        None
++                    };
++                    if let Some(dns_error) = dns_error {
++                        self.failed();
++                        return Err(io::Error::new(
++                            error.kind(),
++                            format!("route recovery: {error}; DNS recovery: {dns_error}"),
++                        ));
++                    }
+                     self.failed();
+                     return Err(error);
+                 }
+diff --git a/crates/usque-agent/src/macos/transaction/tests.rs b/crates/usque-agent/src/macos/transaction/tests.rs
+--- a/crates/usque-agent/src/macos/transaction/tests.rs
++++ b/crates/usque-agent/src/macos/transaction/tests.rs
+@@ -161,6 +161,27 @@
+     assert!(e.borrow().persisted.is_some());
+ }
+ 
++#[test]
++fn interrupted_resume_recovers_dns_despite_route_conflict() {
++    let (mut c, e, owner, fence) = setup();
++    c.prepare(owner, fence, true).unwrap();
++    c.configure(owner, fence).unwrap();
++    c.commit(owner, fence).unwrap();
++    c.suspend(owner, fence).unwrap();
++    e.borrow_mut().events.clear();
++    e.borrow_mut().fail_restore = Some(Step::Routes);
++    let next = Fence { configuration: 2, ..fence };
++    assert!(c.resume(owner, fence, next, true).is_err());
++    let t = c.state().unwrap();
++    assert_eq!(t.phase, Phase::RecoveryRequired);
++    assert_eq!(t.transition.as_ref().unwrap().fence, next);
++    let evidence = e.borrow();
++    assert!(evidence.events.windows(2).any(|pair| pair == ["restore Routes", "restore Dns"]));
++    for forbidden in ["restore Protection", "rebase", "clean"] {
++        assert!(!evidence.events.iter().any(|event| event == forbidden));
++    }
++}
++
+ #[test]
+ fn another_user_stale_network_or_reused_pid_cannot_disconnect_or_commit() {
+     let (mut c, e, owner, fence) = setup();
