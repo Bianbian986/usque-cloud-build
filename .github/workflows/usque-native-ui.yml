@@ -41,6 +41,9 @@ jobs:
           home_test="$GITHUB_WORKSPACE/patches/macos-native-ui-home-diagnostics-test.patch"
           git apply --check "$home_test"
           git apply "$home_test"
+          cleanup_status="$GITHUB_WORKSPACE/patches/macos-native-ui-cleanup-status.patch"
+          git apply --check "$cleanup_status"
+          git apply "$cleanup_status"
           git diff --check
       - name: Use pinned upstream Flutter SDK and run interface tests
         working-directory: upstream/apps/usque_gui
@@ -53,4 +56,4 @@ jobs:
           git -C "$sdk" checkout --detach "refs/tags/$FLUTTER_VERSION"
           test "$(git -C "$sdk" rev-parse HEAD)" = "$FLUTTER_COMMIT"
           "$sdk/bin/flutter" --suppress-analytics pub get --enforce-lockfile
-          "$sdk/bin/flutter" --suppress-analytics test --no-pub test/native_macos_appearance_test.dart test/native_macos_home_diagnostics_test.dart
+          "$sdk/bin/flutter" --suppress-analytics test --no-pub test/native_macos_appearance_test.dart test/native_macos_home_diagnostics_test.dart test/native_macos_home_cleanup_test.dart
