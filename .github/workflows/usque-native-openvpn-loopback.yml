@@ -6,6 +6,8 @@ on:
       - '.github/workflows/usque-native-openvpn-loopback.yml'
       - 'patches/openvpn-loopback-udp-interop.patch'
       - 'patches/openvpn-endpoint-socket.patch'
+      - 'patches/macos-openvpn-profile-prepare.patch'
+      - 'patches/macos-openvpn-import-to-dial.patch'
   workflow_dispatch:
 permissions:
   contents: read
@@ -57,6 +59,11 @@ jobs:
           p="$GITHUB_WORKSPACE/patches/openvpn-endpoint-socket.patch"
           git apply --check "$p"
           git apply "$p"
+          for patch in macos-openvpn-profile-prepare macos-openvpn-import-to-dial; do
+            p="$GITHUB_WORKSPACE/patches/$patch.patch"
+            git apply --check "$p"
+            git apply "$p"
+          done
           cargo +1.97.1 test --locked -p usque-transport --lib openvpn_endpoint_udp_ -- --color never | tee "$RUNNER_TEMP/openvpn-endpoint.txt"
           grep -F 'openvpn_endpoint_udp_exact_peer_and_generation ... ok' "$RUNNER_TEMP/openvpn-endpoint.txt"
           grep -F 'openvpn_endpoint_udp_drive_sends_then_cancels ... ok' "$RUNNER_TEMP/openvpn-endpoint.txt"
