@@ -1,7 +1,10 @@
 diff --git a/crates/usque-transport/src/socket.rs b/crates/usque-transport/src/socket.rs
 --- a/crates/usque-transport/src/socket.rs
 +++ b/crates/usque-transport/src/socket.rs
-@@ -298,4 +298,27 @@
+@@ -295,10 +295,33 @@
+             ));
+         }
+         Ok(prepared)
      }
  
 +    /// Start the imported profile only on this already-protected physical peer.
@@ -29,11 +32,23 @@ diff --git a/crates/usque-transport/src/socket.rs b/crates/usque-transport/src/s
 +
      /// Binds one native OpenVPN dial generation to the prepared endpoint.
      /// Pass the transport-only output from Session::split_packet_outputs.
-@@ -382,2 +405,2 @@
+     /// The caller still owns the Session, its readiness checks, and shutdown.
+     pub async fn drive(
+         self,
+@@ -379,8 +402,8 @@
+     async fn openvpn_endpoint_udp_drive_sends_then_cancels() {
+         use std::time::Duration;
+         use tokio::time::timeout;
          use tokio_util::sync::CancellationToken;
 -        use usque_openvpn::{Event, Session};
 +        use usque_openvpn::Event;
-@@ -397,5 +420,10 @@
+ 
+         const CA: &str = include_str!("../../usque-openvpn/tests/fixtures/ca.crt");
+         const CERT: &str = include_str!("../../usque-openvpn/tests/fixtures/client.crt");
+@@ -394,11 +417,16 @@
+         let caller = client.local_addr().unwrap();
+         client.connect(endpoint).await.unwrap();
+         let dropped = Arc::new(AtomicBool::new(false));
          let lease = DirectEgressLease::hold_for_generation(DropFlag(Arc::clone(&dropped)), 23);
          let io = OpenVpnEndpointUdp::from_prepared(client, lease, endpoint, 23).unwrap();
 -        let mut session = Session::start(&profile, endpoint).unwrap();
@@ -45,3 +60,6 @@ diff --git a/crates/usque-transport/src/socket.rs b/crates/usque-transport/src/s
 +        let mut session = io.start_imported_session(imported).unwrap();
          let (transport, _ip) = session.split_packet_outputs().unwrap();
          let generation = timeout(Duration::from_secs(5), async {
+             loop {
+                 match session.next_event().await.unwrap() {
+                     Event::Dial { generation } => break generation,
