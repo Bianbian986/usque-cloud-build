@@ -2,10 +2,11 @@ diff --git a/apps/usque_gui/test/native_macos_home_diagnostics_test.dart b/apps/
 new file mode 100644
 --- /dev/null
 +++ b/apps/usque_gui/test/native_macos_home_diagnostics_test.dart
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,51 @@
 +import 'package:flutter/foundation.dart';
 +import 'package:flutter/material.dart';
 +import 'package:flutter_test/flutter_test.dart';
++import 'package:usque/core/usque_theme.dart';
 +import 'package:usque/screens/home_screen.dart';
 +import 'package:usque/services/engine_client.dart';
 +import 'package:usque/state/app_controller.dart';
@@ -27,6 +28,8 @@ new file mode 100644
 +      var opened = 0;
 +      await tester.pumpWidget(
 +        MaterialApp(
++          theme: UsqueTheme.light(),
++          darkTheme: UsqueTheme.dark(),
 +          home: Scaffold(
 +            body: HomeScreen(
 +              controller: controller,
