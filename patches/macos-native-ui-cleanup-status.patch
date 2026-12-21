@@ -1,0 +1,127 @@
+diff --git a/apps/usque_gui/lib/state/app_controller.dart b/apps/usque_gui/lib/state/app_controller.dart
+--- a/apps/usque_gui/lib/state/app_controller.dart
++++ b/apps/usque_gui/lib/state/app_controller.dart
+@@ -501,5 +501,12 @@
+   final NetworkQualityController quality;
+   final NetworkSettingsController networkSettings;
+-  String? get networkSettingsMessage {
++  bool get networkCleanupPending {
++    final state = networkSettings.state;
++    return state?.runtimeObserved == true &&
++        state?.errorCode == 'NETWORK_SETTINGS_PLATFORM_RECOVERY_PENDING';
++  }
++
++  String? get networkSettingsMessage {
++    if (networkCleanupPending) return strings.get('settings_cleanup_pending');
+     if (networkSettings.saveError == 'NETWORK_SETTINGS_UNSUPPORTED') {
+       return strings.get('settings_unsupported');
+diff --git a/apps/usque_gui/lib/screens/home_screen.dart b/apps/usque_gui/lib/screens/home_screen.dart
+--- a/apps/usque_gui/lib/screens/home_screen.dart
++++ b/apps/usque_gui/lib/screens/home_screen.dart
+@@ -268,19 +268,29 @@
+   Widget build(
+     BuildContext context,
+-  ) => ControllerSelector<(bool, bool, bool, bool)>(
+-    controller: controller,
+-    active: (app) => app.section == AppSection.home,
+-    selector: (app) => (
+-      app.hasCustomZeroTrustEndpointRisk,
+-      app.snapshot.isConnected &&
+-          app.snapshot.endpointSource == 'manual_ipv4_fallback',
+-      // Explain the Keychain dialog before Connect would raise it.
+-      app.keychainAccessPending &&
+-          app.identityState(app.activeProfileId) == ProfileIdentityState.locked,
+-      app.busy,
+-    ),
+-    builder: (context, state) => Column(
+-      crossAxisAlignment: CrossAxisAlignment.stretch,
+-      children: [
++  ) => ControllerSelector<(bool, bool, bool, bool, bool)>(
++    controller: controller,
++    active: (app) => app.section == AppSection.home,
++    selector: (app) => (
++      app.hasCustomZeroTrustEndpointRisk,
++      app.snapshot.isConnected &&
++          app.snapshot.endpointSource == 'manual_ipv4_fallback',
++      // Explain the Keychain dialog before Connect would raise it.
++      app.keychainAccessPending &&
++          app.identityState(app.activeProfileId) == ProfileIdentityState.locked,
++      app.busy,
++      defaultTargetPlatform == TargetPlatform.macOS && app.networkCleanupPending,
++    ),
++    builder: (context, state) => Column(
++      crossAxisAlignment: CrossAxisAlignment.stretch,
++      children: [
++        if (state.$5)
++          Padding(
++            padding: const EdgeInsets.only(bottom: UsqueSpace.m),
++            child: WarningBanner(
++              key: const ValueKey('home-network-cleanup-pending'),
++              title: controller.strings.get('settings_cleanup_pending_title'),
++              message: controller.strings.get('settings_cleanup_pending'),
++            ),
++          ),
+         if (state.$2)
+           Padding(
+diff --git a/apps/usque_gui/lib/core/l10n/network_settings.dart b/apps/usque_gui/lib/core/l10n/network_settings.dart
+--- a/apps/usque_gui/lib/core/l10n/network_settings.dart
++++ b/apps/usque_gui/lib/core/l10n/network_settings.dart
+@@ -25,5 +25,8 @@
+   'settings_applied': 'Saved and applied',
+   'settings_deferred': 'Saved, takes effect on the next manual connection',
+-  'settings_failed': 'Saved, application failed',
++  'settings_failed': 'Saved, application failed',
++  'settings_cleanup_pending_title': 'Network recovery pending',
++  'settings_cleanup_pending':
++      'The app could not confirm that network settings were restored. Check Diagnostics before reconnecting.',
+   'settings_unknown':
+       'Unable to confirm whether network settings have taken effect.',
+@@ -43,5 +46,7 @@
+   'settings_applied': '已保存并应用',
+   'settings_deferred': '已保存，下次手动连接生效',
+-  'settings_failed': '已保存，应用失败',
++  'settings_failed': '已保存，应用失败',
++  'settings_cleanup_pending_title': '网络尚未恢复',
++  'settings_cleanup_pending': '尚未确认网络设置是否已恢复。重新连接前，请先打开诊断查看。',
+   'settings_unknown': '暂时无法确认网络设置是否已生效。',
+   'settings_refresh': '刷新状态',
+diff --git a/apps/usque_gui/test/native_macos_home_cleanup_test.dart b/apps/usque_gui/test/native_macos_home_cleanup_test.dart
+new file mode 100644
+--- /dev/null
++++ b/apps/usque_gui/test/native_macos_home_cleanup_test.dart
+@@ -0,0 +1,35 @@
++import 'package:flutter/foundation.dart';
++import 'package:flutter/material.dart';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:usque/core/usque_theme.dart';
++import 'package:usque/models/app_models.dart';
++import 'package:usque/screens/home_screen.dart';
++import 'package:usque/services/engine_client.dart';
++import 'package:usque/state/app_controller.dart';
++
++class _OfflineEngine extends Fake implements EngineClient {}
++
++void main() {
++  for (final observed in [true, false]) {
++    testWidgets('Home cleanup notice requires runtime evidence: $observed', (tester) async {
++      await tester.binding.setSurfaceSize(const Size(760, 900));
++      addTearDown(() => tester.binding.setSurfaceSize(null));
++      final controller = AppController(_OfflineEngine());
++      addTearDown(controller.dispose);
++      controller.networkSettings.state = NetworkSettingsState(
++        sourceEpoch: 'test',
++        sequence: 1,
++        runtimeObserved: observed,
++        errorCode: 'NETWORK_SETTINGS_PLATFORM_RECOVERY_PENDING',
++      );
++      await tester.pumpWidget(MaterialApp(
++        theme: UsqueTheme.light(),
++        home: Scaffold(body: HomeScreen(controller: controller)),
++      ));
++      final notice = find.byKey(const ValueKey('home-network-cleanup-pending'));
++      expect(notice, observed ? findsOneWidget : findsNothing);
++      expect(tester.takeException(), isNull);
++      await tester.pumpWidget(const SizedBox.shrink());
++    }, variant: TargetPlatformVariant({TargetPlatform.macOS}));
++  }
++}
