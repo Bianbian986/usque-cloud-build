@@ -1,0 +1,125 @@
+diff --git a/crates/usque-agent/src/macos/backend.rs b/crates/usque-agent/src/macos/backend.rs
+--- a/crates/usque-agent/src/macos/backend.rs
++++ b/crates/usque-agent/src/macos/backend.rs
+@@ -38,4 +38,6 @@
+     network: Option<Network>,
+     plan: Option<ValidatedTunnelPlan>,
++    #[cfg(test)]
++    standalone_stage: Option<StandaloneOpenVpnScope>,
+     device: Option<Utun>,
+     leases: BTreeMap<u64, PhysicalSocket>,
+@@ -64,4 +66,6 @@
+             network: None,
+             plan: None,
++            #[cfg(test)]
++            standalone_stage: None,
+             device: None,
+             leases: BTreeMap::new(),
+@@ -115,6 +119,21 @@
+         (retained, network.ok())
+     }
++    #[cfg(test)]
++    fn stage_standalone_start(&mut self, scope: StandaloneOpenVpnScope) -> io::Result<()> {
++        self.require_certain()?;
++        if self.plan.is_some() || self.receipts.is_some() || self.standalone_stage.is_some() {
++            return Err(unavailable());
++        }
++        self.standalone_stage = Some(scope);
++        Ok(())
++    }
++
++
+     pub fn set_plan(&mut self, plan: ValidatedTunnelPlan) -> io::Result<()> {
+         self.require_certain()?;
++        #[cfg(test)]
++        if self.standalone_stage.is_some() {
++            return Err(unavailable());
++        }
+         plan.validate_network_fields().map_err(io::Error::other)?;
+         // Rule-selected DIRECT flows use protected sockets. A global bypass
+@@ -585,4 +604,8 @@
+     }
+     fn rebase(&mut self, previous: Fence, next: Fence) -> io::Result<()> {
++        #[cfg(test)]
++        if self.standalone_stage.is_some() {
++            return Err(unavailable());
++        }
+         self.check(previous)?;
+         self.verify_protection()?;
+@@ -620,4 +643,11 @@
+         match step {
+             Step::Protection => {
++                #[cfg(test)]
++                if let Some(scope) = self.standalone_stage {
++                    if fence != scope.fence {
++                        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "wrong standalone fence"));
++                    }
++                    return self.install_startup_protection(fence, Vec::new());
++                }
+                 let control_api_candidates = self
+                     .plan
+@@ -857,4 +887,12 @@
+     }
+     fn restore_and_verify(&mut self, fence: Fence, step: Step) -> io::Result<()> {
++        #[cfg(test)]
++        if self.standalone_stage.is_some_and(|scope| scope.fence != fence) {
++            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "wrong standalone recovery fence"));
++        }
++        #[cfg(test)]
++        if step == Step::Protection && self.receipts.is_none() {
++            self.standalone_stage = None;
++        }
+         self.require_certain()?;
+         let Some(receipts) = self.receipts.as_ref() else {
+@@ -982,4 +1020,6 @@
+                 self.network = None;
+                 self.plan = None;
++                #[cfg(test)]
++                { self.standalone_stage = None; }
+             }
+         }
+diff --git a/crates/usque-agent/src/macos/backend/tests.rs b/crates/usque-agent/src/macos/backend/tests.rs
+--- a/crates/usque-agent/src/macos/backend/tests.rs
++++ b/crates/usque-agent/src/macos/backend/tests.rs
+@@ -125,4 +125,5 @@
+         network: None,
+         plan: None,
++        standalone_stage: None,
+         device: None,
+         leases: BTreeMap::new(),
+@@ -376,4 +377,35 @@
+ 
+ #[test]
++fn staged_openvpn_uses_owned_coordinator_startup() {
++    use crate::macos::transaction::{Coordinator, Owner, Store, Transaction};
++    struct TestStore;
++    impl Store for TestStore {
++        fn save(&mut self, _: Option<&Transaction>) -> io::Result<()> { Ok(()) }
++    }
++    let (_dir, mut backend, fence) = fixture();
++    let scope = StandaloneOpenVpnScope::new(
++        fence, Uuid::new_v4(), "192.0.2.50:1194".parse().unwrap(),
++    ).unwrap();
++    backend.stage_standalone_start(scope).unwrap();
++    assert!(backend.stage_standalone_start(scope).is_err());
++    let stale = Fence { configuration: fence.configuration + 1, ..fence };
++    assert!(backend.apply_and_verify(stale, Step::Protection).is_err());
++    assert!(backend.restore_and_verify(stale, Step::Protection).is_err());
++    assert!(backend.receipts().is_none());
++    let owner = Owner { uid: 501, pid: 123, pid_version: 1 };
++    let mut coordinator = Coordinator::new(TestStore, backend, None).unwrap();
++    coordinator.prepare(owner, fence, false).unwrap();
++    let receipt = coordinator.backend().receipts().unwrap();
++    assert!(receipt.control_api_candidates.is_empty());
++    assert!(receipt.interface.is_none());
++    assert!(coordinator.backend_mut().rebase(fence, stale).is_err());
++    assert!(coordinator.commit(owner, fence).is_err());
++    coordinator.disconnect(owner, fence).unwrap();
++    assert!(coordinator.backend().receipts().is_none());
++    assert!(coordinator.backend().standalone_stage.is_none());
++    assert!(!coordinator.backend().runner.reference);
++}
++
++#[test]
+ fn changed_or_disabled_pf_never_verifies_as_protection() {
+     let (_dir, mut b, f) = fixture();
