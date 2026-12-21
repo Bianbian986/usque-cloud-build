@@ -1,0 +1,46 @@
+diff --git a/crates/usque-agent/src/macos/transaction/tests.rs b/crates/usque-agent/src/macos/transaction/tests.rs
+--- a/crates/usque-agent/src/macos/transaction/tests.rs
++++ b/crates/usque-agent/src/macos/transaction/tests.rs
+@@ -1,6 +1,42 @@
+ use super::*;
+ use std::{cell::RefCell, rc::Rc};
++
++#[test]
++fn switched_session_disconnect_cleans_in_order_after_route_retry() {
++    for replacement_kill_switch in [false, true] {
++        let (mut c, e, owner, fence) = setup();
++        c.prepare(owner, fence, !replacement_kill_switch).unwrap();
++        c.configure(owner, fence).unwrap();
++        c.commit(owner, fence).unwrap();
++        c.suspend(owner, fence).unwrap();
++        let next = Fence { configuration: fence.configuration + 1, ..fence };
++        c.resume(owner, fence, next, replacement_kill_switch).unwrap();
++        c.configure(owner, next).unwrap();
++        c.commit(owner, next).unwrap();
++        assert_eq!(c.state().unwrap().kill_switch, replacement_kill_switch);
++        e.borrow_mut().events.clear();
++        assert!(c.disconnect(owner, fence).is_err());
++        assert!(e.borrow().events.is_empty());
++        e.borrow_mut().fail_restore = Some(Step::Routes);
++        assert!(c.disconnect(owner, next).is_err());
++        assert_eq!(c.state().unwrap().phase, Phase::RecoveryRequired);
++        assert!(!e.borrow().events.iter().any(|event| event == "restore Protection"));
++        e.borrow_mut().fail_restore = None;
++        e.borrow_mut().events.clear();
++        c.disconnect(owner, next).unwrap();
++        assert!(c.state().is_none());
++        let state = e.borrow();
++        assert!(state.persisted.is_none());
++        let restores: Vec<_> = state.events.iter().map(String::as_str)
++            .filter(|event| event.starts_with("restore ")).collect();
++        assert_eq!(restores, [
++            "restore Routes", "restore Dns", "restore Utun",
++            "restore Egress", "restore Protection",
++        ]);
++        assert_eq!(state.events.last().map(String::as_str), Some("clean"));
++    }
++}
+ 
+ #[derive(Default)]
+ struct Evidence {
+     persisted: Option<Transaction>,
