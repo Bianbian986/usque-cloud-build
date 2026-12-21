@@ -1,0 +1,42 @@
+diff --git a/crates/usque-agent/src/macos/transaction.rs b/crates/usque-agent/src/macos/transaction.rs
+--- a/crates/usque-agent/src/macos/transaction.rs
++++ b/crates/usque-agent/src/macos/transaction.rs
+@@ -296,4 +296,8 @@
+             || t.fence != previous
+             || !matches!(t.phase, Phase::Retained | Phase::RecoveryRequired)
++            // A failed rebase may already have written the native journal
++            // with the pending fence. Preserve both identities for recovery;
++            // never overwrite that evidence with a new resume request.
++            || t.transition.is_some()
+             || next.session != previous.session
+             || next.configuration <= previous.configuration
+diff --git a/crates/usque-agent/src/macos/transaction/tests.rs b/crates/usque-agent/src/macos/transaction/tests.rs
+--- a/crates/usque-agent/src/macos/transaction/tests.rs
++++ b/crates/usque-agent/src/macos/transaction/tests.rs
+@@ -451,4 +451,26 @@
+ }
+ #[test]
++#[test]
++fn interrupted_handoff_cannot_be_overwritten_by_another_start() {
++    let (mut c, e, owner, previous) = setup();
++    c.prepare(owner, previous, true).unwrap();
++    c.suspend(owner, previous).unwrap();
++    let pending = Fence { configuration: 2, ..previous };
++    e.borrow_mut().fail_rebase = true;
++    assert!(c.resume(owner, previous, pending, true).is_err());
++    let persisted = e.borrow().persisted.clone().unwrap();
++    assert_eq!(persisted.transition.as_ref().unwrap().fence, pending);
++    let events_before = e.borrow().events.len();
++
++    e.borrow_mut().fail_rebase = false;
++    let different = Fence { configuration: 3, ..previous };
++    let error = c.resume(owner, previous, different, false).unwrap_err();
++    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
++    assert_eq!(e.borrow().events.len(), events_before);
++    assert_eq!(e.borrow().persisted.as_ref().unwrap().transition.as_ref().unwrap().fence, pending);
++    assert!(c.prepare(owner, different, false).is_err());
++}
++
++#[test]
+ fn interrupted_handoff_to_kill_switch_keeps_guard_before_native_rebase() {
+     let (mut c, e, owner, fence) = setup();
