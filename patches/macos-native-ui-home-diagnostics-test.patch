@@ -2,7 +2,7 @@ diff --git a/apps/usque_gui/test/native_macos_home_diagnostics_test.dart b/apps/
 new file mode 100644
 --- /dev/null
 +++ b/apps/usque_gui/test/native_macos_home_diagnostics_test.dart
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,49 @@
 +import 'package:flutter/foundation.dart';
 +import 'package:flutter/material.dart';
 +import 'package:flutter_test/flutter_test.dart';
@@ -18,8 +18,6 @@ new file mode 100644
 +
 +  for (final platform in [TargetPlatform.macOS, TargetPlatform.windows]) {
 +    testWidgets('Home diagnostics shortcut on ${platform.name}', (tester) async {
-+      debugDefaultTargetPlatformOverride = platform;
-+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
 +      await tester.binding.setSurfaceSize(const Size(760, 900));
 +      addTearDown(() => tester.binding.setSurfaceSize(null));
 +
@@ -51,6 +49,6 @@ new file mode 100644
 +      }
 +      expect(tester.takeException(), isNull);
 +      await tester.pumpWidget(const SizedBox.shrink());
-+    });
++    }, variant: TargetPlatformVariant({platform}));
 +  }
 +}
