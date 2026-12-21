@@ -1,0 +1,89 @@
+diff --git a/crates/usque-transport/src/split_dns.rs b/crates/usque-transport/src/split_dns.rs
+--- a/crates/usque-transport/src/split_dns.rs
++++ b/crates/usque-transport/src/split_dns.rs
+@@ -3547,4 +3547,85 @@
+     }
+ 
++    #[tokio::test]
++    async fn split_dns_l4_answer_changes_route_until_policy_revision_changes() {
++        use usque_core::RoutingAction::{Direct, Proxy, Reject};
++        for transport in [QueryTransport::Udp, QueryTransport::Tcp] {
++            let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
++            let tcp = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
++                .await
++                .unwrap();
++            let server_address = match transport {
++                QueryTransport::Udp => udp.local_addr().unwrap(),
++                QueryTransport::Tcp => tcp.local_addr().unwrap(),
++            };
++            let server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
++                    let (wire, peer, stream) = match transport {
++                        QueryTransport::Udp => {
++                            let mut wire = [0; 512];
++                            let (length, peer) = udp.recv_from(&mut wire).await.unwrap();
++                            (wire[..length].to_vec(), Some(peer), None)
++                        }
++                        QueryTransport::Tcp => {
++                            let (mut stream, _) = tcp.accept().await.unwrap();
++                            let mut wire = vec![0; usize::from(stream.read_u16().await.unwrap())];
++                            stream.read_exact(&mut wire).await.unwrap();
++                            (wire, None, Some(stream))
++                        }
++                    };
++                    let answer = a_response(&wire, 60, [198, 51, 100, 7]);
++                    if let Some(mut stream) = stream {
++                        stream
++                            .write_u16(u16::try_from(answer.len()).unwrap())
++                            .await
++                            .unwrap();
++                        stream.write_all(&answer).await.unwrap();
++                    } else {
++                        udp.send_to(&answer, peer.unwrap()).await.unwrap();
++                    }
++            }));
++            let policy = Arc::new(crate::geo_direct::routing_test_policy(&[("app.test", Direct), ("198.51.100.0/24", Proxy)]));
++            let resolver = SplitDnsResolver {
++                tunnel_channel: None,
++                stream_dns: None,
++                assigned_ipv4: "172.16.0.2".parse().unwrap(),
++                assigned_ipv6: "2001:db8::2".parse().unwrap(),
++                tunnel_servers: Vec::new(),
++                final_exit: false,
++                final_tcp: None,
++                final_doh: None,
++                policy: policy.clone(),
++                protector: Arc::new(LocalDnsProtector {
++                    server: server_address,
++                    generation: Arc::new(AtomicU64::new(1)),
++                    family_mask: None,
++                }),
++                hints: Arc::default(),
++                permits: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
++                service_tasks: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
++                quality: Default::default(),
++                direct_queue: None,
++            };
++            let target = "198.51.100.7".parse().unwrap();
++            assert_eq!(resolver.hints().route_ip(target, Some(1), &policy), GeoRoute::Tunnel);
++            let udp_query = matches!(transport, QueryTransport::Udp);
++            let response = timeout(
++                Duration::from_secs(2),
++                resolver.handle_l4(&query(71, "app.test"), udp_query),
++            ).await.unwrap();
++            assert_eq!(read_u16(&response, 2).unwrap() & 15, 0);
++            assert_eq!(read_u16(&response, 6).unwrap(), 1);
++            assert_eq!(resolver.hints().route_ip(target, Some(1), &policy), GeoRoute::Direct);
++            let next = crate::geo_direct::routing_test_profile(&[
++                ("app.test", Reject),
++                ("198.51.100.0/24", Proxy),
++            ]);
++            policy.publish_routing_update(policy.prepare_routing_update(&next).unwrap()).unwrap();
++            assert_eq!(resolver.hints().route_ip(target, Some(1), &policy), GeoRoute::Tunnel);
++            let response = resolver.handle_l4(&query(72, "app.test"), udp_query).await;
++            assert_eq!(read_u16(&response, 2).unwrap() & 15, RCODE_REFUSED);
++            timeout(Duration::from_secs(2), server).await.unwrap().unwrap();
++        }
++    }
++
+     #[tokio::test]
+     async fn direct_dns_discards_old_udp_and_tcp_answers_after_rule_publication() {
