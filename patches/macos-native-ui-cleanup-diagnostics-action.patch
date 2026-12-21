@@ -1,0 +1,73 @@
+diff --git a/apps/usque_gui/lib/screens/home_screen.dart b/apps/usque_gui/lib/screens/home_screen.dart
+--- a/apps/usque_gui/lib/screens/home_screen.dart
++++ b/apps/usque_gui/lib/screens/home_screen.dart
+@@ -62,5 +62,5 @@
+     final diagnose =
+         onOpenDiagnostics ?? () => openDiagnostics(context, controller);
+-    final notice = _HomeAdvisoryNotices(controller: controller);
++    final notice = _HomeAdvisoryNotices(controller: controller, onOpenDiagnostics: diagnose);
+     final errorSlot = _ErrorSlot(
+       controller: controller,
+@@ -261,7 +261,8 @@
+ 
+ class _HomeAdvisoryNotices extends StatelessWidget {
+-  const _HomeAdvisoryNotices({required this.controller});
+-
+-  final AppController controller;
++  const _HomeAdvisoryNotices({required this.controller, required this.onOpenDiagnostics});
++
++  final AppController controller;
++  final VoidCallback onOpenDiagnostics;
+ 
+   @override
+@@ -290,5 +291,11 @@
+               key: const ValueKey('home-network-cleanup-pending'),
+               title: controller.strings.get('settings_cleanup_pending_title'),
+-              message: controller.strings.get('settings_cleanup_pending'),
++              message: controller.strings.get('settings_cleanup_pending'),
++              action: TextButton.icon(
++                key: const ValueKey('home-cleanup-diagnostics'),
++                onPressed: onOpenDiagnostics,
++                icon: const Icon(LucideIcons.stethoscope, size: 16),
++                label: Text(controller.strings.get('diag_start')),
++              ),
+             ),
+           ),
+diff --git a/apps/usque_gui/test/native_macos_home_cleanup_test.dart b/apps/usque_gui/test/native_macos_home_cleanup_test.dart
+--- a/apps/usque_gui/test/native_macos_home_cleanup_test.dart
++++ b/apps/usque_gui/test/native_macos_home_cleanup_test.dart
+@@ -23,10 +23,29 @@
+         errorCode: 'NETWORK_SETTINGS_PLATFORM_RECOVERY_PENDING',
+       );
+-      await tester.pumpWidget(MaterialApp(
+-        theme: UsqueTheme.light(),
+-        home: Scaffold(body: HomeScreen(controller: controller)),
+-      ));
++      var diagnosticsOpened = 0;
++      await tester.pumpWidget(MaterialApp(
++        theme: UsqueTheme.light(),
++        home: Scaffold(body: HomeScreen(
++          controller: controller,
++          onOpenDiagnostics: () => diagnosticsOpened++,
++        )),
++      ));
+       final notice = find.byKey(const ValueKey('home-network-cleanup-pending'));
+-      expect(notice, observed ? findsOneWidget : findsNothing);
++      expect(notice, observed ? findsOneWidget : findsNothing);
++      final action = find.byKey(const ValueKey('home-cleanup-diagnostics'));
++      expect(diagnosticsOpened, 0);
++      if (observed) {
++        expect(action.hitTestable(), findsOneWidget);
++        final label = find.descendant(of: action, matching: find.byType(Text));
++        final focus = Focus.of(tester.element(label));
++        focus.requestFocus();
++        await tester.pump();
++        expect(focus.hasFocus, isTrue);
++        await tester.tap(action);
++        await tester.pump();
++        expect(diagnosticsOpened, 1);
++      } else {
++        expect(action, findsNothing);
++      }
+       expect(tester.takeException(), isNull);
+       await tester.pumpWidget(const SizedBox.shrink());
