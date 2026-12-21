@@ -1,0 +1,31 @@
+diff --git a/crates/usque-transport/src/split_dns.rs b/crates/usque-transport/src/split_dns.rs
+--- a/crates/usque-transport/src/split_dns.rs
++++ b/crates/usque-transport/src/split_dns.rs
+@@ -1771,5 +1771,5 @@
+                     hints
+                         .entry(*ip)
+-                        .and_modify(|existing| *existing = (*existing).max(ttl))
++                        .and_modify(|existing| *existing = (*existing).min(ttl))
+                         .or_insert(ttl);
+                 }
+@@ -2886,4 +2886,20 @@
+     }
+ 
++    #[test]
++    fn duplicate_dns_addresses_use_shortest_route_hint_lifetime() {
++        let request = test_host_query("app.test");
++        let first = a_response(&request, 60, [203, 0, 113, 8]);
++        let second = a_response(&request, 5, [203, 0, 113, 8]);
++        for (mut response, duplicate) in [(first.clone(), second.clone()), (second, first)] {
++            response[6..8].copy_from_slice(&2_u16.to_be_bytes());
++            response.extend_from_slice(&duplicate[request.len()..]);
++            let parsed = parse_query(&request).unwrap();
++            assert_eq!(
++                response_hints(&response, &parsed).unwrap(),
++                vec![("203.0.113.8".parse::<IpAddr>().unwrap(), 5)]
++            );
++        }
++    }
++
+     fn routing_hint_cases() -> [(IpAddr, &'static str); 3] {
+         [
