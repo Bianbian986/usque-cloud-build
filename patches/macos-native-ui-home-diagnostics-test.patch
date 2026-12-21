@@ -1,0 +1,53 @@
+diff --git a/apps/usque_gui/test/native_macos_home_diagnostics_test.dart b/apps/usque_gui/test/native_macos_home_diagnostics_test.dart
+new file mode 100644
+--- /dev/null
++++ b/apps/usque_gui/test/native_macos_home_diagnostics_test.dart
+@@ -0,0 +1,48 @@
++import 'package:flutter/foundation.dart';
++import 'package:flutter/material.dart';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:usque/screens/home_screen.dart';
++import 'package:usque/services/engine_client.dart';
++import 'package:usque/state/app_controller.dart';
++
++class _OfflineEngine extends Fake implements EngineClient {}
++
++void main() {
++  const diagnosticKey = ValueKey('mac-home-diagnostics');
++
++  for (final platform in [TargetPlatform.macOS, TargetPlatform.windows]) {
++    testWidgets('Home diagnostics shortcut on ${platform.name}', (tester) async {
++      debugDefaultTargetPlatformOverride = platform;
++      addTearDown(() => debugDefaultTargetPlatformOverride = null);
++      await tester.binding.setSurfaceSize(const Size(760, 900));
++      addTearDown(() => tester.binding.setSurfaceSize(null));
++
++      final controller = AppController(_OfflineEngine());
++      addTearDown(controller.dispose);
++      var opened = 0;
++      await tester.pumpWidget(
++        MaterialApp(
++          home: Scaffold(
++            body: HomeScreen(
++              controller: controller,
++              onOpenDiagnostics: () => opened++,
++            ),
++          ),
++        ),
++      );
++
++      expect(opened, 0);
++      final shortcut = find.byKey(diagnosticKey);
++      if (platform == TargetPlatform.macOS) {
++        expect(shortcut.hitTestable(), findsOneWidget);
++        await tester.tap(shortcut);
++        await tester.pump();
++        expect(opened, 1);
++      } else {
++        expect(shortcut, findsNothing);
++      }
++      expect(tester.takeException(), isNull);
++      await tester.pumpWidget(const SizedBox.shrink());
++    });
++  }
++}
