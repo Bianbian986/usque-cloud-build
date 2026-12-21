@@ -74,6 +74,9 @@ jobs:
           pending_handoff="$GITHUB_WORKSPACE/patches/native-switch-pending-handoff.patch"
           git apply --check "$pending_handoff"
           git apply "$pending_handoff"
+          split_dns="$GITHUB_WORKSPACE/patches/native-split-conflicting-aliases.patch"
+          git apply --check "$split_dns"
+          git apply "$split_dns"
           rustup toolchain install 1.97.1 --profile minimal
       - name: Prepare independent helper and user namespaces
         shell: bash
@@ -105,6 +108,8 @@ jobs:
           grep -F 'standalone_bootstrap_guard_restores_without_any_warp_plan ... ok' "$RUNNER_TEMP/standalone-guard.txt"
           cargo +1.97.1 test --locked -p usque-agent --lib interrupted_handoff_cannot_be_overwritten_by_another_start -- --color never | tee "$RUNNER_TEMP/native-pending-handoff.txt"
           grep -F 'interrupted_handoff_cannot_be_overwritten_by_another_start ... ok' "$RUNNER_TEMP/native-pending-handoff.txt"
+          cargo +1.97.1 test --locked -p usque-transport --lib conflicting_alias_answers_do_not_publish_dns_route_hints -- --color never | tee "$RUNNER_TEMP/native-split-dns.txt"
+          grep -F 'conflicting_alias_answers_do_not_publish_dns_route_hints ... ok' "$RUNNER_TEMP/native-split-dns.txt"
       - name: Verify this edition cannot discover original USQUE releases
         working-directory: upstream
         shell: bash
