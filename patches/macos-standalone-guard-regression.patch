@@ -1,7 +1,7 @@
 diff --git a/crates/usque-agent/src/macos/backend/tests.rs b/crates/usque-agent/src/macos/backend/tests.rs
 --- a/crates/usque-agent/src/macos/backend/tests.rs
 +++ b/crates/usque-agent/src/macos/backend/tests.rs
-@@ -150,4 +150,23 @@
+@@ -150,4 +150,46 @@
  
  #[test]
 +fn standalone_bootstrap_guard_restores_without_any_warp_plan() {
@@ -20,6 +20,29 @@ diff --git a/crates/usque-agent/src/macos/backend/tests.rs b/crates/usque-agent/
 +    assert!(backend.receipts().is_none());
 +    assert!(backend.runner.rules.is_empty());
 +    assert!(!backend.runner.reference);
++
++    // Exercise the coordinator as well: a wrong owner cannot tear down
++    // the startup guard, and the rightful owner can still abort before TUN.
++    use crate::macos::transaction::{Coordinator, Owner, Store, Transaction};
++    #[derive(Default)]
++    struct TestStore(Option<Transaction>);
++    impl Store for TestStore {
++        fn save(&mut self, value: Option<&Transaction>) -> io::Result<()> {
++            self.0 = value.cloned();
++            Ok(())
++        }
++    }
++    let owner = Owner { uid: 501, pid: 123, pid_version: 1 };
++    let other = Owner { uid: 502, ..owner };
++    let mut coordinator = Coordinator::new(TestStore::default(), backend, None).unwrap();
++    coordinator.prepare(owner, fence, false).unwrap();
++    assert_eq!(coordinator.state().unwrap().records.len(), 2);
++    assert!(coordinator.disconnect(other, fence).is_err());
++    assert!(coordinator.backend().receipts().is_some());
++    coordinator.disconnect(owner, fence).unwrap();
++    assert!(coordinator.state().is_none());
++    assert!(coordinator.backend().receipts().is_none());
++    assert!(!coordinator.backend().runner.reference);
 +}
 +
 +#[test]
