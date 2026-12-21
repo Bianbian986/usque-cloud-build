@@ -29,7 +29,7 @@ diff --git a/crates/usque-transport/src/socket.rs b/crates/usque-transport/src/s
 +
      /// Binds one native OpenVPN dial generation to the prepared endpoint.
      /// Pass the transport-only output from Session::split_packet_outputs.
-@@ -382,3 +406,3 @@
+@@ -382,2 +405,2 @@
          use tokio_util::sync::CancellationToken;
 -        use usque_openvpn::{Event, Session};
 +        use usque_openvpn::Event;
