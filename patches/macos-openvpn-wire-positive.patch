@@ -1,0 +1,86 @@
+diff --git a/crates/usque-agent/src/macos/server.rs b/crates/usque-agent/src/macos/server.rs
+--- a/crates/usque-agent/src/macos/server.rs
++++ b/crates/usque-agent/src/macos/server.rs
+@@ -41,4 +41,20 @@
+     network_generation: u64,
+ }
++#[cfg(test)]
++pub(super) fn prepare_owned_standalone<S: Store, R: super::command::Runner>(
++    state: &mut Coordinator<S, NativeBackend<R>>,
++    owner_connection: &mut Option<Uuid>,
++    owner: Owner,
++    connection: Uuid,
++    scope: super::backend::StandaloneOpenVpnScope,
++    fence: Fence,
++) -> Result<(), p::MacosFailure> {
++    if state.state().is_some() || owner_connection.is_some() {
++        return Err(p::MacosFailure::Busy);
++    }
++    state.backend_mut().stage_standalone_start(scope).map_err(map_error)?;
++    *owner_connection = Some(connection);
++    state.prepare(owner, fence, false).map_err(map_error)
++}
+ fn denied() -> io::Error {
+     io::Error::new(
+@@ -475,12 +475,7 @@
+                     let state = self.state.as_mut().ok_or(p::MacosFailure::RecoveryIncomplete)?;
+-                    if state.state().is_some() || self.owner_connection.is_some() {
+-                        return Err(p::MacosFailure::Busy);
+-                    }
+-                    state.backend_mut().stage_standalone_start(_scope).map_err(map_error)?;
+-                    // Keep connection ownership even on prepare error: the
+-                    // existing Disconnect/recovery protocol still owns rollback.
+-                    self.owner_connection = Some(connection);
+-                    state.prepare(owner, fence, false).map_err(map_error)?;
++                    prepare_owned_standalone(
++                        state, &mut self.owner_connection, owner, connection, _scope, fence,
++                    )?;
+                 }
+             }
+             Op::Prepare(value) => {
+diff --git a/crates/usque-agent/src/macos/backend/tests.rs b/crates/usque-agent/src/macos/backend/tests.rs
+--- a/crates/usque-agent/src/macos/backend/tests.rs
++++ b/crates/usque-agent/src/macos/backend/tests.rs
+@@ -378,4 +378,42 @@
+ 
+ #[test]
++fn standalone_openvpn_socketpair_prepares_and_disconnects() {
++    use std::{io::Read, os::unix::net::UnixStream};
++    use crate::macos::transaction::{Coordinator, Owner, Store, Transaction};
++    use usque_ipc::{agent_v1 as p, darwin_fd, decode_frame, encode_frame};
++    struct TestStore;
++    impl Store for TestStore {
++        fn save(&mut self, _: Option<&Transaction>) -> io::Result<()> { Ok(()) }
++    }
++    let (_dir, backend, fence) = fixture();
++    let (client, mut server) = UnixStream::pair().unwrap();
++    let request = p::MacosStandaloneOpenVpnPrepare {
++        fence: Some(fence.into()),
++        profile_id: Uuid::new_v4().to_string(),
++        udp_endpoint: "192.0.2.50:1194".into(),
++    };
++    let encoded = encode_frame(&request).unwrap();
++    darwin_fd::send_frame(&client, &encoded, None).unwrap();
++    let mut received = vec![0; encoded.len()];
++    server.read_exact(&mut received).unwrap();
++    let decoded: p::MacosStandaloneOpenVpnPrepare = decode_frame(bytes::Bytes::from(received)).unwrap();
++    let owner = Owner { uid: 501, pid: 123, pid_version: 1 };
++    let connection = Uuid::new_v4();
++    let mut coordinator = Coordinator::new(TestStore, backend, None).unwrap();
++    let mut owner_connection = None;
++    crate::macos::server::prepare_owned_standalone(
++        &mut coordinator, &mut owner_connection, owner, connection,
++        StandaloneOpenVpnScope::try_from(decoded).unwrap(), fence,
++    ).unwrap();
++    assert_eq!(owner_connection, Some(connection));
++    assert_eq!(coordinator.state().unwrap().records.len(), 2);
++    assert!(coordinator.backend().receipts().unwrap().control_api_candidates.is_empty());
++    coordinator.disconnect(owner, fence).unwrap();
++    assert!(coordinator.state().is_none());
++    assert!(coordinator.backend().receipts().is_none());
++    assert!(!coordinator.backend().runner.reference);
++}
++
++#[test]
+ fn staged_openvpn_uses_owned_coordinator_startup() {
+     use crate::macos::transaction::{Coordinator, Owner, Store, Transaction};
