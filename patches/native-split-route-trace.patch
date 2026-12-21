@@ -1,0 +1,26 @@
+diff --git a/crates/usque-transport/src/split_dns.rs b/crates/usque-transport/src/split_dns.rs
+--- a/crates/usque-transport/src/split_dns.rs
++++ b/crates/usque-transport/src/split_dns.rs
+@@ -434,4 +434,9 @@
+             .any(|question| policy.route_host(&question.name) == GeoRoute::Reject)
+         {
++            tracing::trace!(
++                ?transport,
++                decision = "rejected",
++                "Split DNS policy decision"
++            );
+             return error_response(query_bytes, RCODE_REFUSED);
+         }
+@@ -440,4 +445,12 @@
+             Err(()) => return error_response(query_bytes, RCODE_SERVFAIL),
+         };
++        // Only coarse routing metadata belongs in diagnostics, never the query,
++        // resolved address, resolver endpoint, or request payload.
++        tracing::trace!(
++            ?transport,
++            ?route,
++            decision = "selected",
++            "Split DNS policy decision"
++        );
+         let system_metrics = route == QueryRoute::Direct && self.direct_queue.is_some();
+         let mut direct_queue_entry: Option<QueueEntry> = (route == QueryRoute::Direct)
