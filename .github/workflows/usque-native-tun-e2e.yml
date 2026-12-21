@@ -86,6 +86,9 @@ jobs:
           split_family="$GITHUB_WORKSPACE/patches/native-split-question-family.patch"
           git apply --check "$split_family"
           git apply "$split_family"
+          split_l4="$GITHUB_WORKSPACE/patches/native-split-l4-route-regression.patch"
+          git apply --check "$split_l4"
+          git apply "$split_l4"
           stage_openvpn="$GITHUB_WORKSPACE/patches/macos-openvpn-stage-coordinator.patch"
           git apply --check "$stage_openvpn"
           git apply "$stage_openvpn"
@@ -143,6 +146,8 @@ jobs:
           grep -F 'duplicate_dns_addresses_use_shortest_route_hint_lifetime ... ok' "$RUNNER_TEMP/native-split-ttl.txt"
           cargo +1.97.1 test --locked -p usque-transport --lib dns_route_hints_match_the_requested_address_family -- --color never | tee "$RUNNER_TEMP/native-split-family.txt"
           grep -F 'dns_route_hints_match_the_requested_address_family ... ok' "$RUNNER_TEMP/native-split-family.txt"
+          cargo +1.97.1 test --locked -p usque-transport --lib split_dns_l4_answer_changes_route_until_policy_revision_changes -- --color never | tee "$RUNNER_TEMP/native-split-l4.txt"
+          grep -F 'split_dns_l4_answer_changes_route_until_policy_revision_changes ... ok' "$RUNNER_TEMP/native-split-l4.txt"
       - name: Verify this edition cannot discover original USQUE releases
         working-directory: upstream
         shell: bash
