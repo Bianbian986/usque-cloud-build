@@ -1,0 +1,33 @@
+diff --git a/crates/usque-transport/src/split_dns.rs b/crates/usque-transport/src/split_dns.rs
+--- a/crates/usque-transport/src/split_dns.rs
++++ b/crates/usque-transport/src/split_dns.rs
+@@ -1768,3 +1768,13 @@
+             if let Some(values) = addresses.get(&name) {
+                 for (ip, ttl) in values {
++                    // Only the requested family can establish a route hint.
++                    // An unsolicited record can remain in the wire response.
++                    if question.query_class != 1
++                        || !matches!(
++                            (question.query_type, ip),
++                            (1, IpAddr::V4(_)) | (28, IpAddr::V6(_)) | (255, _)
++                        )
++                    {
++                        continue;
++                    }
+                     let ttl = (*ttl).min(chain_ttl);
+@@ -3737,3 +3747,15 @@
+     }
+ 
++    #[test]
++    fn dns_route_hints_match_the_requested_address_family() {
++        for (query_type, expects_hint) in [(1_u16, true), (28, false), (16, false), (255, true)] {
++            let mut query = test_host_query("app.test");
++            let question_type = query.len() - 4;
++            query[question_type..question_type + 2].copy_from_slice(&query_type.to_be_bytes());
++            let response = a_response(&query, 60, [203, 0, 113, 8]);
++            let hints = response_hints(&response, &parse_query(&query).unwrap()).unwrap();
++            assert_eq!(hints.len(), expects_hint as usize, "query type {query_type}");
++        }
++    }
++
+     #[tokio::test]
