@@ -1,0 +1,60 @@
+diff --git a/crates/usque-transport/src/split_dns.rs b/crates/usque-transport/src/split_dns.rs
+--- a/crates/usque-transport/src/split_dns.rs
++++ b/crates/usque-transport/src/split_dns.rs
+@@ -1731,5 +1731,16 @@
+                         return Err("CNAME data length does not match its encoded name".to_owned());
+                     }
+-                    cnames.insert(owner, (target, ttl));
++                    match cnames.entry(owner) {
++                        std::collections::hash_map::Entry::Vacant(entry) => {
++                            entry.insert((target, ttl));
++                        }
++                        std::collections::hash_map::Entry::Occupied(mut entry) => {
++                            let (existing_target, existing_ttl) = entry.get_mut();
++                            if *existing_target != target {
++                                return Err("DNS answer has multiple CNAME targets".into());
++                            }
++                            *existing_ttl = (*existing_ttl).min(ttl);
++                        }
++                    }
+                 }
+                 _ => {}
+@@ -1766,4 +1777,7 @@
+                 }
+             }
++            if addresses.contains_key(&name) && cnames.contains_key(&name) {
++                return Err("DNS answer has both CNAME and address records at one owner".into());
++            }
+             if let Some(values) = addresses.get(&name) {
+                 for (ip, ttl) in values {
+@@ -3303,4 +3317,30 @@
+ 
+     #[test]
++    fn conflicting_alias_answers_do_not_publish_dns_route_hints() {
++        let request = test_host_query("app.test");
++        let valid = test_cname_response(&request, &["target.test".into()]);
++        assert_eq!(response_hints(&valid, &parse_query(&request).unwrap()).unwrap().len(), 1);
++        let answers = request.len();
++        let end_of_cname = answers + 10 + 10 + 13;
++        let first_cname = valid[answers..end_of_cname].to_vec();
++        let mut other_target = first_cname.clone();
++        other_target[21] = b'x';
++        let mut direct = a_response(&request, 60, [203, 0, 113, 8]);
++        direct[6..8].copy_from_slice(&2_u16.to_be_bytes());
++        direct.extend_from_slice(&first_cname);
++        let mut multiple = valid;
++        multiple[6..8].copy_from_slice(&3_u16.to_be_bytes());
++        multiple.extend(other_target);
++        let policy = crate::geo_direct::routing_test_policy(&[]);
++        for response in [direct, multiple] {
++            assert!(response_hints(&response, &parse_query(&request).unwrap()).is_err());
++            assert_eq!(
++                filter_routing_dns_response(&request, response, &policy)[3] & 15,
++                RCODE_SERVFAIL as u8
++            );
++        }
++    }
++
++    #[test]
+     fn classifies_before_upstream_selection() {
+         let direct = parse_query(&query(1, "www.example.cn")).unwrap();
