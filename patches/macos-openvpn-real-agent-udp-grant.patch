@@ -1,0 +1,146 @@
+diff --git a/crates/usque-agent/src/macos/backend/disposable.rs b/crates/usque-agent/src/macos/backend/disposable.rs
+--- a/crates/usque-agent/src/macos/backend/disposable.rs
++++ b/crates/usque-agent/src/macos/backend/disposable.rs
+@@ -453,4 +453,142 @@
+     );
+     observer.probe("after");
+     observer.finish()
+ }
++
++/// Exercise the real root socket factory and durable exact PF grant, rather
++/// than the FakeRunner authorization check. The peer is another UDP socket
++/// bound to this same disposable machine's observed physical IPv4 address.
++/// No external packet destination, account, WARP identity, or TUN is needed.
++#[test]
++#[ignore = "real session-owned PF mutation; disposable GitHub-hosted macOS only"]
++fn standalone_openvpn_real_agent_udp_grant_and_revocation() -> io::Result<()> {
++    use std::{net::UdpSocket, os::unix::net::UnixStream};
++    use usque_ipc::{agent_v1 as p, darwin_fd, decode_frame, encode_frame};
++
++    check(unsafe { libc::geteuid() } == 0, "requires root")?;
++    for (name, value) in [
++        ("USQUE_DISPOSABLE_MAC", "1"),
++        ("GITHUB_ACTIONS", "true"),
++        ("RUNNER_ENVIRONMENT", "github-hosted"),
++    ] {
++        check(
++            std::env::var(name).as_deref() == Ok(value),
++            &format!("missing {name}"),
++        )?;
++    }
++    let uid = std::env::var("SUDO_UID")
++        .ok()
++        .and_then(|s| s.parse().ok())
++        .filter(|uid| *uid > 0)
++        .ok_or_else(|| io::Error::other("missing ordinary invoking user"))?;
++    let owner = Owner { uid, pid: std::process::id(), pid_version: 1 };
++    let fence = Fence { session: Uuid::new_v4(), configuration: 1, network: 1 };
++    let _single = journal::service_lock()?;
++    let mut store = JournalStore::open()?;
++    check(store.load()?.is_none(), "existing transaction requires recovery")?;
++    let mut backend = NativeBackend::open()?;
++    check(backend.receipts().is_none(), "existing native resources require recovery")?;
++    let physical = backend.preflight()?;
++    let path = physical.paths.iter().find(|p| p.address.is_ipv4())
++        .ok_or_else(|| io::Error::other("missing physical IPv4 uplink"))?;
++    let peer = UdpSocket::bind((path.address, 0))?;
++    peer.set_read_timeout(Some(Duration::from_secs(2)))?;
++    let remote = peer.local_addr()?;
++    let scope = StandaloneOpenVpnScope::new(fence, Uuid::new_v4(), remote)?;
++    let original_routes = route_probes()?;
++    let original_dns = effective_dns()?;
++    let mut coordinator = Coordinator::new(store, backend, None)?;
++
++    // No unwrap or assert after preparation: every ordinary test failure
++    // still attempts the original administrator recovery path below.
++    let run = (|| -> io::Result<()> {
++        let mut owner_connection = None;
++        let connection = Uuid::new_v4();
++        super::super::server::prepare_owned_standalone(
++            &mut coordinator, &mut owner_connection, owner, connection, scope, fence,
++        ).map_err(|e| io::Error::other(format!("standalone prepare failed: {e:?}")))?;
++        check(owner_connection == Some(connection), "owner connection was not registered")?;
++        check(coordinator.state().is_some_and(|t| t.phase == Phase::Preparing),
++            "standalone session is not preparing")?;
++        let backend = coordinator.backend_mut();
++        check(backend.plan.is_none(), "unexpected WARP plan")?;
++        check(backend.receipts().is_some_and(|r|
++            r.control_api_candidates.is_empty() && r.interface.is_none()),
++            "unexpected control candidates or tunnel interface")?;
++        let (lease, fd, permit) = backend.create_socket(
++            fence, remote, 17, MacosSocketPurpose::OpenVpnEndpoint)?;
++        check(permit.remote == remote && permit.protocol == 17
++            && permit.interface == path.name && permit.local.ip() == path.address,
++            "wrong physical tuple")?;
++        check(backend.leases.len() == 1, "socket lease not owned by Agent")?;
++        backend.verify_protection()?;
++        let saved = backend.store.load()?.ok_or_else(|| io::Error::other("missing native receipt"))?;
++        let rules = saved.pf.as_ref().ok_or_else(|| io::Error::other("missing PF receipt"))?;
++        let expected = firewall::rules(&physical, None, &[permit.clone()])?;
++        let expected = firewall::canonical(&mut backend.runner, &rules.anchor, &expected)?;
++        check(rules.intended_rules == expected, "exact UDP permit was not persisted")?;
++        // Send the descriptor with the actual Darwin framing mechanism used
++        // by the service, rather than hand it to the UDP client directly.
++        let (sender, receiver) = UnixStream::pair()?;
++        sender.set_write_timeout(Some(Duration::from_secs(2)))?;
++        let wire = p::MacosDescriptor {
++            fence: Some(fence.into()),
++            lease_id: lease,
++            interface_name: permit.interface.clone(),
++            interface_index: path.index,
++            local_endpoint: permit.local.to_string(),
++            remote_endpoint: remote.to_string(),
++            protocol: 17,
++        };
++        darwin_fd::send_frame(&sender, &encode_frame(&wire).map_err(io::Error::other)?, Some(&fd))?;
++        drop(fd);
++        let frame = darwin_fd::receive_frame(&receiver, darwin_fd::peer_identity(&receiver)?)?;
++        let returned: p::MacosDescriptor = decode_frame(frame.bytes.into()).map_err(io::Error::other)?;
++        check(returned == wire, "socket descriptor authorization metadata changed")?;
++        let client = UdpSocket::from(frame.descriptor.ok_or_else(|| io::Error::other("missing transferred UDP descriptor"))?);
++        client.set_nonblocking(false)?;
++        client.set_read_timeout(Some(Duration::from_secs(2)))?;
++        check(client.peer_addr()? == remote, "descriptor is not connected to authorized peer")?;
++        const REQUEST: &[u8] = b"standalone-request";
++        const RESPONSE: &[u8] = b"standalone-response";
++        check(client.send(REQUEST)? == REQUEST.len(), "short UDP request")?;
++        let mut data = [0u8; 64];
++        let (n, from) = peer.recv_from(&mut data)?;
++        check(from == permit.local && &data[..n] == REQUEST, "wrong request or source")?;
++        check(peer.send_to(RESPONSE, from)? == RESPONSE.len(), "short UDP reply")?;
++        let n = client.recv(&mut data)?;
++        check(&data[..n] == RESPONSE, "wrong UDP reply")?;
++        // Revoke even while the returned descriptor is held. The exact
++        // permit must disappear durably and the duplicate must stop sending.
++        backend.release_socket(fence, lease)?;
++        check(backend.leases.is_empty(), "Agent retained a completed lease")?;
++        backend.verify_protection()?;
++        let saved = backend.store.load()?.ok_or_else(|| io::Error::other("missing native receipt"))?;
++        let rules = saved.pf.as_ref().ok_or_else(|| io::Error::other("missing PF receipt"))?;
++        let expected = firewall::rules(&physical, None, &[])?;
++        let expected = firewall::canonical(&mut backend.runner, &rules.anchor, &expected)?;
++        check(rules.intended_rules == expected, "exact UDP permit survived release")?;
++        check(client.send(REQUEST).is_err(), "revoked descriptor can still send")?;
++        drop(client);
++        coordinator.disconnect(owner, fence)?;
++        check(coordinator.state().is_none() && coordinator.backend().receipts().is_none(),
++            "standalone disconnect left recovery pending")?;
++        check(coordinator.backend().standalone_stage.is_none(), "staged scope survived disconnect")?;
++        check(coordinator.backend().leases.is_empty(), "lease survived disconnect")?;
++        Ok(())
++    })();
++    if let Err(error) = run {
++        if let Err(restore) = coordinator.recover_as_administrator() {
++            return Err(io::Error::other(format!(
++                "standalone test failed: {error}; administrator recovery incomplete: {restore}"
++            )));
++        }
++        return Err(error);
++    }
++    await_dns(&original_dns)?;
++    check(route_probes()? == original_routes, "standalone guard changed baseline routes")?;
++    check(coordinator.backend_mut().preflight()? == physical,
++        "physical network differs after disconnect")?;
++    eprintln!("standalone Agent exact UDP grant, bidirectional local packets and revocation verified");
++    Ok(())
++}
