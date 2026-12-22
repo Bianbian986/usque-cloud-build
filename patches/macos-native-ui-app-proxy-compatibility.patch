@@ -92,13 +92,14 @@ diff --git a/apps/usque_gui/lib/screens/proxy_compatibility_screen.dart b/apps/u
 new file mode 100644
 --- /dev/null
 +++ b/apps/usque_gui/lib/screens/proxy_compatibility_screen.dart
-@@ -0,0 +1,144 @@
+@@ -0,0 +1,147 @@
 +import 'dart:io';
 +import 'package:flutter/material.dart';
 +import '../services/gemini_proxy_preference.dart';
 +
 +class ProxyCompatibilityScreen extends StatefulWidget {
-+  const ProxyCompatibilityScreen({super.key});
++  const ProxyCompatibilityScreen({super.key, this.preference});
++  final GeminiProxyPreference? preference;
 +
 +  @override
 +  State<ProxyCompatibilityScreen> createState() => _ProxyCompatibilityScreenState();
@@ -117,7 +118,9 @@ new file mode 100644
 +  void initState() {
 +    super.initState();
 +    final home = Platform.environment['HOME'];
-+    if (Platform.isMacOS && home != null && home.startsWith('/')) {
++    if (widget.preference != null) {
++      _preference = widget.preference;
++    } else if (Platform.isMacOS && home != null && home.startsWith('/')) {
 +      _preference = GeminiProxyPreference(Directory(home));
 +    }
 +    _refresh();
@@ -241,10 +244,13 @@ diff --git a/apps/usque_gui/test/gemini_proxy_preference_test.dart b/apps/usque_
 new file mode 100644
 --- /dev/null
 +++ b/apps/usque_gui/test/gemini_proxy_preference_test.dart
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,78 @@
 +import 'dart:convert';
 +import 'dart:io';
++import 'package:flutter/material.dart';
 +import 'package:flutter_test/flutter_test.dart';
++import 'package:usque/screens/proxy_compatibility_screen.dart';
++import 'package:usque/screens/settings_screen.dart';
 +import 'package:usque/services/gemini_proxy_preference.dart';
 +
 +void main() {
@@ -287,6 +293,27 @@ new file mode 100644
 +    file.writeAsStringSync('{"EnableProxyResolver":"unknown"}');
 +    expect(() => preference.read(), throwsFormatException);
 +    expect(file.readAsStringSync(), '{"EnableProxyResolver":"unknown"}');
++  });
++
++  testWidgets('settings compatibility screen requires confirmation', (tester) async {
++    // Import the real SettingsScreen as well, so the entry point compiles.
++    expect(SettingsScreen, isNotNull);
++    await tester.pumpWidget(MaterialApp(
++      home: ProxyCompatibilityScreen(preference: preference),
++    ));
++    expect(file.existsSync(), false);
++    await tester.tap(find.byKey(const ValueKey('gemini-proxy-enable')));
++    await tester.pumpAndSettle();
++    await tester.tap(find.text('Cancel'));
++    await tester.pumpAndSettle();
++    expect(file.existsSync(), false);
++    await tester.tap(find.byKey(const ValueKey('gemini-proxy-enable')));
++    await tester.pumpAndSettle();
++    await tester.tap(find.text('Quit, save'));
++    await tester.pumpAndSettle();
++    expect(preference.read().value, true);
++    expect(tester.takeException(), isNull);
++    await tester.pumpWidget(const SizedBox.shrink());
 +  });
 +
 +  test('symlink is rejected', () {
