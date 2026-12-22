@@ -1,0 +1,97 @@
+diff --git a/crates/usque-engine/src/macos_agent/request_tests.rs b/crates/usque-engine/src/macos_agent/request_tests.rs
+--- a/crates/usque-engine/src/macos_agent/request_tests.rs
++++ b/crates/usque-engine/src/macos_agent/request_tests.rs
+@@ -436,3 +436,93 @@
+         server.join().unwrap();
+     }
+ }
++
++#[tokio::test]
++async fn standalone_openvpn_engine_owner_stops_worker_before_disconnect_and_checks_clean() {
++    use usque_core::chain_exit::{ImportSecrets, StandaloneOpenVpnProfile};
++    use tokio_util::sync::CancellationToken;
++
++    // This test exercises the real Engine IPC client and startup owner.
++    // The local peer supplies controlled replies, not system recovery proof.
++    for recovery_pending in [false, true] {
++        let profile = ImportSecrets::new(
++            "client\ndev tun\nproto udp\nremote 192.0.2.42 1194\nauth-user-pass\n<ca>\nTEST\n</ca>\n".to_string()
++        );
++        let endpoint = "192.0.2.42:1194".parse().unwrap();
++        let profile = StandaloneOpenVpnProfile::prepare(&profile, endpoint).unwrap();
++        let fence = p::MacosFence {
++            session_id: Uuid::from_u128(1).to_string(),
++            configuration: 1,
++            network: 1,
++        };
++        let profile_id = Uuid::from_u128(2);
++        let expected_fence = fence.clone();
++        let (client, socket) = local_pair();
++        socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
++        client.socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
++
++        // A local UDP worker represents the owned carrier resource. The
++        // native OpenVPN authenticated transport has a separate interop test.
++        // Its socket must be released before the retained owner disconnects.
++        let worker_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
++        let worker_address = worker_socket.local_addr().unwrap();
++        let server = std::thread::spawn(move || {
++            let (id, request) = receive_request(&socket, 1);
++            assert_eq!(request, Operation::PrepareStandaloneOpenVpn(
++                p::MacosStandaloneOpenVpnPrepare {
++                    fence: Some(expected_fence.clone()),
++                    profile_id: profile_id.to_string(),
++                    udp_endpoint: endpoint.to_string(),
++                }
++            ));
++            let empty = || p::MacosAgentResponse {
++                failure: 0,
++                payload: Some(Payload::Empty(p::Empty {})),
++            };
++            send_reply(&socket, id, empty(), None);
++            let (id, request) = receive_request(&socket, 2);
++            assert_eq!(request, Operation::Disconnect(expected_fence.clone()));
++            // The owner's carrier has stopped and dropped its UDP socket.
++            let _rebound = std::net::UdpSocket::bind(worker_address).unwrap();
++            send_reply(&socket, id, empty(), None);
++            let status = p::MacosPlatformStatus {
++                protocol_version: PROTOCOL_VERSION,
++                agent_version: env!("CARGO_PKG_VERSION").into(),
++                architecture: std::env::consts::ARCH.into(),
++                phase: if recovery_pending { p::AgentPhase::RecoveryRequired as i32 }
++                       else { p::AgentPhase::Clean as i32 },
++                fence: recovery_pending.then_some(expected_fence),
++                recovery_pending,
++                protection_retained: recovery_pending,
++                ..Default::default()
++            };
++            assert!(matches!(
++                respond(&socket, 3, p::MacosAgentResponse {
++                    failure: 0,
++                    payload: Some(Payload::Status(status)),
++                }),
++                Operation::Status(_)
++            ));
++            socket
++        });
++
++        client.empty(standalone_openvpn_prepare_operation(fence.clone(), profile_id, &profile))
++            .await.unwrap();
++        let cancel = CancellationToken::new();
++        let worker_cancel = cancel.clone();
++        let worker = tokio::spawn(async move {
++            worker_cancel.cancelled().await;
++            drop(worker_socket);
++        });
++        cancel.cancel();
++        worker.await.unwrap();
++        client.empty(Operation::Disconnect(fence)).await.unwrap();
++        // A successful RPC alone is not the cleanup acknowledgement: the
++        // same owner must observe clean status before it can return success.
++        let result = client.status().await.map(|status| clean(&status));
++        assert_eq!(result.unwrap(), !recovery_pending);
++        client.abandon();
++        assert!(client.connection.lock().unwrap().is_none());
++        server.join().unwrap();
++    }
++}
