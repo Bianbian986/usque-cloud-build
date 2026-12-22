@@ -29,3 +29,8 @@ T 是全部 P0 确实通过的交付日，不是承诺日期。签名授权、Gi
 - 当前基线要求 macOS 13。Monterey 是单独的兼容目标，先审查，不为降低版本号绕过包检查或降级现有保护。
 - 在兼容构建里分别审查界面、原生帮助程序、网络组件和被打包依赖的最小系统版本，以及运行时的系统 API 可用性。保留独立的 macOS 13+ 基线。
 - 支持声明必须来自实际 Monterey 12.x / Apple Silicon：干净安装、启动、守护服务注册、虚拟网卡传输、使用 UDP 的 OpenVPN、断开和路由/DNS 恢复；新版和原版不互相覆盖。新系统上的编译和静态包扫描只是预检，不替代 macOS 12 实测。不得自行在用户电脑安装或升级系统。
+
+## 已验证里程碑（2026-12-23）
+- IPv6 前置传输：受控 Mac26 [51082881404](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51082881404) 正式通过 `route64_coordinator_connected_outer_udp_h3_and_clean_restart`，包含导入预检、连接本机受控 UDP 对端、加密 WireGuard、固定 H3 CONNECT-IP 双向数据、匹配代次及两轮关闭/重开；套接字释放后才释放租约。测试不使用真实服务、账号或用户配置，尚不能宣称 Route64→实际 WARP 或 App 已连接。
+- 独立 OpenVPN 的导入证书认证与双向合成数据已通过单独受控测试；实际 root Agent 与普通 Engine 联合验证的首次运行在 socket 权限处失败，修复后的运行被取消，需重新取得通过证据。
+- 组合包和新首页布局仍需成功的针对性 CI；不得把排队、取消或静态检查视为已验收。
