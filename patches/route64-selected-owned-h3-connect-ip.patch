@@ -426,9 +426,9 @@ diff --git a/crates/usque-transport/src/wireguard/tests.rs b/crates/usque-transp
 +                    }
 +                }
 +                loop {
-+                    match server.dgram_recv(&mut wire) {
-+                        Ok(length) => {
-+                            server.dgram_send(&wire[..length]).unwrap();
++                    match server.dgram_recv_buf() {
++                        Ok(datagram) => {
++                            server.dgram_send(datagram.as_ref()).unwrap();
 +                            datagrams += 1;
 +                        }
 +                        Err(quiche::Error::Done) => break,
