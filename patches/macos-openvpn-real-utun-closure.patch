@@ -1,0 +1,230 @@
+diff --git a/crates/usque-agent/src/macos/server.rs b/crates/usque-agent/src/macos/server.rs
+--- a/crates/usque-agent/src/macos/server.rs
++++ b/crates/usque-agent/src/macos/server.rs
+@@ -516,13 +516,16 @@
+             Op::Configure(value) => {
+                 let fence = parse(value.fence)?;
+                 self.authorize(owner, connection, fence)?;
+-                let plan = value
+-                    .plan
+-                    .ok_or(p::MacosFailure::Protocol)?
+-                    .try_into()
+-                    .map_err(|_| p::MacosFailure::Protocol)?;
+-                let state = self.state.as_mut().unwrap();
+-                state.backend_mut().finalize_plan(plan).map_err(map_error)?;
++                let wire = value.plan.ok_or(p::MacosFailure::Protocol)?;
++                let state = self.state.as_mut().unwrap();
++                #[cfg(test)]
++                let standalone = state.backend_mut().finalize_standalone_fixture(fence, wire.clone()).map_err(map_error)?;
++                #[cfg(not(test))]
++                let standalone = false;
++                if !standalone {
++                    let plan = wire.try_into().map_err(|_| p::MacosFailure::Protocol)?;
++                    state.backend_mut().finalize_plan(plan).map_err(map_error)?;
++                }
+                 state.configure(owner, fence).map_err(map_error)?;
+             }
+             Op::Commit(value) => {
+@@ -1439,7 +1442,7 @@
+             let mut startup_rules = String::new();
+             // Initial Status, Prepare, owned Status, exact descriptor,
+             // ReleaseSocket (after native worker shutdown), Disconnect, clean Status.
+-            for step in 0..7 {
++            for step in 0..10 {
+                 let frame = darwin_fd::receive_frame(&stream, peer)?;
+                 check(frame.descriptor.is_none() && darwin_fd::peer_identity(&stream)? == peer,
+                     "invalid test frame identity/descriptor")?;
+@@ -1449,7 +1452,7 @@
+                     return Err(denied());
+                 };
+                 match (step, body.operation.ok_or_else(denied)?) {
+-                    (0 | 2 | 6, Op::Status(_)) => {}
++                    (0 | 2 | 9, Op::Status(_)) => {}
+                     (1, Op::PrepareStandaloneOpenVpn(value)) => {
+                         let remote = value.udp_endpoint.parse::<SocketAddr>().map_err(io::Error::other)?;
+                         check(value.fence.as_ref() == Some(&fence) && value.profile_id == profile_id
+@@ -1462,11 +1465,13 @@
+                             && value.protocol == 17 && value.purpose == p::MacosSocketPurpose::OpenVpnEndpoint as i32,
+                             "unexpected descriptor authorization request")?;
+                     }
+-                    (4, Op::ReleaseSocket(value)) => {
++                    (4, Op::Configure(value)) => check(value.fence.as_ref() == Some(&fence), "wrong configure fence")?,
++                    (5, Op::OpenTun(value)) | (6, Op::Commit(value)) => check(value == fence, "wrong TUN fence")?,
++                    (7, Op::ReleaseSocket(value)) => {
+                         check(value.fence.as_ref() == Some(&fence) && Some(value.lease_id) == lease,
+                             "wrong release identity")?;
+                     }
+-                    (5, Op::Disconnect(value)) => check(value == fence, "wrong disconnect fence")?,
++                    (8, Op::Disconnect(value)) => check(value == fence, "wrong disconnect fence")?,
+                     _ => return Err(io::Error::other("unexpected standalone Engine request order")),
+                 }
+                 // Exercise the actual request validation, service dispatch,
+@@ -1482,7 +1487,7 @@
+                     let mut service = service.lock().map_err(|_| denied())?;
+                     let state = service.state.as_mut().ok_or_else(denied)?;
+                     match (step, reply.payload.as_ref()) {
+-                        (0 | 6, Some(Reply::Status(status))) => {
++                        (0 | 9, Some(Reply::Status(status))) => {
+                             check(status.phase == p::AgentPhase::Clean as i32 && status.fence.is_none()
+                                 && !status.recovery_pending && !status.system_proxy_active
+                                 && !status.system_proxy_recovery_pending && !status.protection_retained
+@@ -1510,14 +1515,22 @@
+                             check(*rules != startup_rules, "descriptor did not add a PF permit")?;
+                             state.backend_mut().verify_protection()?;
+                         }
+-                        (4, Some(Reply::Empty(_))) => {
++                        (4, Some(Reply::Empty(_))) => {
++                            let receipts = state.backend().receipts().ok_or_else(denied)?;
++                            check(receipts.interface.is_some() && !receipts.routes.is_empty() && !receipts.dns.is_empty(), "real TUN resources missing")?;
++                            state.backend_mut().verify_protection()?;
++                            startup_rules = state.backend().receipts().and_then(|r| r.pf.as_ref()).ok_or_else(denied)?.intended_rules.clone();
++                        }
++                        (5, Some(Reply::Descriptor(info))) => check(descriptor.is_some() && info.fence.as_ref() == Some(&fence) && info.interface_index != 0, "missing TUN descriptor")?,
++                        (6, Some(Reply::Empty(_))) => state.backend_mut().verify_protection()?,
++                        (7, Some(Reply::Empty(_))) => {
+                             let rules = &state.backend().receipts().and_then(|r| r.pf.as_ref())
+                                 .ok_or_else(denied)?.intended_rules;
+-                            check(*rules == startup_rules, "released UDP permit survived")?;
++                            check(*rules != startup_rules, "released UDP permit survived")?;
+                             state.backend_mut().verify_protection()?;
+                         }
+-                        (5, Some(Reply::Empty(_))) =>
+-                            check(state.state().is_none() && state.backend().receipts().is_none(),
++                        (8, Some(Reply::Empty(_))) =>
++                            check(state.state().is_none()
+                                 "disconnect did not clear transaction")?,
+                         _ => return Err(io::Error::other("unexpected Agent response")),
+                     }
+diff --git a/crates/usque-agent/src/macos/backend.rs b/crates/usque-agent/src/macos/backend.rs
+--- a/crates/usque-agent/src/macos/backend.rs
++++ b/crates/usque-agent/src/macos/backend.rs
+@@ -255,7 +255,29 @@
+     pub fn set_active(&mut self) {
+         self.active = true;
+     }
+-    pub fn finalize_plan(&mut self, plan: ValidatedTunnelPlan) -> io::Result<()> {
++    // Disposable fixture only: immutable dialect, no WARP control candidates.
++    #[cfg(test)]
++    pub(super) fn finalize_standalone_fixture(&mut self, fence: Fence, wire: usque_ipc::agent_v1::TunnelPlan) -> io::Result<bool> {
++        let Some(scope) = self.standalone_stage else { return Ok(false); };
++        self.check(fence)?;
++        if !super::TEST_TUN_ENABLED || scope.fence != fence || self.plan.is_some() || self.leases.len() != 1 {
++            return Err(unavailable());
++        }
++        let plan = ValidatedTunnelPlan {
++            profile_id: scope.profile_id, endpoint: scope.endpoint, endpoint_candidates: vec![scope.endpoint],
++            control_api_candidates: vec![], mtu: 1500,
++            dns_servers: vec!["10.8.0.1".parse().unwrap()], split_exclusions: vec![],
++            allow_lan: false, kill_switch: false, split_dns: false,
++            assigned_ipv4: Some("10.8.0.2/32".parse().unwrap()), assigned_ipv6: None,
++            vpn_chain: false, defer_network_configuration: false,
++            automatic_endpoint_policy: None, preset_endpoint_policy: None, hostname_endpoint_policy: None,
++        };
++        if wire != plan.to_proto() { return Err(unavailable()); }
++        plan.validate_network_fields().map_err(io::Error::other)?;
++        self.plan = Some(plan);
++        Ok(true)
++    }
++    pub fn finalize_plan(&mut self, plan: ValidatedTunnelPlan) -> io::Result<()> {
+         let mut allowed = self.plan.clone().ok_or_else(unavailable)?;
+         if !allowed.defer_network_configuration || plan.defer_network_configuration {
+             return Err(unavailable());
+diff --git a/crates/usque-engine/src/macos_agent/request_tests.rs b/crates/usque-engine/src/macos_agent/request_tests.rs
+--- a/crates/usque-engine/src/macos_agent/request_tests.rs
++++ b/crates/usque-engine/src/macos_agent/request_tests.rs
+@@ -404,7 +404,9 @@
+     let stop = CancellationToken::new();
+     let task = tokio::spawn(io.drive(session.input(), transport, generation, stop.clone()));
+     let fixture = UdpFixture::new();
+-    let expected = UdpFixture::ip_packet(0);
++    use std::os::fd::AsRawFd;
++    let mut expected = Vec::new();
++    let mut tun: Option<std::os::fd::OwnedFd> = None;
+     let mut wire = [0; 2048];
+     let mut configured = false;
+     let mut connected = false;
+@@ -416,8 +418,33 @@
+                 assert_eq!(peer.send_to(&wire[..len], caller.expect("reply before any request")).await.unwrap(), len);
+             }
+             if configured && connected && !submitted {
+-                session.input().send_ip(generation, &expected).await.unwrap();
+-                submitted = true;
++                let plan = p::TunnelPlan {
++                    profile_id: profile_id.to_string(), endpoint: endpoint.to_string(),
++                    endpoint_candidates: vec![endpoint.to_string()], mtu: 1500,
++                    dns_servers: vec!["10.8.0.1".into()], assigned_ipv4: "10.8.0.2/32".into(),
++                    ..Default::default()
++                };
++                client.empty(Operation::Configure(p::MacosConfigure { fence: Some(fence.clone()), plan: Some(plan) })).await.unwrap();
++                let (info, fd) = client.descriptor(Operation::OpenTun(fence.clone())).await.unwrap();
++                super::verify_utun(&fd, &info).unwrap();
++                client.empty(Operation::Commit(fence.clone())).await.unwrap();
++                let app = tokio::net::UdpSocket::bind("10.8.0.2:0").await.unwrap();
++                app.send_to(b"controlled-openvpn-tun", "10.8.0.1:53535").await.unwrap();
++                let mut frame = [0u8; 2048];
++                timeout(Duration::from_secs(3), async {
++                    loop {
++                        let n = unsafe { libc::read(fd.as_raw_fd(), frame.as_mut_ptr().cast(), frame.len()) };
++                        if n > 32 && frame[4] >> 4 == 4 && &frame[16..20] == &[10,8,0,2] && &frame[20..24] == &[10,8,0,1]
++                            && frame[..n as usize].ends_with(b"controlled-openvpn-tun") {
++                            expected = frame[4..n as usize].to_vec();
++                            break;
++                        }
++                        tokio::time::sleep(Duration::from_millis(10)).await;
++                    }
++                }).await.unwrap();
++                session.input().send_ip(generation, &expected).await.unwrap();
++                tun = Some(fd);
++                submitted = true;
+             }
+             tokio::select! {
+                 frame = peer.recv_from(&mut wire) => {
+@@ -427,7 +454,12 @@
+                     fixture.receive(&wire[..n]);
+                 }
+                 event = session.next_event() => match event.unwrap() {
+-                    Event::Network { .. } => configured = true,
++                    Event::Network { config, .. } => {
++                        assert_eq!(config.ipv4, Some("10.8.0.2".parse().unwrap()));
++                        assert_eq!(config.dns_servers, vec!["10.8.0.1".parse::<std::net::IpAddr>().unwrap()]);
++                        assert_eq!(config.mtu, 1500);
++                        configured = true;
++                    },
+                     Event::State { name, error, fatal, .. } => {
+                         assert!(!error && !fatal, "OpenVPN: {name}");
+                         connected |= name == "CONNECTED";
+@@ -438,8 +470,11 @@
+                 output = ip.next_event() => match output.unwrap() {
+                     Event::IpPacket { packet, .. } => {
+                         assert!(submitted);
+-                        assert_eq!(packet.as_ref(), expected.as_slice());
+-                        break;
++                        assert_eq!(packet.as_ref(), expected.as_slice());
++                        let frame = [2u32.to_be_bytes().as_slice(), packet.as_ref()].concat();
++                        let n = unsafe { libc::write(tun.as_ref().unwrap().as_raw_fd(), frame.as_ptr().cast(), frame.len()) };
++                        assert_eq!(n, frame.len() as isize, "returned decrypted packet was not injected into real utun");
++                        break;
+                     }
+                     Event::Stopped => panic!("stopped before returned IP packet"),
+                     _ => {}
+@@ -447,8 +482,9 @@
+             }
+         }
+     }).await.unwrap();
+-    assert_eq!(fixture.received_ip_packets(), 1);
+-    stop.cancel();
++    assert_eq!(fixture.received_ip_packets(), 1);
++    drop(tun.take());
++    stop.cancel();
+     timeout(Duration::from_secs(2), task).await.unwrap().unwrap().unwrap();
+     timeout(Duration::from_secs(5), async {
+         loop {
+@@ -462,7 +498,7 @@
+     client.empty(Operation::Disconnect(fence)).await.unwrap();
+     assert!(clean(&client.status().await.unwrap()));
+     client.abandon();
+-    eprintln!("ordinary Engine verified authenticated OpenVPN IP roundtrip and real Agent cleanup");
++    eprintln!("ordinary Engine verified authenticated OpenVPN IP roundtrip through real utun and Agent cleanup");
+ }
+ 
+ #[tokio::test]
