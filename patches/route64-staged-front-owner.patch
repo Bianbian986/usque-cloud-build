@@ -176,7 +176,10 @@ new file mode 100644
 diff --git a/crates/usque-transport/src/wireguard/tests.rs b/crates/usque-transport/src/wireguard/tests.rs
 --- a/crates/usque-transport/src/wireguard/tests.rs
 +++ b/crates/usque-transport/src/wireguard/tests.rs
-@@ -937,355 +937,223 @@
+@@ -934,358 +934,226 @@
+     session.shutdown().await.unwrap();
+     assert!(input.push(2, GENERATION, &[]).await.is_err());
+ }
 -
 -#[cfg(target_os = "macos")]
 -mod controlled_route64_coordinator {
