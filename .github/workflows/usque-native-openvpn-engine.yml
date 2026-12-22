@@ -72,7 +72,10 @@ jobs:
           set -euo pipefail
           test "$RUNNER_ENVIRONMENT" = github-hosted
           test "$GITHUB_ACTIONS" = true
-          ! /sbin/ifconfig lo0 | grep -F 'inet 192.0.2.42 '
+          if /sbin/ifconfig lo0 | grep -F 'inet 192.0.2.42 '; then
+            echo 'Refusing to change existing loopback alias' >&2
+            exit 1
+          fi
           sudo -n /sbin/ifconfig lo0 alias 192.0.2.42 255.255.255.255
           trap 'sudo -n /sbin/ifconfig lo0 -alias 192.0.2.42' EXIT
           cargo +1.97.1 test --locked -p usque-engine --lib standalone_openvpn_engine_agent_fd_authenticated_roundtrip -- --ignored --color never 2>&1 | tee "$RUNNER_TEMP/engine-openvpn-auth.txt"
