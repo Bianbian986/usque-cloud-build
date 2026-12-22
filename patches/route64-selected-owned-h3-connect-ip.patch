@@ -123,7 +123,7 @@ diff --git a/crates/usque-transport/src/h3.rs b/crates/usque-transport/src/h3.rs
 -
 -#[expect(
 -    clippy::too_many_arguments,
--    reason = "L4 candidates
+-    reason = "L4 candidates retain their actor and protected startup cancellation scope"
 +        attempt,
 +        None,
 +        None,
@@ -134,7 +134,7 @@ diff --git a/crates/usque-transport/src/h3.rs b/crates/usque-transport/src/h3.rs
 +
 +#[expect(
 +    clippy::too_many_arguments,
-+    reason = "L4 candidates
++    reason = "L4 candidates retain their actor and protected startup cancellation scope"
  )]
  pub(crate) async fn connect_l4_h3_with_cancellation(
      endpoint: SocketAddr,
