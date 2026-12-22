@@ -4,6 +4,7 @@ on:
     branches: [dev/usque-native-edition]
     paths:
       - '.github/workflows/usque-native-integrated-build.yml'
+      - 'tools/prepare_macos_bundle_namespace.py'
   workflow_dispatch:
 permissions:
   contents: read
@@ -106,6 +107,8 @@ jobs:
           python3 tool/macos_package.py build --arch arm64 --no-dmg --output "$RUNNER_TEMP/native-build"
           app="$RUNNER_TEMP/native-build/AetherLinkNative.app"
           python3 "$GITHUB_WORKSPACE/tools/check_macos_app_artifact.py" "$app" --bundle-id org.aetherlink.native
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")" = AetherLinkNative
+          test -x "$app/Contents/MacOS/AetherLinkNative"
           /usr/bin/codesign --verify --deep --strict "$app"
           test -x "$app/Contents/MacOS/usque-engine"
           test -x "$app/Contents/Helpers/usque-agent"
