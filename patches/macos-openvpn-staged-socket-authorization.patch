@@ -31,8 +31,8 @@ diff --git a/crates/usque-agent/src/macos/backend.rs b/crates/usque-agent/src/ma
 diff --git a/crates/usque-agent/src/macos/backend/tests.rs b/crates/usque-agent/src/macos/backend/tests.rs
 --- a/crates/usque-agent/src/macos/backend/tests.rs
 +++ b/crates/usque-agent/src/macos/backend/tests.rs
-@@ -148,6 +148,41 @@
-     )
+@@ -191,6 +191,41 @@
+     assert!(!coordinator.backend().runner.reference);
  }
  
 +#[test]
