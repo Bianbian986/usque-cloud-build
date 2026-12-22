@@ -30,7 +30,29 @@ PLAN = {
     "apps/usque_gui/macos/Runner.xcodeproj/xcshareddata/xcschemes/Runner.xcscheme": (
         (b"usque.app", NEW_APP, 5),
     ),
-    "tool/macos_package.py": ((OLD_ID, NEW_ID, 1), (OLD_APP, NEW_APP, 4)),
+    "tool/macos_package.py": (
+        (OLD_ID, NEW_ID, 1),
+        (OLD_APP, NEW_APP, 4),
+        # required_files() checked the original GUI executable even after
+        # the Xcode PRODUCT_NAME was changed. Preserve the integrity gate
+        # with the exact isolated executable and report specific missing paths.
+        (b'"MacOS/Usque"', b'"MacOS/AetherLinkNative"', 1),
+        (
+            b'    if not all(path.is_file() for path in required):\n'
+            b'        raise ValueError("macOS development bundle is incomplete")',
+            b'    missing = [str(path.relative_to(app)) for path in required if not path.is_file()]\n'
+            b'    if missing:\n'
+            b'        raise ValueError("macOS development bundle is incomplete: " + ", ".join(missing))',
+            1,
+        ),
+        (
+            b'    if info.get("CFBundleIdentifier") != IDENTIFIER or info.get("LSMinimumSystemVersion") != "13.0":',
+            b'    if info.get("CFBundleExecutable") != "AetherLinkNative":\n'
+            b'        raise ValueError("Unexpected isolated application executable")\n'
+            b'    if info.get("CFBundleIdentifier") != IDENTIFIER or info.get("LSMinimumSystemVersion") != "13.0":',
+            1,
+        ),
+    ),
     "tool/macos-maintenance/Maintenance.swift": (
         (OLD_ID, NEW_ID, 1), (OLD_APP, NEW_APP, 3),
         (b".usque-update", b".aetherlink-native-update", 1),
