@@ -123,6 +123,11 @@ jobs:
           rustc +1.97.1 --edition=2024 --test crates/usque-transport/src/route64_datagram_boundary.rs -o "$RUNNER_TEMP/route64-datagram-boundary"
           "$RUNNER_TEMP/route64-datagram-boundary" --exact front_datagrams_exact_peer_stale_path_and_no_fallback | tee "$RUNNER_TEMP/route64-datagram-result.txt"
           grep -F 'front_datagrams_exact_peer_stale_path_and_no_fallback ... ok' "$RUNNER_TEMP/route64-datagram-result.txt"
+          route64_codec="$GITHUB_WORKSPACE/patches/route64-ipv6-udp-codec-roundtrip.patch"
+          git apply --check "$route64_codec"
+          git apply "$route64_codec"
+          cargo +1.97.1 test --locked -p usque-transport --lib route64_front_ipv6_udp_codec_roundtrip -- --color never | tee "$RUNNER_TEMP/route64-codec-result.txt"
+          grep -F 'route64_front_ipv6_udp_codec_roundtrip ... ok' "$RUNNER_TEMP/route64-codec-result.txt"
       - name: Prepare independent helper and user namespaces
         shell: bash
         run: |
