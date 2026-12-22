@@ -1,0 +1,362 @@
+diff --git a/crates/usque-transport/src/wireguard/tests.rs b/crates/usque-transport/src/wireguard/tests.rs
+--- a/crates/usque-transport/src/wireguard/tests.rs
++++ b/crates/usque-transport/src/wireguard/tests.rs
+@@ -934,3 +934,358 @@
+     session.shutdown().await.unwrap();
+     assert!(input.push(2, GENERATION, &[]).await.is_err());
+ }
++
++#[cfg(target_os = "macos")]
++mod controlled_route64_coordinator {
++    use super::*;
++    use crate::chain_udp::{Reassembler, fragments};
++    use crate::h2::MasqueTlsIdentity;
++    use crate::h3::{H3ConnectSettings, H3Tunnel, OwnedH3Path, connect_h3_over_owned_path};
++    use crate::h3_buffer::H3BufferFactory;
++    use crate::network_quality::NetworkQualityTelemetry;
++    use crate::socket::DirectEgressLease;
++    use crate::udp_io::{UdpReceivePool, route64_path::WireGuardPathIo};
++    use base64::Engine as _;
++    use std::net::{SocketAddr, SocketAddrV6};
++    use tokio::{net::UdpSocket, sync::oneshot};
++    use usque_core::{MasqueKeyPair, chain_exit::WireGuardIpv6Front};
++
++    // Restricted to an isolated CI loopback alias; the lease is a probe, not
++    // a macOS Agent authorization. This module is entirely test-only.
++    const OUTER_IP: &str = "192.0.2.43";
++    const LOCAL: &str = "[2001:db8::1]:40000";
++    const REMOTE: &str = "[2001:db8::2]:443";
++
++    struct ClosedPortProbe(SocketAddr, Arc<AtomicBool>);
++    impl Drop for ClosedPortProbe {
++        fn drop(&mut self) {
++            self.1.store(std::net::UdpSocket::bind(self.0).is_ok(), Ordering::Release);
++        }
++    }
++
++    struct Outer {
++        // Field drop order is significant, including on task abort.
++        socket: UdpSocket,
++        lease: DirectEgressLease,
++    }
++
++    struct Coordinator {
++        input: Input,
++        packets: Option<mpsc::Receiver<Event>>,
++        task: AbortOnDropHandle<Result<(), String>>,
++        local: SocketAddrV6,
++        remote: SocketAddrV6,
++    }
++
++    impl Drop for Coordinator {
++        fn drop(&mut self) {
++            self.input.stop();
++        }
++    }
++
++    impl Coordinator {
++        async fn start(front: WireGuardIpv6Front, outer: Outer) -> Result<Self, String> {
++            let (expected_outer, remote) = front.endpoints();
++            let local: SocketAddrV6 = LOCAL.parse().unwrap();
++            if expected_outer.ip() != OUTER_IP.parse::<IpAddr>().unwrap()
++                || outer.socket.peer_addr().ok() != Some(expected_outer)
++                || outer.socket.local_addr().map(|a| a.ip()).ok() != Some(expected_outer.ip())
++                || outer.lease.generation() != Some(GENERATION)
++            {
++                return Err("outer endpoint or lease mismatch".into());
++            }
++            let mut session = Session::start(front.profile().clone());
++            let input = session.input();
++            let actor_input = input.clone();
++            let (mut encrypted, packets) = session.split_packet_outputs()
++                .ok_or("worker outputs already owned")?;
++            let (ready, wait_ready) = oneshot::channel();
++            let task = AbortOnDropHandle::new(tokio::spawn(async move {
++                let work = async {
++                    let mut ready = Some(ready);
++                    let mut assigned = false;
++                    let mut connected = false;
++                    let mut confirmed = false;
++                    let mut buffer = vec![0; MAX_PACKET + 256];
++                    loop {
++                        tokio::select! {
++                            biased;
++                            _ = actor_input.stopped() => return Ok::<(), String>(()),
++                            event = session.next_event() => match event.map_err(|e| format!("{e:?}"))? {
++                                Event::Dial { generation } if generation == GENERATION && !connected => {
++                                    actor_input.push(3, generation, &[]).await.map_err(|e| format!("{e:?}"))?;
++                                }
++                                Event::Network { generation, config } if generation == GENERATION => {
++                                    if config.ipv6 != Some(*local.ip()) || config.ipv4.is_some() || config.mtu != 1280 {
++                                        return Err("unexpected front assignment".into());
++                                    }
++                                    assigned = true;
++                                }
++                                Event::State { generation, name, .. }
++                                    if generation == GENERATION && name == "CONNECTED" && assigned => {
++                                    connected = true;
++                                }
++                                _ => return Err("front session changed or failed".into()),
++                            },
++                            event = encrypted.recv() => {
++                                let Some(Event::TransportPacket { generation, packet }) = event else {
++                                    return Err("outer packet queue closed".into());
++                                };
++                                if generation != GENERATION {
++                                    return Err("stale encrypted packet".into());
++                                }
++                                if outer.socket.send(&packet).await.map_err(|e| e.to_string())? != packet.len() {
++                                    return Err("partial outer datagram".into());
++                                }
++                                confirmed |= packet.starts_with(&[4, 0, 0, 0]);
++                            }
++                            n = outer.socket.recv(&mut buffer) => {
++                                let n = n.map_err(|e| e.to_string())?;
++                                if n == 0 {
++                                    return Err("empty outer datagram".into());
++                                }
++                                actor_input.push(1, GENERATION, &buffer[..n]).await.map_err(|e| format!("{e:?}"))?;
++                            }
++                        }
++                        if assigned && connected && confirmed {
++                            if let Some(ready) = ready.take() {
++                                if ready.send(()).is_err() {
++                                    return Err("front owner dropped during startup".into());
++                                }
++                            }
++                        }
++                    }
++                }.await;
++                // A graceful exit joins the WG worker, then releases the
++                // socket and only then its scoped lease.
++                actor_input.stop();
++                let cleanup = session.shutdown().await.map_err(|e| format!("{e:?}"));
++                drop(outer);
++                work.and(cleanup)
++            }));
++            let mut owner = Self { input, packets: Some(packets), task, local, remote };
++            if !matches!(timeout(Duration::from_secs(5), wait_ready).await, Ok(Ok(()))) {
++                let _ = owner.stop().await;
++                return Err("front did not authenticate".into());
++            }
++            Ok(owner)
++        }
++
++        async fn connect(
++            &mut self, identity: &MasqueTlsIdentity, cancel: CancellationToken,
++        ) -> Result<H3Tunnel, crate::TransportError> {
++            let packets = self.packets.take().ok_or(crate::TransportError::TunnelClosed)?;
++            let io = WireGuardPathIo::new(self.local, self.remote, GENERATION, 1280,
++                self.input.clone(), packets, UdpReceivePool::default(),
++                NetworkQualityTelemetry::default()).map_err(crate::TransportError::Io)?;
++            // Logical path ownership is distinct from the outer socket lease.
++            // The coordinator retains the latter until its bridge exits.
++            let path = OwnedH3Path::new(
++                Box::new(io), self.remote.into(),
++                DirectEgressLease::hold_for_generation((), GENERATION), GENERATION,
++            )?;
++            connect_h3_over_owned_path(path, "owned-path.test", identity,
++                H3ConnectSettings { inner_mtu: 1280, congestion_control: usque_core::CongestionControlAlgorithm::default() },
++                None, cancel).await
++        }
++
++        async fn stop(&mut self) -> Result<(), String> {
++            self.input.stop();
++            timeout(Duration::from_secs(3), &mut self.task).await
++                .map_err(|_| "front teardown timeout")?
++                .map_err(|e| e.to_string())?
++        }
++    }
++
++    fn profile(endpoint: SocketAddr, remote: SocketAddrV6) -> WireGuardIpv6Front {
++        let private = StaticSecret::from([1u8; 32]);
++        let peer_private = StaticSecret::from([2u8; 32]);
++        let enc = base64::engine::general_purpose::STANDARD;
++        let text = format!(
++            "[Interface]\nPrivateKey = {}\nAddress = 2001:db8::1/128\nMTU = 1280\n\n[Peer]\nPublicKey = {}\nEndpoint = {}\nAllowedIPs = 2001:db8::2/128",
++            enc.encode(private.to_bytes()), enc.encode(PublicKey::from(&peer_private).to_bytes()), endpoint);
++        WireGuardIpv6Front::prepare(&text, remote).ok().unwrap()
++    }
++
++    // This actor is reachable solely through the two connected local sockets.
++    // It independently decrypts outer WireGuard packets, reassembles inner
++    // IPv6 UDP, performs pinned QUIC CONNECT-IP, and returns authenticated IP.
++    async fn controlled_peer(
++        socket: UdpSocket, local: SocketAddrV6, remote: SocketAddrV6,
++        identity: MasqueTlsIdentity, stop: CancellationToken,
++    ) -> usize {
++        let mut peer = Tunn::new(StaticSecret::from([2u8; 32]),
++            PublicKey::from(&StaticSecret::from([1u8; 32])), None, None, 2, None);
++        let (mut config, _) = crate::h3::quic_config(
++            &identity, crate::pmtu::family_udp_payload_ceiling(remote.into())).unwrap();
++        config.enable_pacing(false);
++        config.set_max_ack_delay(0);
++        let mut server = quiche::accept_with_buf_factory::<H3BufferFactory>(
++            &quiche::ConnectionId::from_ref(&[0x61; 20]), None,
++            remote.into(), local.into(), &mut config).unwrap();
++        let mut h3_config = quiche::h3::Config::new().unwrap();
++        h3_config.enable_extended_connect(true);
++        let mut http3 = None;
++        let mut received_initial = false;
++        let mut reassembler = Reassembler::default();
++        let mut datagrams = 0usize;
++        let mut fragment_id = 1u32;
++        let mut wire = vec![0u8; MAX_PACKET];
++        let mut outer = vec![0u8; MAX_PACKET + 256];
++        let mut encrypted = vec![0u8; MAX_PACKET + 256];
++        let mut plaintext = vec![0u8; MAX_PACKET + 256];
++        loop {
++            if server.is_established() && http3.is_none() {
++                http3 = Some(quiche::h3::Connection::with_transport(&mut server, &h3_config).unwrap());
++            }
++            if let Some(http3) = http3.as_mut() {
++                loop {
++                    match http3.poll(&mut server) {
++                        Ok((stream, quiche::h3::Event::Headers { .. })) => {
++                            http3.send_response(&mut server, stream, &[
++                                quiche::h3::Header::new(b":status", b"200"),
++                                quiche::h3::Header::new(b"capsule-protocol", b"?1"),
++                            ], false).unwrap();
++                        }
++                        Ok(_) => {}
++                        Err(quiche::h3::Error::Done) => break,
++                        Err(error) => panic!("controlled H3 peer: {error:?}"),
++                    }
++                }
++                loop {
++                    match server.dgram_recv_buf() {
++                        Ok(datagram) => {
++                            server.dgram_send(datagram.as_ref()).unwrap();
++                            datagrams += 1;
++                        }
++                        Err(quiche::Error::Done) => break,
++                        Err(error) => panic!("controlled datagram receive: {error:?}"),
++                    }
++                }
++            }
++            while received_initial {
++                match server.send(&mut wire) {
++                    Ok((length, info)) => {
++                        assert_eq!(info.from, SocketAddr::V6(remote));
++                        assert_eq!(info.to, SocketAddr::V6(local));
++                        for fragment in fragments(remote, local, &wire[..length], fragment_id).unwrap() {
++                            let TunnResult::WriteToNetwork(bytes) = peer.encapsulate(&fragment, &mut encrypted) else {
++                                panic!("missing encrypted H3 reply");
++                            };
++                            assert_eq!(socket.send(bytes).await.unwrap(), bytes.len());
++                        }
++                        fragment_id += 1;
++                    }
++                    Err(quiche::Error::Done) => break,
++                    Err(error) => panic!("controlled QUIC send: {error:?}"),
++                }
++            }
++            let timer = tokio::time::sleep(server.timeout().unwrap_or(Duration::from_secs(60)));
++            tokio::select! {
++                biased;
++                _ = stop.cancelled() => return datagrams,
++                n = socket.recv(&mut outer) => {
++                    let n = n.unwrap();
++                    let mut result = peer.decapsulate(None, &outer[..n], &mut plaintext);
++                    loop {
++                        match result {
++                            TunnResult::WriteToNetwork(bytes) => {
++                                assert_eq!(socket.send(bytes).await.unwrap(), bytes.len());
++                            }
++                            TunnResult::WriteToTunnelV6(bytes, _) => {
++                                if let Some(body) = reassembler.receive(bytes, remote, local) {
++                                    let mut udp = body.to_vec();
++                                    received_initial = true;
++                                    server.recv(&mut udp, quiche::RecvInfo {
++                                        from: local.into(), to: remote.into(),
++                                    }).unwrap();
++                                }
++                                break;
++                            }
++                            TunnResult::WriteToTunnelV4(_, _) => panic!("unexpected inner IPv4 outer packet"),
++                            TunnResult::Done => break,
++                            TunnResult::Err(error) => panic!("controlled WireGuard peer: {error:?}"),
++                        }
++                        result = peer.decapsulate(None, &[], &mut plaintext);
++                    }
++                }
++                _ = timer => server.on_timeout(),
++            }
++        }
++    }
++
++    async fn pair() -> (UdpSocket, UdpSocket, SocketAddr, SocketAddr) {
++        let client = UdpSocket::bind((OUTER_IP, 0)).await.unwrap();
++        let server = UdpSocket::bind((OUTER_IP, 0)).await.unwrap();
++        let c = client.local_addr().unwrap();
++        let s = server.local_addr().unwrap();
++        client.connect(s).await.unwrap();
++        server.connect(c).await.unwrap();
++        (client, server, c, s)
++    }
++
++    fn hosted_guard() {
++        assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
++        assert_eq!(std::env::var("RUNNER_ENVIRONMENT").as_deref(), Ok("github-hosted"));
++        assert_eq!(std::env::var("USQUE_ROUTE64_DISPOSABLE").as_deref(), Ok("1"));
++    }
++
++    #[tokio::test]
++    #[ignore = "requires an isolated GitHub-hosted documentation-address loopback alias"]
++    async fn route64_coordinator_connected_outer_udp_h3_and_clean_restart() {
++        hosted_guard();
++        let local: SocketAddrV6 = LOCAL.parse().unwrap();
++        let remote: SocketAddrV6 = REMOTE.parse().unwrap();
++
++        // Reject a stale lease and mismatched socket peer before a handshake.
++        for stale in [true, false] {
++            let (client, _server, c, s) = pair().await;
++            let closed = Arc::new(AtomicBool::new(false));
++            let other = if stale { s } else { SocketAddr::new(s.ip(), if s.port() == 65535 { 65534 } else { s.port() + 1 }) };
++            let outer = Outer { socket: client, lease: DirectEgressLease::hold_for_generation(
++                ClosedPortProbe(c, closed.clone()), if stale { GENERATION + 1 } else { GENERATION }) };
++            assert!(Coordinator::start(profile(other, remote), outer).await.is_err());
++            assert!(closed.load(Ordering::Acquire), "rejected socket must close before lease release");
++        }
++
++        // Do the whole connection twice, releasing the socket and worker
++        // before selecting another route/session.
++        for _ in 0..2 {
++            let (client, server, c, s) = pair().await;
++            let closed = Arc::new(AtomicBool::new(false));
++            let client_key = MasqueKeyPair::generate();
++            let server_key = MasqueKeyPair::generate();
++            let client_identity = MasqueTlsIdentity::new(
++                client_key.private_sec1_der().unwrap(), &server_key.public_spki_der().unwrap(),
++                Ipv4Addr::new(172, 16, 0, 2), "2001:db8:1::2".parse().unwrap()).unwrap();
++            let server_identity = MasqueTlsIdentity::new(
++                server_key.private_sec1_der().unwrap(), &client_key.public_spki_der().unwrap(),
++                Ipv4Addr::new(172, 16, 0, 3), "2001:db8:1::3".parse().unwrap()).unwrap();
++            let halt_peer = CancellationToken::new();
++            let actor = AbortOnDropHandle::new(tokio::spawn(controlled_peer(server, local, remote,
++                server_identity, halt_peer.clone())));
++            let outer = Outer { socket: client, lease: DirectEgressLease::hold_for_generation(
++                ClosedPortProbe(c, closed.clone()), GENERATION) };
++            let mut owner = Coordinator::start(profile(s, remote), outer).await.unwrap();
++            assert!(!closed.load(Ordering::Acquire));
++            let tunnel = timeout(Duration::from_secs(5),
++                owner.connect(&client_identity, CancellationToken::new())).await.unwrap().unwrap();
++            assert!(!tunnel.migration_handle().enabled());
++            // The selected coordinator is one-shot; no second path/fallback.
++            assert!(owner.connect(&client_identity, CancellationToken::new()).await.is_err());
++            let (mut send, mut receive, driver, _) = tunnel.into_parts();
++            let data = packet([172, 16, 0, 2], [172, 16, 0, 3], 128);
++            timeout(Duration::from_secs(3), send.send_packet(&data)).await.unwrap().unwrap();
++            let echoed = timeout(Duration::from_secs(3), receive.receive_packet()).await.unwrap().unwrap();
++            assert_eq!(echoed.as_ref(), data);
++            driver.shutdown().await;
++            owner.stop().await.unwrap();
++            assert!(closed.load(Ordering::Acquire), "outer socket must close before its lease");
++            assert!(owner.input.push(2, GENERATION, &[]).await.is_err());
++            halt_peer.cancel();
++            assert_eq!(timeout(Duration::from_secs(2), actor).await.unwrap().unwrap(), 1);
++            let _closed_client = UdpSocket::bind(c).await.unwrap();
++            let _closed_peer = UdpSocket::bind(s).await.unwrap();
++        }
++    }
++}
