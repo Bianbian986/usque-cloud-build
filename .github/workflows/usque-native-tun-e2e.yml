@@ -117,6 +117,12 @@ jobs:
           git apply --check "$disconnect_retry"
           git apply "$disconnect_retry"
           rustup toolchain install 1.97.1 --profile minimal
+          route64_datagrams="$GITHUB_WORKSPACE/patches/route64-datagram-boundary.patch"
+          git apply --check "$route64_datagrams"
+          git apply "$route64_datagrams"
+          rustc +1.97.1 --edition=2024 --test crates/usque-transport/src/route64_datagram_boundary.rs -o "$RUNNER_TEMP/route64-datagram-boundary"
+          "$RUNNER_TEMP/route64-datagram-boundary" --exact front_datagrams_exact_peer_stale_path_and_no_fallback | tee "$RUNNER_TEMP/route64-datagram-result.txt"
+          grep -F 'front_datagrams_exact_peer_stale_path_and_no_fallback ... ok' "$RUNNER_TEMP/route64-datagram-result.txt"
       - name: Prepare independent helper and user namespaces
         shell: bash
         run: |
