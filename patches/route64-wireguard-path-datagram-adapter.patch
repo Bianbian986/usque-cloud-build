@@ -1,0 +1,299 @@
+diff --git a/crates/usque-transport/src/udp_io.rs b/crates/usque-transport/src/udp_io.rs
+--- a/crates/usque-transport/src/udp_io.rs
++++ b/crates/usque-transport/src/udp_io.rs
+@@ -19,6 +19,8 @@
+ use crate::network_quality::NetworkQualityTelemetry;
+ 
+ mod portable;
++#[cfg(feature = "wireguard")]
++pub(crate) mod route64_path;
+ #[cfg(test)]
+ mod portable_readiness_contract_tests;
+ pub(crate) mod receive_observation;
+diff --git a/crates/usque-transport/src/wireguard.rs b/crates/usque-transport/src/wireguard.rs
+--- a/crates/usque-transport/src/wireguard.rs
++++ b/crates/usque-transport/src/wireguard.rs
+@@ -65,6 +65,11 @@
+             } => result,
+         }
+     }
++    pub(crate) fn ready_for(&self, generation: u64) -> bool {
++        !self.cancel.is_cancelled() && generation == self.generation.load(Ordering::Acquire)
++            && self.ready.load(Ordering::Acquire)
++    }
++    pub(crate) async fn stopped(&self) { self.cancel.cancelled().await; }
+     pub(crate) fn stop(&self) {
+         self.cancel.cancel();
+     }
+diff --git a/crates/usque-transport/src/chain_udp.rs b/crates/usque-transport/src/chain_udp.rs
+--- a/crates/usque-transport/src/chain_udp.rs
++++ b/crates/usque-transport/src/chain_udp.rs
+@@ -53,7 +53,23 @@
+         sum = (sum & 65535) + (sum >> 16);
+     }
+     !(sum as u16)
+ }
++// Exact, unfragmented IPv6 UDP reply. Validate addresses, sizes, ports and checksum.
++pub(crate) fn unfragmented(packet: &[u8], local: SocketAddrV6, remote: SocketAddrV6) -> Option<Bytes> {
++    if packet.len() < 48 || packet[0] >> 4 != 6 || packet[6] != 17
++        || usize::from(u16::from_be_bytes([packet[4], packet[5]])) + 40 != packet.len()
++        || packet[8..24] != remote.ip().octets() || packet[24..40] != local.ip().octets() {
++        return None;
++    }
++    let data = &packet[40..];
++    if u16::from_be_bytes([data[0], data[1]]) != remote.port()
++        || u16::from_be_bytes([data[2], data[3]]) != local.port()
++        || usize::from(u16::from_be_bytes([data[4], data[5]])) != data.len()
++        || data[6..8] == [0, 0] || checksum(*remote.ip(), *local.ip(), data) != 0 {
++        return None;
++    }
++    Some(Bytes::copy_from_slice(&data[8..]))
++}
+ struct Assembly {
+     created: Instant,
+     chunks: BTreeMap<usize, Bytes>,
+diff --git a/crates/usque-transport/src/udp_io/route64_path.rs b/crates/usque-transport/src/udp_io/route64_path.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/usque-transport/src/udp_io/route64_path.rs
+@@ -0,0 +1,132 @@
++//! Selectable, exact-peer UDP I/O over an already authenticated WireGuard input.
++//! Does not open sockets, select routes, or acquire provider credentials.
++use super::*;
++use crate::{chain_udp, path_socket::PathDatagramIo, wireguard};
++use std::net::SocketAddrV6;
++use std::sync::atomic::AtomicU32;
++use tokio::sync::{Mutex as AsyncMutex, mpsc};
++use usque_openvpn::Event;
++
++pub(crate) struct WireGuardPathIo {
++    local: SocketAddrV6,
++    peer: SocketAddrV6,
++    generation: u64,
++    input: wireguard::Input,
++    receive: AsyncMutex<(mpsc::Receiver<Event>, chain_udp::Reassembler)>,
++    send: AsyncMutex<()>,
++    fragment_id: AtomicU32,
++    pool: UdpReceivePool,
++    quality: NetworkQualityTelemetry,
++}
++impl std::fmt::Debug for WireGuardPathIo {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str("WireGuardPathIo")
++    }
++}
++impl WireGuardPathIo {
++    // The caller must own the authenticated session and its authorized outer
++    // transport, and retain the lifecycle/transport event consumers.
++    // This first integration supports the existing 1280-byte fragment codec.
++    pub(crate) fn new(
++        local: SocketAddrV6, peer: SocketAddrV6, generation: u64, mtu: u16,
++        input: wireguard::Input, packets: mpsc::Receiver<Event>,
++        pool: UdpReceivePool, quality: NetworkQualityTelemetry,
++    ) -> io::Result<Self> {
++        let usable = |a: SocketAddrV6| a.port() != 0 && !a.ip().is_unspecified()
++            && !a.ip().is_loopback() && !a.ip().is_multicast()
++            && !a.ip().is_unicast_link_local() && a.ip().to_ipv4_mapped().is_none()
++            && a.scope_id() == 0 && a.flowinfo() == 0;
++        if !usable(local) || !usable(peer) || local.ip() == peer.ip()
++            || mtu < 1280 || !input.ready_for(generation) {
++            return Err(io::ErrorKind::InvalidInput.into());
++        }
++        Ok(Self {
++            local, peer, generation, input,
++            receive: AsyncMutex::new((packets, chain_udp::Reassembler::default())),
++            send: AsyncMutex::new(()),
++            fragment_id: AtomicU32::new(1),
++            pool, quality,
++        })
++    }
++    fn live(&self) -> io::Result<()> {
++        if self.input.ready_for(self.generation) { Ok(()) }
++        else { Err(io::ErrorKind::BrokenPipe.into()) }
++    }
++}
++impl Drop for WireGuardPathIo {
++    fn drop(&mut self) { self.input.stop(); }
++}
++#[async_trait::async_trait]
++impl PathDatagramIo for WireGuardPathIo {
++    fn local_addr(&self) -> SocketAddr { self.local.into() }
++    fn socket_buffer_sizes(&self) -> (Option<u64>, Option<u64>) { (None, None) }
++    fn receive_source(&self) -> Option<receive_observation::ReceiveSource> { None }
++    fn receive_pool(&self) -> UdpReceivePool { self.pool.clone() }
++    fn new_recv_batch(&self) -> RecvBatch { RecvBatch::new(self.pool.inner.clone()) }
++    async fn recv_batch(&self, output: &mut RecvBatch, cancel: &CancellationToken) -> io::Result<usize> {
++        output.clear();
++        let mut rx = tokio::select! {
++            biased;
++            _ = cancel.cancelled() => return Err(cancelled_error()),
++            rx = self.receive.lock() => rx,
++        };
++        self.live()?;
++        loop {
++            let event = tokio::select! {
++                biased;
++                _ = cancel.cancelled() => return Err(cancelled_error()),
++                _ = self.input.stopped() => return Err(io::ErrorKind::BrokenPipe.into()),
++                event = rx.0.recv() => event.ok_or(io::ErrorKind::BrokenPipe)?,
++            };
++            self.live()?;
++            let Event::IpPacket { generation, packet } = event else { continue; };
++            if generation != self.generation { return Err(io::ErrorKind::BrokenPipe.into()); }
++            let body = if packet.get(6) == Some(&17) {
++                chain_udp::unfragmented(&packet, self.local, self.peer)
++            } else { rx.1.receive(&packet, self.local, self.peer) };
++            let Some(body) = body else { continue; };
++            if body.is_empty() || body.len() > UDP_RECEIVE_SLOT_SIZE { continue; }
++            let mut buffer = loop {
++                if let Some(buffer) = output.acquire_buffer(&self.quality) { break buffer; }
++                output.pool.wait_for_capacity(cancel).await?;
++            };
++            buffer.portable_storage_mut()[..body.len()].copy_from_slice(&body);
++            output.push(ReceivedDatagram {
++                buffer, length: body.len(), source: self.peer.into(), destination: self.local.into(),
++            });
++            return Ok(1);
++        }
++    }
++    async fn send_batch(&self, batch: &[SendDatagram<'_>], cancel: &CancellationToken) -> io::Result<usize> {
++        if eligible_send_prefix(batch, self.local.into(), Instant::now())? == 0 { return Ok(0); }
++        let datagram = &batch[0];
++        if datagram.destination != SocketAddr::V6(self.peer) || datagram.payload.is_empty()
++            || datagram.payload.len() > UDP_RECEIVE_SLOT_SIZE {
++            return Err(io::ErrorKind::InvalidInput.into());
++        }
++        let _send = tokio::select! {
++            biased;
++            _ = cancel.cancelled() => return Err(cancelled_error()),
++            guard = self.send.lock() => guard,
++        };
++        self.live()?;
++        let id = self.fragment_id.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1))
++            .map_err(|_| io::ErrorKind::BrokenPipe)?;
++        let packets = chain_udp::fragments(self.local, self.peer, datagram.payload, id)
++            .ok_or(io::ErrorKind::InvalidInput)?;
++        for packet in packets {
++            let result = tokio::select! {
++                biased;
++                _ = cancel.cancelled() => Err(cancelled_error()),
++                result = self.input.push(2, self.generation, &packet) =>
++                    result.map_err(|_| io::ErrorKind::BrokenPipe.into()),
++            };
++            if let Err(error) = result {
++                // A partial datagram cannot be retried via another path.
++                self.input.stop();
++                return Err(error);
++            }
++        }
++        Ok(1)
++    }
++}
+diff --git a/crates/usque-transport/src/wireguard/tests.rs b/crates/usque-transport/src/wireguard/tests.rs
+--- a/crates/usque-transport/src/wireguard/tests.rs
++++ b/crates/usque-transport/src/wireguard/tests.rs
+@@ -643,3 +643,104 @@
+     let _client_rebound = tokio::net::UdpSocket::bind(client_addr).await.unwrap();
+     let _server_rebound = tokio::net::UdpSocket::bind(server_addr).await.unwrap();
+ }
++
++#[tokio::test]
++async fn route64_path_datagram_io_runs_authenticated_session() {
++    use crate::chain_udp::{Reassembler, fragments};
++    use crate::path_socket::PathDatagramIo;
++    use crate::udp_io::{SendDatagram, UdpReceivePool, route64_path::WireGuardPathIo};
++    use crate::network_quality::NetworkQualityTelemetry;
++    use tokio_util::sync::CancellationToken;
++    use std::net::SocketAddrV6;
++
++    // Documentation-only peers; the existing in-memory peer fixture carries
++    // encrypted transport packets. No public DNS, physical socket, or OS route.
++    let local: SocketAddrV6 = "[2001:db8::1]:40000".parse().unwrap();
++    let remote: SocketAddrV6 = "[2001:db8::2]:443".parse().unwrap();
++    let private = StaticSecret::from([1u8; 32]);
++    let peer_private = StaticSecret::from([2u8; 32]);
++    let profile = WireGuardProfile {
++        private_key: Zeroizing::new(private.to_bytes()),
++        public_key: PublicKey::from(&peer_private).to_bytes(),
++        preshared_key: None,
++        endpoint: usque_core::chain_exit::Endpoint::parse("192.0.2.1", "51820", 0).unwrap(),
++        addresses: vec!["2001:db8::1/128".parse().unwrap()],
++        dns_servers: vec![],
++        allowed_ips: vec!["2001:db8::2/128".parse().unwrap()],
++        mtu: 1280,
++        keepalive: None,
++    };
++    let public = PublicKey::from(&private);
++    let mut session = Session::start(profile);
++    let mut peer = Tunn::new(peer_private, public, None, None, 2, None);
++    let input = session.input();
++    timeout(Duration::from_secs(3), async {
++        let mut assignment = false;
++        let mut connected = false;
++        let mut confirmed = false;
++        loop {
++            match session.next_event().await.unwrap() {
++                Event::Dial { generation } => input.push(3, generation, &[]).await.unwrap(),
++                Event::TransportPacket { packet, .. } => {
++                    peer_receive(&mut peer, &packet, &input).await;
++                    confirmed |= packet.starts_with(&[4, 0, 0, 0]);
++                }
++                Event::Network { config, .. } => {
++                    assert_eq!(config.ipv6, Some(*local.ip()));
++                    assert_eq!(config.ipv4, None);
++                    assignment = true;
++                }
++                Event::State { name, .. } if name == "CONNECTED" => {
++                    assert!(assignment);
++                    connected = true;
++                }
++                _ => {}
++            }
++            if connected && confirmed {
++                break;
++            }
++        }
++    }).await.unwrap();
++
++    let (mut transport, packets) = session.split_packet_outputs().unwrap();
++    let adapter = WireGuardPathIo::new(local, remote, GENERATION, 1280, input.clone(),
++        packets, UdpReceivePool::default(), NetworkQualityTelemetry::default()).unwrap();
++    let cancel = CancellationToken::new();
++    let request = vec![0x41; 2048];
++    let wrong = SendDatagram { payload: &request, source: local.into(),
++        destination: "[2001:db8::3]:443".parse().unwrap(), due_at: std::time::Instant::now() };
++    assert!(adapter.send_batch(&[wrong], &cancel).await.is_err());
++    let send = SendDatagram { destination: remote.into(), ..wrong };
++    assert_eq!(adapter.send_batch(&[send], &cancel).await.unwrap(), 1);
++    let mut peer_reassembly = Reassembler::default();
++    let arrived = timeout(Duration::from_secs(2), async {
++        loop {
++            if let Event::TransportPacket { packet, generation } = transport.recv().await.unwrap() {
++                assert_eq!(generation, GENERATION);
++                for plaintext in peer_receive(&mut peer, &packet, &input).await {
++                    if let Some(body) = peer_reassembly.receive(&plaintext, remote, local) {
++                        return body;
++                    }
++                }
++            }
++        }
++    }).await.unwrap();
++    assert_eq!(arrived.as_ref(), request.as_slice());
++    let reply = vec![0x52; 1536];
++    let mut buffer = vec![0; MAX_PACKET + 256];
++    for fragment in fragments(remote, local, &reply, 2).unwrap().iter().rev() {
++        let TunnResult::WriteToNetwork(bytes) = peer.encapsulate(fragment, &mut buffer) else {
++            panic!("missing encrypted reply");
++        };
++        input.push(1, GENERATION, bytes).await.unwrap();
++    }
++    let mut batch = adapter.new_recv_batch();
++    assert_eq!(timeout(Duration::from_secs(2), adapter.recv_batch(&mut batch, &cancel)).await.unwrap().unwrap(), 1);
++    let message = batch.drain().next().unwrap();
++    assert_eq!(message.source, std::net::SocketAddr::V6(remote));
++    assert_eq!(message.destination, std::net::SocketAddr::V6(local));
++    assert_eq!(message.payload(), reply);
++    drop(adapter);
++    session.shutdown().await.unwrap();
++    assert!(input.push(2, GENERATION, &[]).await.is_err());
++}
