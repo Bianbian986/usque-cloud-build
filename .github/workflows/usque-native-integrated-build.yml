@@ -55,6 +55,10 @@ jobs:
           apply_patch macos-openvpn-authenticated-wire-dispatch.patch
           apply_patch macos-openvpn-wire-positive.patch
           apply_patch macos-openvpn-profile-prepare.patch
+          apply_patch openvpn-loopback-udp-interop.patch
+          apply_patch openvpn-endpoint-socket.patch
+          apply_patch macos-openvpn-import-to-dial.patch
+          apply_patch macos-openvpn-import-auth-roundtrip.patch
           apply_patch route64-front-preflight.patch
           apply_patch native-switch-resume-dns-recovery.patch
           apply_patch native-switch-disconnect-retry-e2e.patch
@@ -71,6 +75,8 @@ jobs:
           apply_patch macos-openvpn-engine-import-scope.patch
           apply_patch macos-openvpn-engine-owner-cleanup.patch
           apply_patch native-disable-upstream-update.patch
+          apply_patch stale-settings-reconnect.patch
+          apply_patch native-switch-report-cancelled-cleanup.patch
           apply_patch macos-native-ui-appearance.patch
           apply_patch macos-native-ui-controls.patch
           apply_patch macos-native-ui-home-diagnostics-test.patch
