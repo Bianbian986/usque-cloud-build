@@ -13,6 +13,7 @@ on:
       - 'patches/route64-wireguard-path-datagram-adapter.patch'
       - 'patches/route64-selected-owned-h3-connect-ip.patch'
       - 'patches/route64-owned-loopback-coordinator.patch'
+      - 'patches/route64-staged-front-owner.patch'
   workflow_dispatch:
 permissions:
   contents: read
@@ -56,6 +57,7 @@ jobs:
           apply_patch route64-wireguard-path-datagram-adapter.patch
           apply_patch route64-selected-owned-h3-connect-ip.patch
           apply_patch route64-owned-loopback-coordinator.patch
+          apply_patch route64-staged-front-owner.patch
           git diff --check
           rustup toolchain install 1.97.1 --profile minimal
       - name: Authenticate, exchange IP, reject mismatches, disconnect and reconnect
