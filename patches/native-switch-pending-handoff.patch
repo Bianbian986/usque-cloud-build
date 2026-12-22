@@ -13,10 +13,9 @@ diff --git a/crates/usque-agent/src/macos/transaction.rs b/crates/usque-agent/sr
 diff --git a/crates/usque-agent/src/macos/transaction/tests.rs b/crates/usque-agent/src/macos/transaction/tests.rs
 --- a/crates/usque-agent/src/macos/transaction/tests.rs
 +++ b/crates/usque-agent/src/macos/transaction/tests.rs
-@@ -451,4 +451,26 @@
+@@ -451,4 +451,25 @@
  }
  #[test]
-+#[test]
 +fn interrupted_handoff_cannot_be_overwritten_by_another_start() {
 +    let (mut c, e, owner, previous) = setup();
 +    c.prepare(owner, previous, true).unwrap();
