@@ -1,0 +1,93 @@
+diff --git a/crates/usque-agent/src/macos/backend.rs b/crates/usque-agent/src/macos/backend.rs
+--- a/crates/usque-agent/src/macos/backend.rs
++++ b/crates/usque-agent/src/macos/backend.rs
+@@ -428,6 +428,26 @@
+         protocol: u8,
+         purpose: MacosSocketPurpose,
+     ) -> io::Result<()> {
++        // Only the separately staged, owner-fenced test transaction can
++        // authorize OpenVPN. The public release stays on the deny path.
++        #[cfg(test)]
++        if let Some(scope) = self.standalone_stage {
++            let allowed = self.receipts.as_ref().is_some_and(|receipts| {
++                scope.matches_udp(receipts.fence, remote, protocol)
++                    && receipts.control_api_candidates.is_empty()
++            }) && self.network.is_some()
++                && self.plan.is_none()
++                && self.leases.is_empty()
++                && purpose == MacosSocketPurpose::OpenVpnEndpoint;
++            return if allowed {
++                Ok(())
++            } else {
++                Err(io::Error::new(
++                    io::ErrorKind::PermissionDenied,
++                    "outside staged standalone OpenVPN socket scope",
++                ))
++            };
++        }
+         let plan = self.plan.as_ref().ok_or_else(unavailable)?;
+         let network = self.network.as_ref().ok_or_else(unavailable)?;
+         if !matches!(protocol, 6 | 17) || remote.port() == 0 || !usable_address(remote.ip()) {
+diff --git a/crates/usque-agent/src/macos/backend/tests.rs b/crates/usque-agent/src/macos/backend/tests.rs
+--- a/crates/usque-agent/src/macos/backend/tests.rs
++++ b/crates/usque-agent/src/macos/backend/tests.rs
+@@ -148,6 +148,41 @@
+     )
+ }
+ 
++#[test]
++fn staged_openvpn_socket_authorization_is_exclusive_and_fenced() {
++    use crate::macos::transaction::{Coordinator, Owner, Store, Transaction};
++    struct TestStore;
++    impl Store for TestStore {
++        fn save(&mut self, _: Option<&Transaction>) -> io::Result<()> { Ok(()) }
++    }
++    let (_dir, mut backend, fence) = fixture();
++    let peer: SocketAddr = "192.0.2.50:1194".parse().unwrap();
++    let scope = StandaloneOpenVpnScope::new(fence, Uuid::new_v4(), peer).unwrap();
++    let alternate = StandaloneOpenVpnScope::new(fence, Uuid::new_v4(), peer).unwrap();
++    backend.stage_standalone_start(scope).unwrap();
++    assert!(backend.stage_standalone_start(alternate).is_err());
++    assert!(backend.authorize_destination(peer, 17, MacosSocketPurpose::OpenVpnEndpoint).is_err());
++    let owner = Owner { uid: 501, pid: 123, pid_version: 1 };
++    let mut coordinator = Coordinator::new(TestStore, backend, None).unwrap();
++    coordinator.prepare(owner, fence, false).unwrap();
++    let backend = coordinator.backend_mut();
++    assert!(backend.authorize_destination(peer, 17, MacosSocketPurpose::OpenVpnEndpoint).is_ok());
++    for purpose in [MacosSocketPurpose::Direct, MacosSocketPurpose::Masque,
++                    MacosSocketPurpose::BootstrapDns, MacosSocketPurpose::Control,
++                    MacosSocketPurpose::EndpointProbe] {
++        assert!(backend.authorize_destination(peer, 17, purpose).is_err());
++    }
++    let wrong = SocketAddr::new(peer.ip(), peer.port() + 1);
++    let stale = Fence { configuration: fence.configuration + 1, ..fence };
++    assert!(backend.create_socket(fence, wrong, 17, MacosSocketPurpose::OpenVpnEndpoint).is_err());
++    assert!(backend.create_socket(fence, peer, 6, MacosSocketPurpose::OpenVpnEndpoint).is_err());
++    assert!(backend.create_socket(stale, peer, 17, MacosSocketPurpose::OpenVpnEndpoint).is_err());
++    assert!(backend.leases.is_empty());
++    coordinator.disconnect(owner, fence).unwrap();
++    assert!(coordinator.backend().authorize_destination(peer, 17, MacosSocketPurpose::OpenVpnEndpoint).is_err());
++    assert!(coordinator.backend().receipts().is_none());
++}
++
+ #[test]
+ fn an_expired_probe_lease_retries_incomplete_socket_revocation() {
+     let (_dir, mut backend, fence) = fixture();
+diff --git a/crates/usque-agent/src/macos/server.rs b/crates/usque-agent/src/macos/server.rs
+--- a/crates/usque-agent/src/macos/server.rs
++++ b/crates/usque-agent/src/macos/server.rs
+@@ -545,6 +545,14 @@
+                     u8::try_from(value.protocol).map_err(|_| p::MacosFailure::Protocol)?;
+                 let purpose = p::MacosSocketPurpose::try_from(value.purpose)
+                     .map_err(|_| p::MacosFailure::Protocol)?;
++                #[cfg(test)]
++                if purpose == p::MacosSocketPurpose::OpenVpnEndpoint
++                    && self.state.as_ref().and_then(|s| s.state())
++                        .is_none_or(|transaction| transaction.phase != Phase::Preparing
++                            || transaction.transition.is_some())
++                {
++                    return Err(p::MacosFailure::ReleaseGated);
++                }
+                 let backend = self.state.as_mut().unwrap().backend_mut();
+                 let probe = purpose == p::MacosSocketPurpose::EndpointProbe;
+                 if probe {
