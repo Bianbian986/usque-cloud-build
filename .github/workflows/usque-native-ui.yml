@@ -4,6 +4,7 @@ on:
     branches: [dev/usque-native-edition]
     paths:
       - 'patches/macos-native-ui-*.patch'
+      - 'patches/macos-native-home-dashboard-layout.patch'
       - '.github/workflows/usque-native-ui.yml'
   workflow_dispatch:
 permissions:
@@ -50,6 +51,9 @@ jobs:
           proxy_compatibility="$GITHUB_WORKSPACE/patches/macos-native-ui-app-proxy-compatibility.patch"
           git apply --check "$proxy_compatibility"
           git apply "$proxy_compatibility"
+          dashboard="$GITHUB_WORKSPACE/patches/macos-native-home-dashboard-layout.patch"
+          git apply --check "$dashboard"
+          git apply "$dashboard"
           git diff --check
       - name: Use pinned upstream Flutter SDK and run interface tests
         working-directory: upstream/apps/usque_gui
@@ -62,4 +66,4 @@ jobs:
           git -C "$sdk" checkout --detach "refs/tags/$FLUTTER_VERSION"
           test "$(git -C "$sdk" rev-parse HEAD)" = "$FLUTTER_COMMIT"
           "$sdk/bin/flutter" --suppress-analytics pub get --enforce-lockfile
-          "$sdk/bin/flutter" --suppress-analytics test --no-pub test/native_macos_appearance_test.dart test/native_macos_home_diagnostics_test.dart test/native_macos_home_cleanup_test.dart test/gemini_proxy_preference_test.dart
+          "$sdk/bin/flutter" --suppress-analytics test --no-pub test/native_macos_appearance_test.dart test/native_macos_home_diagnostics_test.dart test/native_macos_home_cleanup_test.dart test/gemini_proxy_preference_test.dart test/native_macos_home_dashboard_test.dart
