@@ -6,6 +6,7 @@ on:
       - 'patches/macos-native-ui-*.patch'
       - 'patches/macos-native-home-dashboard-layout.patch'
       - 'patches/macos-native-settings-layout.patch'
+      - 'tools/prepare_macos_native_brand.py'
       - '.github/workflows/usque-native-ui.yml'
   workflow_dispatch:
 permissions:
@@ -58,6 +59,15 @@ jobs:
           settings_layout="$GITHUB_WORKSPACE/patches/macos-native-settings-layout.patch"
           git apply --check "$settings_layout"
           git apply "$settings_layout"
+          python3 "$GITHUB_WORKSPACE/tools/prepare_macos_native_brand.py" "$PWD"
+          for size in 16 32 64 128 256 512 1024; do
+            f="apps/usque_gui/macos/Runner/Assets.xcassets/AppIcon.appiconset/app_icon_${size}.png"
+            /usr/bin/sips -g pixelWidth -g pixelHeight "$f" > "$RUNNER_TEMP/icon-dimensions"
+            grep -Fx "  pixelWidth: $size" "$RUNNER_TEMP/icon-dimensions"
+            grep -Fx "  pixelHeight: $size" "$RUNNER_TEMP/icon-dimensions"
+          done
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' apps/usque_gui/macos/Runner/Info.plist)" = "AetherLink Native"
+          cmp apps/usque_gui/assets/branding/aetherlink-native.png apps/usque_gui/macos/Runner/Assets.xcassets/AppIcon.appiconset/app_icon_256.png
           git diff --check
       - name: Use pinned upstream Flutter SDK and run interface tests
         working-directory: upstream/apps/usque_gui
@@ -70,4 +80,4 @@ jobs:
           git -C "$sdk" checkout --detach "refs/tags/$FLUTTER_VERSION"
           test "$(git -C "$sdk" rev-parse HEAD)" = "$FLUTTER_COMMIT"
           "$sdk/bin/flutter" --suppress-analytics pub get --enforce-lockfile
-          "$sdk/bin/flutter" --suppress-analytics test --no-pub test/native_macos_appearance_test.dart test/native_macos_home_diagnostics_test.dart test/native_macos_home_cleanup_test.dart test/gemini_proxy_preference_test.dart test/native_macos_home_dashboard_test.dart test/native_macos_settings_layout_test.dart
+          "$sdk/bin/flutter" --suppress-analytics test --no-pub test/native_macos_appearance_test.dart test/native_macos_home_diagnostics_test.dart test/native_macos_home_cleanup_test.dart test/gemini_proxy_preference_test.dart test/native_macos_home_dashboard_test.dart test/native_macos_settings_layout_test.dart test/native_macos_brand_test.dart
