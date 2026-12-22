@@ -1,0 +1,62 @@
+diff --git a/crates/usque-engine/src/macos_agent.rs b/crates/usque-engine/src/macos_agent.rs
+--- a/crates/usque-engine/src/macos_agent.rs
++++ b/crates/usque-engine/src/macos_agent.rs
+@@ -47,6 +47,58 @@
+     socket: Arc<UnixStream>,
+     connection: Arc<Mutex<Option<Connection>>>,
+ }
++
++// Keep this bridge test-only until the Engine owns the native session and
++// can prove the matching Agent transaction is torn down after every exit.
++#[cfg(test)]
++fn standalone_openvpn_prepare_operation(
++    fence: p::MacosFence,
++    profile_id: Uuid,
++    profile: &usque_core::chain_exit::StandaloneOpenVpnProfile,
++) -> Operation {
++    Operation::PrepareStandaloneOpenVpn(p::MacosStandaloneOpenVpnPrepare {
++        fence: Some(fence),
++        profile_id: profile_id.to_string(),
++        udp_endpoint: profile.peer().to_string(),
++    })
++}
++
++#[test]
++fn imported_standalone_openvpn_encodes_only_owned_agent_scope() {
++    use usque_core::chain_exit::{ImportSecrets, StandaloneOpenVpnProfile};
++    use usque_ipc::agent_v1::MacosAgentRequest;
++
++    let import = ImportSecrets::new(String::from(
++        "client\ndev tun\nproto udp\nremote 192.0.2.42 1194\n<ca>\nTEST\n</ca>\n",
++    ));
++    let peer = "192.0.2.42:1194".parse().unwrap();
++    let ready = StandaloneOpenVpnProfile::prepare(&import, peer).unwrap();
++    assert!(StandaloneOpenVpnProfile::prepare(&import, "192.0.2.42:443".parse().unwrap()).is_err());
++    let fence = p::MacosFence {
++        session_id: Uuid::from_u128(1).to_string(),
++        configuration: 2,
++        network: 3,
++    };
++    let profile = Uuid::from_u128(4);
++    let wire = MacosAgentRequest {
++        sequence: 1,
++        operation: Some(standalone_openvpn_prepare_operation(fence.clone(), profile, &ready)),
++    };
++    let encoded = encode_frame(&wire).unwrap();
++    let decoded: MacosAgentRequest = decode_frame(encoded.into()).unwrap();
++    assert_eq!(decoded.sequence, 1);
++    let Some(Operation::PrepareStandaloneOpenVpn(p::MacosStandaloneOpenVpnPrepare {
++        fence: Some(sent_fence),
++        profile_id,
++        udp_endpoint,
++    })) = decoded.operation else {
++        panic!("expected standalone OpenVPN scope");
++    };
++    assert_eq!(sent_fence, fence);
++    assert_eq!(profile_id, profile.to_string());
++    assert_eq!(udp_endpoint, peer.to_string());
++}
++
+ fn invalid() -> io::Error {
+     io::Error::new(
+         io::ErrorKind::PermissionDenied,
