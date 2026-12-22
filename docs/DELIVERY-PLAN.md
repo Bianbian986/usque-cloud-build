@@ -32,5 +32,7 @@ T 是全部 P0 确实通过的交付日，不是承诺日期。签名授权、Gi
 
 ## 已验证里程碑（2026-12-23）
 - IPv6 前置传输：受控 Mac26 [51082881404](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51082881404) 正式通过 `route64_coordinator_connected_outer_udp_h3_and_clean_restart`，包含导入预检、连接本机受控 UDP 对端、加密 WireGuard、固定 H3 CONNECT-IP 双向数据、匹配代次及两轮关闭/重开；套接字释放后才释放租约。测试不使用真实服务、账号或用户配置，尚不能宣称 Route64→实际 WARP 或 App 已连接。
-- 独立 OpenVPN 的导入证书认证与双向合成数据已通过单独受控测试；实际 root Agent 与普通 Engine 联合验证的首次运行在 socket 权限处失败，修复后的运行被取消，需重新取得通过证据。
-- 组合包和新首页布局仍需成功的针对性 CI；不得把排队、取消或静态检查视为已验收。
+- 独立 OpenVPN：Mac26 [51109507491](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51109507491) 实际 root Agent 与普通 Engine 联合运行，两项测试均通过：导入证书、授权 socket、双向 IP 数据、FD 释放及网络恢复。测试使用本机受控对端，不是已启用的产品 App 或真实提供方；还需产品入口、TUN 和整机验收。
+- Mac 首页与兼容设置 [51109777632](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51109777632) 15 项真实 Flutter widget 测试通过，包括双语言 760/1120 宽度、诊断/恢复、Gemini 代理设置。组合包仍待成功构建、安装和全流程验收。
+
+- IPv6 可复用连接管理模块 [51136345592](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51136345592) Mac26 受控连接及重复关闭/重开通过，仍保留产品启用门槛。
