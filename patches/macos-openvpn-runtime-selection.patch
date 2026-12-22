@@ -1,0 +1,150 @@
+diff --git a/crates/usque-engine/src/lib.rs b/crates/usque-engine/src/lib.rs
+--- a/crates/usque-engine/src/lib.rs
++++ b/crates/usque-engine/src/lib.rs
+@@ -2598,14 +2598,32 @@
+         .await
+     }
+ 
+-    async fn connect_with_startup_lock(
+-        &self,
+-        profile_id: Uuid,
+-        startup_cancel: tokio_util::sync::CancellationToken,
+-        restart_exhausted_recovery: bool,
+-        startup_lock: Option<tokio::sync::OwnedMutexGuard<()>>,
+-        #[cfg(target_os = "macos")] startup_wake: Option<&tokio::sync::Notify>,
+-    ) -> Result<ConnectionSnapshot, ControlServiceError> {
++    async fn connect_with_startup_lock(
++        &self,
++        profile_id: Uuid,
++        startup_cancel: tokio_util::sync::CancellationToken,
++        restart_exhausted_recovery: bool,
++        startup_lock: Option<tokio::sync::OwnedMutexGuard<()>>,
++        #[cfg(target_os = "macos")] startup_wake: Option<&tokio::sync::Notify>,
++    ) -> Result<ConnectionSnapshot, ControlServiceError> {
++        Box::pin(self.connect_selected_with_startup_lock(
++            profile_id, startup_cancel, restart_exhausted_recovery, startup_lock,
++            #[cfg(target_os = "macos")]
++            startup_wake,
++            #[cfg(target_os = "macos")]
++            None,
++        )).await
++    }
++
++    async fn connect_selected_with_startup_lock(
++        &self,
++        profile_id: Uuid,
++        startup_cancel: tokio_util::sync::CancellationToken,
++        restart_exhausted_recovery: bool,
++        startup_lock: Option<tokio::sync::OwnedMutexGuard<()>>,
++        #[cfg(target_os = "macos")] startup_wake: Option<&tokio::sync::Notify>,
++        #[cfg(target_os = "macos")] standalone_profile: Option<&usque_core::chain_exit::StandaloneOpenVpnProfile>,
++    ) -> Result<ConnectionSnapshot, ControlServiceError> {
+         if startup_cancel.is_cancelled() {
+             return Ok(self.state.lock().await.snapshot().clone());
+         }
+@@ -2615,8 +2633,14 @@
+         }
+         #[cfg(not(target_os = "macos"))]
+         let connection_started = tokio::time::Instant::now();
+-        self.ensure_gate_supervisor().await;
+-        let cleanup_result = tokio::select! {
++        #[cfg(target_os = "macos")]
++        let standalone = standalone_profile.is_some();
++        #[cfg(not(target_os = "macos"))]
++        let standalone = false;
++        if !standalone {
++            self.ensure_gate_supervisor().await;
++        }
++        let cleanup_result = tokio::select! {
+             biased;
+             _ = startup_cancel.cancelled() => {
+                 return Ok(self.state.lock().await.snapshot().clone());
+@@ -2672,8 +2696,8 @@
+         {
+             let data_plane = self.data_plane.lock().await;
+             if let Some(active) = data_plane.as_ref() {
+-                if active.profile_id == profile_id {
+-                    drop(data_plane);
++                if active.profile_id == profile_id && !standalone {
++                    drop(data_plane);
+                     return Ok(self.status_snapshot().await);
+                 }
+                 return Err(ControlServiceError::AlreadyConnected(active.profile_id));
+@@ -2680,13 +2704,23 @@
+             }
+         }
+ 
+-        #[cfg(target_os = "macos")]
+-        if self
+-            .config
+-            .read()
+-            .await
+-            .pending_identity_replacements
+-            .contains_key(&profile_id)
++        // Explicit prepared standalone input is distinct from the WARP
++        // connection path. Keep the release gate until TUN ownership and
++        // full cleanup are implemented; acquire no Agent or socket resources.
++        #[cfg(target_os = "macos")]
++        if let Some(prepared) = standalone_profile {
++            let _exact_peer = prepared.peer();
++            return Err(ControlServiceError::FeatureUnavailable(
++                "standalone OpenVPN runtime is not ready in this build",
++            ));
++        }
++        #[cfg(target_os = "macos")]
++        if self
++            .config
++            .read()
++            .await
++            .pending_identity_replacements
++            .contains_key(&profile_id)
+         {
+             self.recover_pending_identity_replacements_locked(Some(profile_id))
+                 .await?;
+@@ -7217,9 +7251,43 @@
+ }
+ 
+ #[cfg(test)]
+-mod tests {
+-    #[cfg(target_os = "macos")]
+-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
++mod tests {
++    #[cfg(target_os = "macos")]
++    #[tokio::test]
++    async fn standalone_selection_reaches_release_gate_without_warp_identity() {
++        use usque_core::chain_exit::{ImportSecrets, StandaloneOpenVpnProfile};
++        let directory = tempfile::tempdir().unwrap();
++        let service = ControlService::open_with_vault(
++            ConfigStore::new(directory.path().join("config.json")),
++            Arc::new(MemoryVault::default()),
++        ).unwrap();
++        let id = Uuid::from_u128(42);
++        let imported = ImportSecrets::new(
++            "client\ndev tun\nproto udp\nremote 192.0.2.42 1194\nauth-user-pass\n<ca>\nTEST\n</ca>\n".to_string()
++        );
++        let profile = StandaloneOpenVpnProfile::prepare(&imported, "192.0.2.42:1194".parse().unwrap()).unwrap();
++        let phase = service.state.lock().await.snapshot().phase;
++        let config = service.config_snapshot().await;
++        let generation = service.session_generation.load(Ordering::SeqCst);
++        let cancel = tokio_util::sync::CancellationToken::new();
++        let result = service.connect_selected_with_startup_lock(
++            id, cancel.clone(), false, None, None, Some(&profile),
++        ).await;
++        assert!(matches!(result, Err(ControlServiceError::FeatureUnavailable("standalone OpenVPN runtime is not ready in this build"))));
++        assert_eq!(service.state.lock().await.snapshot().phase, phase);
++        assert!(service.data_plane.lock().await.is_none());
++        assert_eq!(service.config_snapshot().await, config);
++        assert_eq!(service.session_generation.load(Ordering::SeqCst), generation);
++        assert!(service.connect_with_startup_lock(id, cancel.clone(), false, None, None).await.is_err());
++        cancel.cancel();
++        assert!(service.connect_selected_with_startup_lock(
++            id, cancel, false, None, None, Some(&profile),
++        ).await.is_ok());
++        assert!(service.data_plane.lock().await.is_none());
++    }
++
++    #[cfg(target_os = "macos")]
++    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+     async fn failed_loopback_endpoint_replies_on_engine_worker() {
+         let directory = tempfile::tempdir().unwrap();
+         let store = ConfigStore::new(directory.path().join("config.json"));
