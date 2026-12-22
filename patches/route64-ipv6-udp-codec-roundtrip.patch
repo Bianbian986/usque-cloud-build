@@ -1,0 +1,92 @@
+diff --git a/crates/usque-transport/src/chain_udp.rs b/crates/usque-transport/src/chain_udp.rs
+--- a/crates/usque-transport/src/chain_udp.rs
++++ b/crates/usque-transport/src/chain_udp.rs
+@@ -154,6 +154,11 @@
+     }
+ }
+ 
++
++#[cfg(test)]
++#[path = "route64_datagram_boundary.rs"]
++mod front_boundary;
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -196,4 +201,37 @@
+         let other = "[2001:db8::3]:40000".parse().unwrap();
+         assert!(r.receive(&packets[0], b, other).is_none());
+     }
++
++
++    #[test]
++    fn route64_front_ipv6_udp_codec_roundtrip() {
++        let client = "[2001:db8::1]:49152".parse().unwrap();
++        let peer = "[2001:db8::2]:443".parse().unwrap();
++        let wrong_port = "[2001:db8::2]:444".parse().unwrap();
++        let mut packets = Vec::new();
++        let mut front = front_boundary::FrontDatagrams::new(peer, 3, 1400, |to, payload| {
++            packets.extend(fragments(client, to, payload, 1).unwrap());
++            Ok(())
++        }).unwrap();
++        assert!(front.send(wrong_port, 3, b"wrong").is_err());
++        assert!(front.send(peer, 2, b"stale").is_err());
++        let probe = vec![0x33; 1350];
++        front.send(peer, 3, &probe).unwrap();
++        drop(front);
++        assert_eq!(packets.len(), 2);
++        let mut decoder = Reassembler::default();
++        let received = packets.iter().rev()
++            .find_map(|packet| decoder.receive(packet, peer, client)).unwrap();
++        assert_eq!(received.as_ref(), probe.as_slice());
++
++        let front = front_boundary::FrontDatagrams::new(peer, 3, 1400, |_, _| Ok(())).unwrap();
++        let wrong = fragments(wrong_port, client, b"wrong port", 2).unwrap();
++        assert!(decoder.receive(&wrong[0], client, peer).is_none());
++        let expected = vec![0x55; 1320];
++        let reply = fragments(peer, client, &expected, 3).unwrap();
++        let decoded = reply.iter().rev()
++            .find_map(|packet| decoder.receive(packet, client, peer)).unwrap();
++        assert!(front.receive(peer, 2, &decoded).is_err());
++        assert_eq!(front.receive(peer, 3, &decoded).unwrap(), expected.as_slice());
++    }
+ }
+diff --git a/crates/usque-transport/src/route64_datagram_boundary.rs b/crates/usque-transport/src/route64_datagram_boundary.rs
+--- a/crates/usque-transport/src/route64_datagram_boundary.rs
++++ b/crates/usque-transport/src/route64_datagram_boundary.rs
+@@ -3,7 +3,7 @@
+ use std::io;
+ use std::net::SocketAddrV6;
+ 
+-struct FrontDatagrams<T> {
++pub(crate) struct FrontDatagrams<T> {
+     peer: SocketAddrV6,
+     generation: u64,
+     max_payload: usize,
+@@ -11,7 +11,7 @@
+ }
+ 
+ impl<T: FnMut(SocketAddrV6, &[u8]) -> io::Result<()>> FrontDatagrams<T> {
+-    fn new(peer: SocketAddrV6, generation: u64, max_payload: usize, send_inner: T) -> io::Result<Self> {
++    pub(crate) fn new(peer: SocketAddrV6, generation: u64, max_payload: usize, send_inner: T) -> io::Result<Self> {
+         if peer.port() == 0 || peer.ip().is_unspecified() || peer.ip().is_loopback()
+             || peer.ip().is_multicast() || peer.ip().is_unicast_link_local()
+             || peer.ip().to_ipv4_mapped().is_some() || peer.scope_id() != 0
+@@ -32,7 +32,7 @@
+         Ok(())
+     }
+ 
+-    fn send(&mut self, peer: SocketAddrV6, generation: u64, payload: &[u8]) -> io::Result<()> {
++    pub(crate) fn send(&mut self, peer: SocketAddrV6, generation: u64, payload: &[u8]) -> io::Result<()> {
+         self.check(peer, generation, payload.len())?;
+         (self.send_inner)(peer, payload)
+     }
+@@ -39,7 +39,7 @@
+ 
+     // Called only after the inner IP/UDP layer verifies and extracts the
+     // source tuple, not using incoming metadata supplied by an app.
+-    fn receive<'a>(&self, source: SocketAddrV6, generation: u64, payload: &'a [u8]) -> io::Result<&'a [u8]> {
++    pub(crate) fn receive<'a>(&self, source: SocketAddrV6, generation: u64, payload: &'a [u8]) -> io::Result<&'a [u8]> {
+         self.check(source, generation, payload.len())?;
+         Ok(payload)
+     }
