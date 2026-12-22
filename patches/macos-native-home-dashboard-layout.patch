@@ -1,0 +1,222 @@
+diff --git a/apps/usque_gui/lib/screens/home_screen.dart b/apps/usque_gui/lib/screens/home_screen.dart
+--- a/apps/usque_gui/lib/screens/home_screen.dart
++++ b/apps/usque_gui/lib/screens/home_screen.dart
+@@ -112,18 +112,10 @@
+           controller: controller,
+           strings: strings,
+           header: [
++            if (defaultTargetPlatform == TargetPlatform.macOS)
++              _MacHomeToolbar(strings: strings, onOpenDiagnostics: diagnose),
+             notice,
+             errorSlot,
+-            if (defaultTargetPlatform == TargetPlatform.macOS)
+-              Align(
+-                alignment: AlignmentDirectional.centerEnd,
+-                child: TextButton.icon(
+-                  key: const ValueKey('mac-home-diagnostics'),
+-                  onPressed: diagnose,
+-                  icon: const Icon(LucideIcons.activity, size: 16),
+-                  label: Text(strings.get('diag_start')),
+-                ),
+-              ),
+           ],
+           onOpenChainProxy: onOpenChainProxy ?? openChainProxy,
+         ),
+@@ -132,6 +124,45 @@
+   }
+ }
+ 
++/// A compact desktop title and utility action, without crowding the primary
++/// connection control. Wrap keeps long translations and large text usable.
++class _MacHomeToolbar extends StatelessWidget {
++  const _MacHomeToolbar({
++    required this.strings,
++    required this.onOpenDiagnostics,
++  });
++
++  final AppStrings strings;
++  final VoidCallback onOpenDiagnostics;
++
++  @override
++  Widget build(BuildContext context) => Padding(
++    padding: const EdgeInsets.only(bottom: UsqueSpace.xs),
++    child: Wrap(
++      key: const ValueKey('mac-home-toolbar'),
++      alignment: WrapAlignment.spaceBetween,
++      crossAxisAlignment: WrapCrossAlignment.center,
++      spacing: UsqueSpace.s,
++      runSpacing: UsqueSpace.xs,
++      children: [
++        Semantics(
++          header: true,
++          child: Text(
++            strings.get('home'),
++            style: Theme.of(context).textTheme.titleLarge,
++          ),
++        ),
++        TextButton.icon(
++          key: const ValueKey('mac-home-diagnostics'),
++          onPressed: onOpenDiagnostics,
++          icon: const Icon(LucideIcons.activity, size: 16),
++          label: Text(strings.get('diag_start')),
++        ),
++      ],
++    ),
++  );
++}
++
+ /// Shares a small, bounded amount of breathing room across the phone
+ /// sections on tall screens. Large text and short viewports keep the compact
+ /// spacing.
+@@ -192,20 +223,30 @@
+           HomeLocalProxies(controller: controller),
+         ],
+       );
++      final outputsPadding = mac
++          ? const EdgeInsets.fromLTRB(12, 6, 12, 12)
++          : const EdgeInsets.fromLTRB(20, 6, 20, 16);
+-      const outputsPadding = EdgeInsets.fromLTRB(20, 6, 20, 16);
+       final pad = mac ? UsqueSpace.m : _heroPadding;
+       final heroPadding = EdgeInsets.fromLTRB(pad, pad, pad, UsqueSpace.xs);
++      // Keep the graph visible, but don't let idle space inflate it at the
++      // expense of the connection and output controls on compact Mac windows.
++      final trafficExtent = mac && !largeText ? 260.0 : _maxTrafficExtent;
++      final traffic = HomeTrafficCard(
++        controller: controller,
++        chartHeight: mac && !largeText ? 80 : 96,
++      );
+-      final traffic = HomeTrafficCard(controller: controller);
+ 
+       if (width >= _sideBySide && !largeText) {
++        final outputsWidth = mac
++            ? (width >= 960 ? 320.0 : 300.0)
++            : (width >= 960 ? 340.0 : 312.0);
+-        final outputsWidth = width >= 960 ? 340.0 : 312.0;
+         final heroInner = width - spacing - outputsWidth - 2 * pad;
+         final ring = (heroInner - _readoutMin - UsqueSpace.xl).clamp(
++          mac ? 180.0 : 200.0,
++          mac ? 220.0 : 264.0,
+-          200.0,
+-          264.0,
+         );
+         return FillColumn(
++          maxLastExtent: trafficExtent,
+-          maxLastExtent: _maxTrafficExtent,
+           children: [
+             ...header,
+             IntrinsicHeight(
+@@ -235,7 +276,7 @@
+                 ],
+               ),
+             ),
++            SizedBox(height: spacing),
+-            const SizedBox(height: _cardGap),
+             traffic,
+           ],
+         );
+@@ -244,11 +285,14 @@
+       // Stacked: the ring stays beside its readouts while the card is wide
+       // enough, and moves above them otherwise.
+       final heroInner = width - 2 * pad;
++      final ring = heroInner >= (mac ? 460 : 520) && !largeText
++          ? (heroInner - _readoutMin - UsqueSpace.xl).clamp(
++              mac ? 180.0 : 200.0,
++              mac ? 208.0 : 264.0,
++            )
+-      final ring = heroInner >= 520 && !largeText
+-          ? (heroInner - _readoutMin - UsqueSpace.xl).clamp(200.0, 264.0)
+           : null;
+       return FillColumn(
++        maxLastExtent: trafficExtent,
+-        maxLastExtent: _maxTrafficExtent,
+         children: [
+           ...header,
+           Panel(
+@@ -260,9 +304,9 @@
+               footer: details,
+             ),
+           ),
++          SizedBox(height: spacing),
+-          const SizedBox(height: _cardGap),
+           Panel(padding: outputsPadding, child: outputs(fill: false)),
++          SizedBox(height: spacing),
+-          const SizedBox(height: _cardGap),
+           traffic,
+         ],
+       );
+diff --git a/apps/usque_gui/test/native_macos_home_dashboard_test.dart b/apps/usque_gui/test/native_macos_home_dashboard_test.dart
+new file mode 100644
+--- /dev/null
++++ b/apps/usque_gui/test/native_macos_home_dashboard_test.dart
+@@ -0,0 +1,71 @@
++import 'package:flutter/foundation.dart';
++import 'package:flutter/material.dart';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:usque/core/usque_theme.dart';
++import 'package:usque/screens/home_screen.dart';
++import 'package:usque/services/engine_client.dart';
++import 'package:usque/state/app_controller.dart';
++import 'package:usque/widgets/connection_ring.dart';
++import 'package:usque/widgets/home/home_hero.dart';
++import 'package:usque/widgets/home/home_local_proxies.dart';
++import 'package:usque/widgets/home/home_traffic.dart';
++import 'package:usque/widgets/home_desktop_controls.dart';
++
++class _OfflineEngine extends Fake implements EngineClient {}
++
++void main() {
++  for (final locale in [const Locale('en', 'US'), const Locale('zh', 'CN')]) {
++    for (final width in [760.0, 1120.0]) {
++      testWidgets('Mac dashboard ${locale.languageCode} at $width', (tester) async {
++        await tester.binding.setSurfaceSize(Size(width, 900));
++        addTearDown(() => tester.binding.setSurfaceSize(null));
++        final controller = AppController(_OfflineEngine());
++        addTearDown(controller.dispose);
++        controller.noteSystemLocale(locale);
++        var diagnosed = 0;
++
++        await tester.pumpWidget(MaterialApp(
++          theme: UsqueTheme.light(),
++          darkTheme: UsqueTheme.dark(),
++          themeMode: width == 760 ? ThemeMode.light : ThemeMode.dark,
++          home: Scaffold(
++            body: HomeScreen(
++              controller: controller,
++              onOpenDiagnostics: () => diagnosed++,
++            ),
++          ),
++        ));
++
++        final toolbar = find.byKey(const ValueKey('mac-home-toolbar'));
++        final diagnosis = find.byKey(const ValueKey('mac-home-diagnostics'));
++        final hero = find.byType(HomeConnectionHero);
++        final ring = find.byType(ConnectionRing);
++        final controls = find.byType(HomeDesktopControls);
++        final proxies = find.byType(HomeLocalProxies);
++        final traffic = find.byType(HomeTrafficCard);
++        for (final finder in [toolbar, diagnosis, hero, ring, controls, proxies, traffic]) {
++          expect(finder, findsOneWidget);
++        }
++        expect(find.descendant(of: toolbar, matching: find.text(controller.strings.get('home'))), findsOneWidget);
++        expect(diagnosed, 0);
++        expect(diagnosis.hitTestable(), findsOneWidget);
++        expect(tester.widget<ConnectionRing>(ring).size, inInclusiveRange(180.0, 220.0));
++        expect(tester.widget<HomeTrafficCard>(traffic).chartHeight, 80.0);
++        final heroRect = tester.getRect(hero);
++        final controlsRect = tester.getRect(controls);
++        expect(tester.getRect(toolbar).bottom, lessThan(heroRect.top));
++        if (width == 760) {
++          expect(controlsRect.top, greaterThan(heroRect.bottom));
++        } else {
++          expect(controlsRect.left, greaterThan(heroRect.right));
++        }
++        expect(tester.getRect(traffic).top, greaterThan(tester.getRect(proxies).bottom));
++        await tester.tap(diagnosis);
++        await tester.pump();
++        expect(diagnosed, 1);
++        expect(tester.takeException(), isNull);
++        await tester.pumpWidget(const SizedBox.shrink());
++      }, variant: TargetPlatformVariant({TargetPlatform.macOS}));
++    }
++  }
++}
