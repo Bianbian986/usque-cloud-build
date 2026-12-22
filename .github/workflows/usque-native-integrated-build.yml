@@ -7,7 +7,54 @@ on:
       - 'tools/prepare_macos_bundle_namespace.py'
       - 'tools/prepare_macos_agent_namespace.py'
       - 'tools/prepare_macos_user_namespace.py'
+      - 'patches/usque-dns-recovery.patch'
+      - 'patches/macos-repeat-clean-disconnect.patch'
+      - 'patches/macos-openvpn-purpose-deny.patch'
+      - 'patches/macos-openvpn-dial-scope.patch'
+      - 'patches/macos-openvpn-prepare-dispatch.patch'
+      - 'patches/macos-startup-protection.patch'
+      - 'patches/macos-standalone-guard-regression.patch'
+      - 'patches/native-switch-pending-handoff.patch'
+      - 'patches/native-switch-rejected-suspend.patch'
+      - 'patches/native-split-conflicting-aliases.patch'
+      - 'patches/native-split-answer-ttl.patch'
+      - 'patches/native-split-question-family.patch'
+      - 'patches/native-split-l4-route-regression.patch'
+      - 'patches/native-split-route-trace.patch'
+      - 'patches/macos-openvpn-stage-coordinator.patch'
+      - 'patches/macos-openvpn-agent-prepare-bridge.patch'
+      - 'patches/macos-openvpn-authenticated-wire-dispatch.patch'
+      - 'patches/macos-openvpn-wire-positive.patch'
+      - 'patches/macos-openvpn-profile-prepare.patch'
+      - 'patches/openvpn-loopback-udp-interop.patch'
+      - 'patches/openvpn-endpoint-socket.patch'
+      - 'patches/macos-openvpn-import-to-dial.patch'
+      - 'patches/macos-openvpn-import-auth-roundtrip.patch'
+      - 'patches/route64-front-preflight.patch'
+      - 'patches/native-switch-resume-dns-recovery.patch'
+      - 'patches/native-switch-disconnect-retry-e2e.patch'
+      - 'patches/route64-datagram-boundary.patch'
+      - 'patches/route64-ipv6-udp-codec-roundtrip.patch'
+      - 'patches/route64-wireguard-ipv6-datagram-roundtrip.patch'
+      - 'patches/route64-local-outer-udp-roundtrip.patch'
+      - 'patches/route64-masque-path-datagram-seam.patch'
+      - 'patches/route64-wireguard-path-datagram-adapter.patch'
       - 'patches/route64-selected-owned-h3-connect-ip.patch'
+      - 'patches/route64-owned-loopback-coordinator.patch'
+      - 'patches/route64-staged-front-owner.patch'
+      - 'patches/macos-openvpn-staged-socket-authorization.patch'
+      - 'patches/macos-openvpn-engine-import-scope.patch'
+      - 'patches/macos-openvpn-engine-owner-cleanup.patch'
+      - 'patches/native-disable-upstream-update.patch'
+      - 'patches/stale-settings-reconnect.patch'
+      - 'patches/native-switch-report-cancelled-cleanup.patch'
+      - 'patches/macos-native-ui-appearance.patch'
+      - 'patches/macos-native-ui-controls.patch'
+      - 'patches/macos-native-ui-home-diagnostics-test.patch'
+      - 'patches/macos-native-ui-cleanup-status.patch'
+      - 'patches/macos-native-ui-cleanup-diagnostics-action.patch'
+      - 'patches/macos-native-ui-app-proxy-compatibility.patch'
+      - 'patches/macos-native-home-dashboard-layout.patch'
   workflow_dispatch:
 permissions:
   contents: read
@@ -73,6 +120,8 @@ jobs:
           apply_patch route64-masque-path-datagram-seam.patch
           apply_patch route64-wireguard-path-datagram-adapter.patch
           apply_patch route64-selected-owned-h3-connect-ip.patch
+          apply_patch route64-owned-loopback-coordinator.patch
+          apply_patch route64-staged-front-owner.patch
           python3 tools/prepare_macos_agent_namespace.py upstream
           python3 tools/prepare_macos_user_namespace.py upstream
           python3 tools/prepare_macos_bundle_namespace.py upstream
@@ -88,6 +137,7 @@ jobs:
           apply_patch macos-native-ui-cleanup-status.patch
           apply_patch macos-native-ui-cleanup-diagnostics-action.patch
           apply_patch macos-native-ui-app-proxy-compatibility.patch
+          apply_patch macos-native-home-dashboard-layout.patch
           git -C upstream diff --check
       - name: Install pinned build toolchains and fetch locked dependencies
         shell: bash
