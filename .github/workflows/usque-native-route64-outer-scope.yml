@@ -1,0 +1,114 @@
+name: Native edition - scoped Route64 outer grant
+on:
+  push:
+    branches: [dev/usque-native-edition]
+    paths:
+      - '.github/workflows/usque-native-route64-outer-scope.yml'
+      - 'tools/prepare_macos_agent_namespace.py'
+      - 'patches/usque-dns-recovery.patch'
+      - 'patches/macos-repeat-clean-disconnect.patch'
+      - 'patches/macos-openvpn-purpose-deny.patch'
+      - 'patches/macos-openvpn-dial-scope.patch'
+      - 'patches/macos-openvpn-prepare-dispatch.patch'
+      - 'patches/macos-startup-protection.patch'
+      - 'patches/macos-standalone-guard-regression.patch'
+      - 'patches/native-switch-pending-handoff.patch'
+      - 'patches/native-switch-rejected-suspend.patch'
+      - 'patches/macos-openvpn-stage-coordinator.patch'
+      - 'patches/macos-openvpn-agent-prepare-bridge.patch'
+      - 'patches/macos-openvpn-authenticated-wire-dispatch.patch'
+      - 'patches/macos-openvpn-wire-positive.patch'
+      - 'patches/macos-openvpn-profile-prepare.patch'
+      - 'patches/macos-openvpn-staged-socket-authorization.patch'
+      - 'patches/macos-route64-outer-scope.patch'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  scoped-mac:
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      USQUE_DISPOSABLE_MAC: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GeorgeXie2333/usque-app
+          ref: f0358c5638929e7ad76565fcbdf3a38270498bda
+          path: upstream
+          persist-credentials: false
+      - name: Apply pinned standalone and authenticated transport fixtures
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_ACTIONS" = true
+          test "$(uname -m)" = arm64
+          test "$(git rev-parse HEAD)" = f0358c5638929e7ad76565fcbdf3a38270498bda
+          apply_patch() {
+            git apply --check "$GITHUB_WORKSPACE/patches/$1"
+            git apply "$GITHUB_WORKSPACE/patches/$1"
+          }
+          apply_patch usque-dns-recovery.patch
+          apply_patch macos-repeat-clean-disconnect.patch
+          apply_patch macos-openvpn-purpose-deny.patch
+          apply_patch macos-openvpn-dial-scope.patch
+          apply_patch macos-openvpn-prepare-dispatch.patch
+          apply_patch macos-startup-protection.patch
+          apply_patch macos-standalone-guard-regression.patch
+          apply_patch native-switch-pending-handoff.patch
+          apply_patch native-switch-rejected-suspend.patch
+          apply_patch macos-openvpn-stage-coordinator.patch
+          apply_patch macos-openvpn-agent-prepare-bridge.patch
+          apply_patch macos-openvpn-authenticated-wire-dispatch.patch
+          apply_patch macos-openvpn-wire-positive.patch
+          apply_patch macos-openvpn-profile-prepare.patch
+          apply_patch macos-openvpn-staged-socket-authorization.patch
+          apply_patch macos-route64-outer-scope.patch
+          git diff --check
+          python3 "$GITHUB_WORKSPACE/tools/prepare_macos_agent_namespace.py" .
+          rustup toolchain install 1.97.1 --profile minimal
+      - name: Verify exclusive outer grant and compile Engine purpose
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.97.1 check --locked -p usque-engine
+          cargo +1.97.1 test --locked -p usque-agent --lib staged_route64_outer_socket_is_exclusive_and_fenced -- --color never | tee "$RUNNER_TEMP/route64-scope.txt"
+          grep -F 'staged_route64_outer_socket_is_exclusive_and_fenced ... ok' "$RUNNER_TEMP/route64-scope.txt"
+          cargo +1.97.1 test --locked -p usque-agent --features macos-test-tun --lib --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/route64-agent-build.jsonl"
+          cargo +1.97.1 build --locked -p usque-agent --features macos-test-tun --bin usque-agent
+      - name: Real scoped Agent socket and PF revocation
+        working-directory: upstream
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_ACTIONS" = true
+          sudo -n test ! -e '/Library/PrivilegedHelperTools/com.usque.agent'
+          sudo -n test ! -e '/Library/Application Support/Usque/Agent'
+          helper='/Library/PrivilegedHelperTools/com.aetherlink.native.agent'
+          data='/Library/Application Support/AetherLinkNative'
+          sudo -n test ! -e "$helper"
+          sudo -n test ! -e "$data"
+          sudo -n /usr/bin/install -d -o root -g wheel -m 0755 "$helper"
+          sudo -n /usr/bin/install -d -o root -g wheel -m 0755 "$data"
+          sudo -n /usr/bin/install -d -o root -g wheel -m 0700 "$data/Agent"
+          sudo -n /usr/bin/install -o root -g wheel -m 0755 target/debug/usque-agent "$helper/usque-agent"
+          binary=$(jq -ers 'map(select(.reason == "compiler-artifact" and (.target.kind | index("lib")) and (.target.name == "usque_agent" or .target.name == "usque-agent") and .profile.test and .executable != null)) | if length == 1 then .[0].executable else error("expected one Agent test binary") end' "$RUNNER_TEMP/route64-agent-build.jsonl")
+          name=macos::backend::disposable::route64_outer_real_agent_udp_grant_and_revocation
+          if ! python3 tool/macos_tun_deadline.py sudo -n env USQUE_DISPOSABLE_MAC=1 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted "$binary" --ignored --exact "$name" --test-threads=1 --nocapture --color=never 2> "$RUNNER_TEMP/route64-real.stderr" | tee "$RUNNER_TEMP/route64-real.txt"; then
+            cat "$RUNNER_TEMP/route64-real.stderr" >&2
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/route64-real.stderr" >&2
+          grep -Fx "test $name ... ok" "$RUNNER_TEMP/route64-real.txt"
+          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/route64-real.txt"
+          grep -F 'Route64 outer Agent exact UDP grant, bidirectional local packets and revocation verified' "$RUNNER_TEMP/route64-real.stderr"
