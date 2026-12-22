@@ -27,7 +27,7 @@ diff --git a/crates/usque-engine/src/macos_agent.rs b/crates/usque-engine/src/ma
 +    use usque_ipc::agent_v1::MacosAgentRequest;
 +
 +    let import = ImportSecrets::new(String::from(
-+        "client\ndev tun\nproto udp\nremote 192.0.2.42 1194\n<ca>\nTEST\n</ca>\n",
++        "client\ndev tun\nproto udp\nremote 192.0.2.42 1194\nauth-user-pass\n<ca>\nTEST\n</ca>\n",
 +    ));
 +    let peer = "192.0.2.42:1194".parse().unwrap();
 +    let ready = StandaloneOpenVpnProfile::prepare(&import, peer).unwrap();
