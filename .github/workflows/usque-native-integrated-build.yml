@@ -1,0 +1,107 @@
+name: Native edition - integrated Mac build verification
+on:
+  push:
+    branches: [dev/usque-native-edition]
+    paths:
+      - '.github/workflows/usque-native-integrated-build.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  FLUTTER_VERSION: '3.44.7'
+  FLUTTER_COMMIT: 84fc5cbb223bc12f83d65b647ff8a56caf779ffd
+  RUSTUP_TOOLCHAIN: '1.97.1'
+  MACOSX_DEPLOYMENT_TARGET: '13.0'
+jobs:
+  integrated-app:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GeorgeXie2333/usque-app
+          ref: f0358c5638929e7ad76565fcbdf3a38270498bda
+          path: upstream
+          persist-credentials: false
+      - name: Prepare combined reviewed source (not a release)
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          test "$(git -C upstream rev-parse HEAD)" = f0358c5638929e7ad76565fcbdf3a38270498bda
+          apply_patch() {
+            git -C upstream apply --check "$GITHUB_WORKSPACE/patches/$1"
+            git -C upstream apply "$GITHUB_WORKSPACE/patches/$1"
+          }
+          apply_patch usque-dns-recovery.patch
+          apply_patch macos-repeat-clean-disconnect.patch
+          apply_patch macos-openvpn-purpose-deny.patch
+          apply_patch macos-openvpn-dial-scope.patch
+          apply_patch macos-openvpn-prepare-dispatch.patch
+          apply_patch macos-startup-protection.patch
+          apply_patch macos-standalone-guard-regression.patch
+          apply_patch native-switch-pending-handoff.patch
+          apply_patch native-switch-rejected-suspend.patch
+          apply_patch native-split-conflicting-aliases.patch
+          apply_patch native-split-answer-ttl.patch
+          apply_patch native-split-question-family.patch
+          apply_patch native-split-l4-route-regression.patch
+          apply_patch native-split-route-trace.patch
+          apply_patch macos-openvpn-stage-coordinator.patch
+          apply_patch macos-openvpn-agent-prepare-bridge.patch
+          apply_patch macos-openvpn-authenticated-wire-dispatch.patch
+          apply_patch macos-openvpn-wire-positive.patch
+          apply_patch macos-openvpn-profile-prepare.patch
+          apply_patch route64-front-preflight.patch
+          apply_patch native-switch-resume-dns-recovery.patch
+          apply_patch native-switch-disconnect-retry-e2e.patch
+          apply_patch route64-datagram-boundary.patch
+          apply_patch route64-ipv6-udp-codec-roundtrip.patch
+          apply_patch route64-wireguard-ipv6-datagram-roundtrip.patch
+          apply_patch route64-local-outer-udp-roundtrip.patch
+          apply_patch route64-masque-path-datagram-seam.patch
+          apply_patch route64-wireguard-path-datagram-adapter.patch
+          python3 tools/prepare_macos_agent_namespace.py upstream
+          python3 tools/prepare_macos_user_namespace.py upstream
+          python3 tools/prepare_macos_bundle_namespace.py upstream
+          apply_patch macos-openvpn-staged-socket-authorization.patch
+          apply_patch macos-openvpn-engine-import-scope.patch
+          apply_patch macos-openvpn-engine-owner-cleanup.patch
+          apply_patch native-disable-upstream-update.patch
+          apply_patch macos-native-ui-appearance.patch
+          apply_patch macos-native-ui-controls.patch
+          apply_patch macos-native-ui-home-diagnostics-test.patch
+          apply_patch macos-native-ui-cleanup-status.patch
+          apply_patch macos-native-ui-cleanup-diagnostics-action.patch
+          apply_patch macos-native-ui-app-proxy-compatibility.patch
+          git -C upstream diff --check
+      - name: Install pinned build toolchains and fetch locked dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          rustup target add --toolchain "$RUSTUP_TOOLCHAIN" aarch64-apple-darwin
+          sdk="$RUNNER_TEMP/flutter"
+          git init "$sdk"
+          git -C "$sdk" fetch --depth 1 https://github.com/flutter/flutter.git "refs/tags/$FLUTTER_VERSION:refs/tags/$FLUTTER_VERSION"
+          git -C "$sdk" checkout --detach "refs/tags/$FLUTTER_VERSION"
+          test "$(git -C "$sdk" rev-parse HEAD)" = "$FLUTTER_COMMIT"
+          echo "$sdk/bin" >> "$GITHUB_PATH"
+          (cd upstream && cargo fetch --locked --target aarch64-apple-darwin)
+          (cd upstream/apps/usque_gui && "$sdk/bin/flutter" --suppress-analytics pub get --enforce-lockfile)
+      - name: Assemble and inspect real application bundle without installing
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tool/macos_package.py build --arch arm64 --no-dmg --output "$RUNNER_TEMP/native-build"
+          app="$RUNNER_TEMP/native-build/AetherLinkNative.app"
+          python3 "$GITHUB_WORKSPACE/tools/check_macos_app_artifact.py" "$app" --bundle-id org.aetherlink.native
+          /usr/bin/codesign --verify --deep --strict "$app"
+          test -x "$app/Contents/MacOS/usque-engine"
+          test -x "$app/Contents/Helpers/usque-agent"
+          test -x "$app/Contents/Helpers/usque-agent-maintenance"
+          echo "Bundle build and metadata/signature checks only; no installation, launch, network, permissions, notarization or release."
