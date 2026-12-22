@@ -188,6 +188,9 @@ jobs:
           git apply "$native_openvpn_socket_grant"
           cargo +1.97.1 test --locked -p usque-agent --lib staged_openvpn_socket_authorization_is_exclusive_and_fenced -- --color never | tee "$RUNNER_TEMP/native-openvpn-socket-grant.txt"
           grep -F 'staged_openvpn_socket_authorization_is_exclusive_and_fenced ... ok' "$RUNNER_TEMP/native-openvpn-socket-grant.txt"
+          native_openvpn_real_grant="$GITHUB_WORKSPACE/patches/macos-openvpn-real-agent-udp-grant.patch"
+          git apply --check "$native_openvpn_real_grant"
+          git apply "$native_openvpn_real_grant"
           cargo +1.97.1 test --locked -p usque-core --lib standalone_openvpn_prepares_only_the_configured_udp_peer -- --color never | tee "$RUNNER_TEMP/openvpn-profile.txt"
           grep -F 'standalone_openvpn_prepares_only_the_configured_udp_peer ... ok' "$RUNNER_TEMP/openvpn-profile.txt"
           engine_openvpn_scope="$GITHUB_WORKSPACE/patches/macos-openvpn-engine-import-scope.patch"
@@ -271,3 +274,18 @@ jobs:
           assert_original_unmodified
           python3 tool/macos_tun_deadline.py bash tool/macos_tun_engine.sh target/debug/usque-engine target/debug/usque-agent "$(cat "$RUNNER_TEMP/engine-test-path")"
           assert_original_unmodified
+      - name: Real standalone Agent socket grant, local packet roundtrip, and recovery
+        working-directory: upstream
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$USQUE_DISPOSABLE_MAC" = 1
+          cargo +1.97.1 test --locked -p usque-agent --lib --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/standalone-agent-build.jsonl"
+          binary=$(jq -ers 'map(select(.reason == "compiler-artifact" and (.target.kind | index("lib")) and (.target.name == "usque_agent" or .target.name == "usque-agent") and .profile.test and .executable != null)) | if length == 1 then .[0].executable else error("expected one Agent test binary") end' "$RUNNER_TEMP/standalone-agent-build.jsonl")
+          name=macos::backend::disposable::standalone_openvpn_real_agent_udp_grant_and_revocation
+          python3 tool/macos_tun_deadline.py sudo -n env USQUE_DISPOSABLE_MAC=1 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted "$binary" --ignored --exact "$name" --test-threads=1 --nocapture --color=never | tee "$RUNNER_TEMP/standalone-agent-real.txt"
+          grep -Fx "test $name ... ok" "$RUNNER_TEMP/standalone-agent-real.txt"
+          grep -F 'standalone Agent exact UDP grant, bidirectional local packets and revocation verified' "$RUNNER_TEMP/standalone-agent-real.txt"
