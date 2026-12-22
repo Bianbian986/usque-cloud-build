@@ -133,6 +133,11 @@ jobs:
           git apply "$route64_wg_roundtrip"
           cargo +1.97.1 test --locked -p usque-transport --features wireguard --lib route64_ipv6_udp_roundtrip_through_authenticated_wireguard_session -- --color never | tee "$RUNNER_TEMP/route64-wg-result.txt"
           grep -F 'route64_ipv6_udp_roundtrip_through_authenticated_wireguard_session ... ok' "$RUNNER_TEMP/route64-wg-result.txt"
+          route64_local_socket="$GITHUB_WORKSPACE/patches/route64-local-outer-udp-roundtrip.patch"
+          git apply --check "$route64_local_socket"
+          git apply "$route64_local_socket"
+          cargo +1.97.1 test --locked -p usque-transport --features wireguard --lib route64_ipv6_udp_roundtrip_over_local_outer_socket -- --color never | tee "$RUNNER_TEMP/route64-local-socket.txt"
+          grep -F 'route64_ipv6_udp_roundtrip_over_local_outer_socket ... ok' "$RUNNER_TEMP/route64-local-socket.txt"
       - name: Prepare independent helper and user namespaces
         shell: bash
         run: |
