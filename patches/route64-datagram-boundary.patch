@@ -1,0 +1,75 @@
+diff --git a/crates/usque-transport/src/route64_datagram_boundary.rs b/crates/usque-transport/src/route64_datagram_boundary.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/usque-transport/src/route64_datagram_boundary.rs
+@@ -0,0 +1,70 @@
++//! Peer- and generation-scoped datagram seam for an IPv6 front transport.
++//! Does not create a socket, select a physical path, or retry via another peer.
++use std::io;
++use std::net::SocketAddrV6;
++
++struct FrontDatagrams<T> {
++    peer: SocketAddrV6,
++    generation: u64,
++    max_payload: usize,
++    send_inner: T,
++}
++
++impl<T: FnMut(SocketAddrV6, &[u8]) -> io::Result<()>> FrontDatagrams<T> {
++    fn new(peer: SocketAddrV6, generation: u64, max_payload: usize, send_inner: T) -> io::Result<Self> {
++        if peer.port() == 0 || peer.ip().is_unspecified() || peer.ip().is_loopback()
++            || peer.ip().is_multicast() || peer.ip().is_unicast_link_local()
++            || peer.ip().to_ipv4_mapped().is_some() || peer.scope_id() != 0
++            || peer.flowinfo() != 0 || generation == 0 || !(1..=65_527).contains(&max_payload)
++        {
++            return Err(io::ErrorKind::InvalidInput.into());
++        }
++        Ok(Self { peer, generation, max_payload, send_inner })
++    }
++
++    fn check(&self, peer: SocketAddrV6, generation: u64, size: usize) -> io::Result<()> {
++        if (peer, generation) != (self.peer, self.generation) {
++            return Err(io::ErrorKind::PermissionDenied.into());
++        }
++        if size == 0 || size > self.max_payload {
++            return Err(io::ErrorKind::InvalidData.into());
++        }
++        Ok(())
++    }
++
++    fn send(&mut self, peer: SocketAddrV6, generation: u64, payload: &[u8]) -> io::Result<()> {
++        self.check(peer, generation, payload.len())?;
++        (self.send_inner)(peer, payload)
++    }
++
++    // Called only after the inner IP/UDP layer verifies and extracts the
++    // source tuple, not using incoming metadata supplied by an app.
++    fn receive<'a>(&self, source: SocketAddrV6, generation: u64, payload: &'a [u8]) -> io::Result<&'a [u8]> {
++        self.check(source, generation, payload.len())?;
++        Ok(payload)
++    }
++}
++
++#[test]
++fn front_datagrams_exact_peer_stale_path_and_no_fallback() {
++    let peer = "[2001:db8::2]:443".parse().unwrap();
++    let foreign = "[2001:db8::3]:443".parse().unwrap();
++    let wrong_port = "[2001:db8::2]:444".parse().unwrap();
++    let mut calls = Vec::new();
++    let mut path = FrontDatagrams::new(peer, 7, 1232, |destination, payload: &[u8]| {
++        calls.push((destination, payload.to_vec()));
++        if payload == b"outer lost" { return Err(io::ErrorKind::BrokenPipe.into()); }
++        Ok(())
++    }).unwrap();
++    assert_eq!(path.send(foreign, 7, b"x").unwrap_err().kind(), io::ErrorKind::PermissionDenied);
++    assert_eq!(path.send(wrong_port, 7, b"x").unwrap_err().kind(), io::ErrorKind::PermissionDenied);
++    assert_eq!(path.send(peer, 6, b"x").unwrap_err().kind(), io::ErrorKind::PermissionDenied);
++    assert_eq!(path.send(peer, 7, &[0; 1233]).unwrap_err().kind(), io::ErrorKind::InvalidData);
++    path.send(peer, 7, b"probe").unwrap();
++    assert_eq!(path.receive(peer, 7, b"reply").unwrap(), b"reply");
++    assert!(path.receive(foreign, 7, b"reply").is_err());
++    assert!(path.receive(peer, 6, b"reply").is_err());
++    assert_eq!(path.send(peer, 7, b"outer lost").unwrap_err().kind(), io::ErrorKind::BrokenPipe);
++    drop(path);
++    assert_eq!(calls, vec![(peer, b"probe".to_vec()), (peer, b"outer lost".to_vec())]);
++}
