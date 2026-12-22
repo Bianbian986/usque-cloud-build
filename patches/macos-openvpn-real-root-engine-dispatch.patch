@@ -1,0 +1,508 @@
+diff --git a/crates/usque-agent/src/macos/server.rs b/crates/usque-agent/src/macos/server.rs
+--- a/crates/usque-agent/src/macos/server.rs
++++ b/crates/usque-agent/src/macos/server.rs
+@@ -1295,4 +1295,241 @@
+             !validated_pre_proxy_install(&marker, &receipt, || panic!("dangling receipt")).unwrap()
+         );
+     }
++
++    // The production service remains unchanged. This fixture uses a dedicated
++    // hosted-runner socket and the real authenticated-frame dispatcher after
++    // checking the exact spawned ordinary-user process's Darwin audit token.
++    #[cfg(feature = "macos-test-tun")]
++    #[test]
++    #[ignore = "root-owned Agent and ordinary Engine test; disposable hosted macOS only"]
++    fn standalone_openvpn_real_root_agent_engine_dispatch() -> io::Result<()> {
++        use std::net::SocketAddr;
++        use std::os::unix::process::CommandExt;
++        use std::process::{Child, Command};
++        use std::time::Instant;
++
++        require_root()?;
++        let check = |condition, message: &'static str| -> io::Result<()> {
++            if condition { Ok(()) } else { Err(io::Error::other(message)) }
++        };
++        for (name, value) in [
++            ("USQUE_DISPOSABLE_MAC", "1"),
++            ("GITHUB_ACTIONS", "true"),
++            ("RUNNER_ENVIRONMENT", "github-hosted"),
++        ] {
++            check(std::env::var(name).as_deref() == Ok(value), "not an isolated hosted runner")?;
++        }
++        let ordinary_id = |name| -> io::Result<u32> {
++            std::env::var(name).ok().and_then(|s| s.parse().ok()).filter(|id| *id != 0)
++                .ok_or_else(|| io::Error::other("missing ordinary user identity"))
++        };
++        let uid = ordinary_id("SUDO_UID")?;
++        let gid = ordinary_id("SUDO_GID")?;
++        let binary = std::env::var_os("USQUE_REAL_ENGINE_TEST_BINARY")
++            .ok_or_else(|| io::Error::other("missing Engine test executable"))?;
++        let binary = std::path::PathBuf::from(binary);
++        let metadata = fs::symlink_metadata(&binary)?;
++        check(binary.is_absolute() && metadata.is_file() && metadata.uid() == uid
++            && metadata.mode() & 0o111 != 0, "unexpected Engine fixture executable")?;
++        let socket_path = Path::new(super::super::SOCKET_PATH);
++        check(!socket_path.exists(), "existing service socket must not be replaced")?;
++
++        // Initialization is allowed only in the fresh dedicated namespace
++        // prepared by the hosted-runner workflow, not an existing installation.
++        check(!Path::new(super::super::JOURNAL_PATH).exists()
++            && !Path::new(super::super::RESOURCE_PATH).exists(), "existing recovery records")?;
++        initialize_state()?;
++        let _single = super::super::journal::service_lock()?;
++        let mut state = open_state()?;
++        check(state.state().is_none() && state.backend().receipts().is_none(), "unclean baseline")?;
++        let physical = state.backend_mut().preflight()?;
++        let local_ip = physical.paths.iter().find(|p| p.address.is_ipv4())
++            .ok_or_else(|| io::Error::other("no physical IPv4 path"))?.address;
++        let service = Mutex::new(Service {
++            proxy: Some(SystemProxy::open()?),
++            state: Some(state),
++            failure: p::MacosFailure::Unspecified,
++            owner_connection: None,
++            network_generation: 1,
++        });
++        let fence: p::MacosFence = Fence {
++            session: Uuid::new_v4(), configuration: 1, network: 1,
++        }.into();
++        let profile_id = Uuid::new_v4().to_string();
++
++        struct ChildGuard(Child);
++        impl Drop for ChildGuard {
++            fn drop(&mut self) {
++                if !matches!(self.0.try_wait(), Ok(Some(_))) {
++                    let _ = self.0.kill();
++                    let _ = self.0.wait();
++                }
++            }
++        }
++        struct SocketGuard<'a> { path: &'a Path, dev: u64, ino: u64 }
++        impl Drop for SocketGuard<'_> {
++            fn drop(&mut self) {
++                if let Ok(m) = fs::symlink_metadata(self.path)
++                    && m.file_type().is_socket() && m.uid() == 0 && m.dev() == self.dev && m.ino() == self.ino
++                {
++                    let _ = fs::remove_file(self.path);
++                }
++            }
++        }
++        let listener = UnixListener::bind(socket_path)?;
++        let m = fs::symlink_metadata(socket_path)?;
++        let _socket = SocketGuard { path: socket_path, dev: m.dev(), ino: m.ino() };
++        std::os::unix::fs::chown(socket_path, Some(0), Some(gid))?;
++        fs::set_permissions(socket_path, fs::Permissions::from_mode(0o660))?;
++        listener.set_nonblocking(true)?;
++        let mut child = ChildGuard(Command::new(&binary)
++            .args(["--ignored", "--exact", "macos_agent::request_tests::standalone_openvpn_real_root_agent_child",
++                "--test-threads=1", "--nocapture", "--color=never"])
++            .gid(gid).uid(uid)
++            .env("USQUE_REAL_ENGINE_TEST", "1")
++            .env("USQUE_REAL_ENGINE_UID", uid.to_string())
++            .env("USQUE_REAL_ENGINE_IP", local_ip.to_string())
++            .env("USQUE_REAL_ENGINE_SESSION", &fence.session_id)
++            .env("USQUE_REAL_ENGINE_PROFILE", &profile_id)
++            .spawn()?);
++
++        let run = (|| -> io::Result<()> {
++            let deadline = Instant::now() + Duration::from_secs(10);
++            let stream = loop {
++                match listener.accept() {
++                    Ok((stream, _)) => break stream,
++                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
++                        if child.0.try_wait()?.is_some() || Instant::now() >= deadline {
++                            return Err(io::Error::other("Engine fixture did not connect"));
++                        }
++                        thread::sleep(Duration::from_millis(20));
++                    }
++                    Err(e) => return Err(e),
++                }
++            };
++            stream.set_nonblocking(false)?;
++            stream.set_read_timeout(Some(Duration::from_secs(20)))?;
++            stream.set_write_timeout(Some(Duration::from_secs(5)))?;
++            let peer = darwin_fd::peer_identity(&stream)?;
++            check(peer.audit_token[1] == uid && peer.audit_token[3] == uid
++                && peer.audit_token[5] == child.0.id() && peer.audit_token[7] != 0,
++                "unexpected test client audit identity")?;
++            let owner = Owner { uid, pid: peer.audit_token[5], pid_version: peer.audit_token[7] };
++            let connection = Uuid::new_v4();
++            let mut sequence = 0;
++            let mut endpoint: Option<SocketAddr> = None;
++            let mut lease = None;
++            let mut startup_rules = String::new();
++            // Initial Status, Prepare, owned Status, exact descriptor,
++            // ReleaseSocket (after native worker shutdown), Disconnect, clean Status.
++            for step in 0..7 {
++                let frame = darwin_fd::receive_frame(&stream, peer)?;
++                check(frame.descriptor.is_none() && darwin_fd::peer_identity(&stream)? == peer,
++                    "invalid test frame identity/descriptor")?;
++                let request: p::AgentRequest = decode_frame(bytes::Bytes::from(frame.bytes.clone()))
++                    .map_err(io::Error::other)?;
++                let Some(agent_request::Payload::Macos(body)) = request.payload else {
++                    return Err(denied());
++                };
++                match (step, body.operation.ok_or_else(denied)?) {
++                    (0 | 2 | 6, Op::Status(_)) => {}
++                    (1, Op::PrepareStandaloneOpenVpn(value)) => {
++                        let remote = value.udp_endpoint.parse::<SocketAddr>().map_err(io::Error::other)?;
++                        check(value.fence.as_ref() == Some(&fence) && value.profile_id == profile_id
++                            && remote.ip() == local_ip && remote.port() != 0, "outside local fixture scope")?;
++                        endpoint = Some(remote);
++                    }
++                    (3, Op::CreateSocket(value)) => {
++                        check(value.fence.as_ref() == Some(&fence)
++                            && value.remote_endpoint.parse::<SocketAddr>().ok() == endpoint
++                            && value.protocol == 17 && value.purpose == p::MacosSocketPurpose::OpenVpnEndpoint as i32,
++                            "unexpected descriptor authorization request")?;
++                    }
++                    (4, Op::ReleaseSocket(value)) => {
++                        check(value.fence.as_ref() == Some(&fence) && Some(value.lease_id) == lease,
++                            "wrong release identity")?;
++                    }
++                    (5, Op::Disconnect(value)) => check(value == fence, "wrong disconnect fence")?,
++                    _ => return Err(io::Error::other("unexpected standalone Engine request order")),
++                }
++                // Exercise the actual request validation, service dispatch,
++                // transaction ownership, native socket factory and descriptor reply.
++                let (response, descriptor) = dispatch_authenticated_frame(
++                    frame.bytes, &mut sequence, false, owner, connection, &service,
++                )?;
++                let Some(agent_response::Payload::Macos(reply)) = response.payload.as_ref() else {
++                    return Err(denied());
++                };
++                check(reply.failure == 0, "Agent rejected standalone Engine operation")?;
++                {
++                    let mut service = service.lock().map_err(|_| denied())?;
++                    let state = service.state.as_mut().ok_or_else(denied)?;
++                    match (step, reply.payload.as_ref()) {
++                        (0 | 6, Some(Reply::Status(status))) => {
++                            check(status.phase == p::AgentPhase::Clean as i32 && status.fence.is_none()
++                                && !status.recovery_pending && !status.system_proxy_active
++                                && !status.system_proxy_recovery_pending && !status.protection_retained
++                                && state.state().is_none() && state.backend().receipts().is_none(),
++                                "Agent did not report genuinely clean state")?;
++                        }
++                        (1, Some(Reply::Empty(_))) => {
++                            let receipt = state.backend().receipts().ok_or_else(denied)?;
++                            check(receipt.control_api_candidates.is_empty() && receipt.interface.is_none(),
++                                "unexpected WARP plan or tunnel resource")?;
++                            startup_rules = receipt.pf.as_ref().ok_or_else(denied)?.intended_rules.clone();
++                            state.backend_mut().verify_protection()?;
++                        }
++                        (2, Some(Reply::Status(status))) => {
++                            check(status.fence.as_ref() == Some(&fence) && status.caller_owns_transaction
++                                && status.phase == p::AgentPhase::Preparing as i32, "ownership not confirmed")?;
++                        }
++                        (3, Some(Reply::Descriptor(info))) => {
++                            check(descriptor.is_some() && info.fence.as_ref() == Some(&fence)
++                                && info.remote_endpoint.parse::<SocketAddr>().ok() == endpoint
++                                && info.lease_id != 0 && info.protocol == 17, "wrong real Agent descriptor reply")?;
++                            lease = Some(info.lease_id);
++                            let rules = &state.backend().receipts().and_then(|r| r.pf.as_ref())
++                                .ok_or_else(denied)?.intended_rules;
++                            check(*rules != startup_rules, "descriptor did not add a PF permit")?;
++                            state.backend_mut().verify_protection()?;
++                        }
++                        (4, Some(Reply::Empty(_))) => {
++                            let rules = &state.backend().receipts().and_then(|r| r.pf.as_ref())
++                                .ok_or_else(denied)?.intended_rules;
++                            check(*rules == startup_rules, "released UDP permit survived")?;
++                            state.backend_mut().verify_protection()?;
++                        }
++                        (5, Some(Reply::Empty(_))) =>
++                            check(state.state().is_none() && state.backend().receipts().is_none(),
++                                "disconnect did not clear transaction")?,
++                        _ => return Err(io::Error::other("unexpected Agent response")),
++                    }
++                }
++                darwin_fd::send_frame(&stream, &encode_frame(&response).map_err(io::Error::other)?,
++                    descriptor.as_ref())?;
++            }
++            let deadline = Instant::now() + Duration::from_secs(10);
++            loop {
++                if let Some(status) = child.0.try_wait()? {
++                    check(status.success(), "Engine authenticated transport test failed")?;
++                    break;
++                }
++                check(Instant::now() < deadline, "Engine fixture did not exit after disconnect")?;
++                thread::sleep(Duration::from_millis(20));
++            }
++            Ok(())
++        })();
++        drop(child);
++        let mut service = service.into_inner().map_err(|_| denied())?;
++        let state = service.state.as_mut().ok_or_else(denied)?;
++        if let Err(error) = run {
++            state.recover_as_administrator().map_err(|recover| io::Error::other(format!(
++                "Engine fixture failed: {error}; administrator recovery incomplete: {recover}"
++            )))?;
++            return Err(error);
++        }
++        check(state.backend_mut().preflight()? == physical, "network snapshot differs after disconnect")?;
++        eprintln!("root Agent actual dispatcher and Engine authenticated packet closure verified");
++        Ok(())
++    }
+ }
+diff --git a/crates/usque-engine/src/macos_agent/request_tests.rs b/crates/usque-engine/src/macos_agent/request_tests.rs
+--- a/crates/usque-engine/src/macos_agent/request_tests.rs
++++ b/crates/usque-engine/src/macos_agent/request_tests.rs
+@@ -715,4 +715,136 @@
+     assert!(clean(&client.status().await.unwrap()));
+     client.abandon();
+     server.join().unwrap();
+ }
++
++#[tokio::test]
++#[ignore = "spawned only by root-owned hosted Mac Agent dispatcher fixture"]
++async fn standalone_openvpn_real_root_agent_child() {
++    use std::net::SocketAddr;
++    use usque_core::chain_exit::{ImportSecrets, StandaloneOpenVpnProfile};
++    use usque_openvpn::{Event, interop_tests::UdpFixture};
++    use tokio::time::timeout;
++    use tokio_util::sync::CancellationToken;
++
++    for (name, value) in [
++        ("USQUE_REAL_ENGINE_TEST", "1"),
++        ("USQUE_DISPOSABLE_MAC", "1"),
++        ("GITHUB_ACTIONS", "true"),
++        ("RUNNER_ENVIRONMENT", "github-hosted"),
++    ] {
++        assert_eq!(std::env::var(name).as_deref(), Ok(value));
++    }
++    let uid: u32 = std::env::var("USQUE_REAL_ENGINE_UID").unwrap().parse().unwrap();
++    assert_ne!(uid, 0);
++    assert_eq!(unsafe { libc::geteuid() }, uid);
++    let local_ip: std::net::Ipv4Addr = std::env::var("USQUE_REAL_ENGINE_IP").unwrap().parse().unwrap();
++    let peer = tokio::net::UdpSocket::bind((local_ip, 0)).await.unwrap();
++    let endpoint = peer.local_addr().unwrap();
++    const CA: &str = include_str!("../../../usque-openvpn/tests/fixtures/ca.crt");
++    const CERT: &str = include_str!("../../../usque-openvpn/tests/fixtures/client.crt");
++    const KEY: &str = include_str!("../../../usque-openvpn/tests/fixtures/client.key");
++    let raw = format!(
++        "client\ndev tun\nproto udp\nremote {} {}\ncipher AES-128-CBC\ndata-ciphers AES-128-CBC\nauth SHA1\ntls-version-min 1.2\nremote-cert-tls server\n<ca>\n{CA}</ca>\n<cert>\n{CERT}</cert>\n<key>\n{KEY}</key>\n",
++        endpoint.ip(), endpoint.port(),
++    );
++    let profile = StandaloneOpenVpnProfile::prepare(&ImportSecrets::new(raw), endpoint).unwrap();
++    let profile_id = Uuid::parse_str(&std::env::var("USQUE_REAL_ENGINE_PROFILE").unwrap()).unwrap();
++    // Use the actual Engine's socket checks and Darwin connection, not local_pair
++    // or a simulated descriptor reply.
++    let client = MacAgentClient::connect().await.unwrap();
++    let before = client.status().await.unwrap();
++    assert!(clean(&before) && before.preflight_passed);
++    let network = before.physical_network.unwrap();
++    let fence = p::MacosFence {
++        session_id: std::env::var("USQUE_REAL_ENGINE_SESSION").unwrap(),
++        configuration: 1,
++        network: network.generation,
++    };
++    let protector = crate::macos_socket::MacSocketProtector::new(
++        client.clone(), fence.clone(), &network, vec![], None,
++    ).unwrap();
++    client.empty(standalone_openvpn_prepare_operation(fence.clone(), profile_id, &profile))
++        .await.unwrap();
++    let prepared = client.status().await.unwrap();
++    assert_eq!(prepared.fence.as_ref(), Some(&fence));
++    assert!(prepared.caller_owns_transaction);
++    assert_eq!(prepared.phase, p::AgentPhase::Preparing as i32);
++    assert!(protector.prepare_standalone_openvpn_udp(&profile, fence.network - 1)
++        .await.is_err());
++    let released = protector.observe_next_standalone_release();
++    let io = protector.prepare_standalone_openvpn_udp(&profile, fence.network).await.unwrap();
++    let mut session = io.start_imported_session(profile).unwrap();
++    let (transport, mut ip) = session.split_packet_outputs().unwrap();
++    let generation = timeout(Duration::from_secs(5), async {
++        loop {
++            match session.next_event().await.unwrap() {
++                Event::Dial { generation } => break generation,
++                Event::State { error: true, name, .. } => panic!("OpenVPN: {name}"),
++                Event::Stopped => panic!("stopped before dial"),
++                _ => {}
++            }
++        }
++    }).await.unwrap();
++    let stop = CancellationToken::new();
++    let task = tokio::spawn(io.drive(session.input(), transport, generation, stop.clone()));
++    let fixture = UdpFixture::new();
++    let expected = UdpFixture::ip_packet(0);
++    let mut wire = [0; 2048];
++    let mut configured = false;
++    let mut connected = false;
++    let mut submitted = false;
++    let mut caller: Option<SocketAddr> = None;
++    timeout(Duration::from_secs(10), async {
++        loop {
++            while let len @ 1.. = fixture.pop(&mut wire) {
++                assert_eq!(peer.send_to(&wire[..len], caller.expect("reply before any request")).await.unwrap(), len);
++            }
++            if configured && connected && !submitted {
++                session.input().send_ip(generation, &expected).await.unwrap();
++                submitted = true;
++            }
++            tokio::select! {
++                frame = peer.recv_from(&mut wire) => {
++                    let (n, source) = frame.unwrap();
++                    assert_eq!(source.ip(), endpoint.ip());
++                    assert_eq!(*caller.get_or_insert(source), source);
++                    fixture.receive(&wire[..n]);
++                }
++                event = session.next_event() => match event.unwrap() {
++                    Event::Network { .. } => configured = true,
++                    Event::State { name, error, fatal, .. } => {
++                        assert!(!error && !fatal, "OpenVPN: {name}");
++                        connected |= name == "CONNECTED";
++                    }
++                    Event::Stopped => panic!("stopped before authenticated transfer"),
++                    _ => {}
++                },
++                output = ip.next_event() => match output.unwrap() {
++                    Event::IpPacket { packet, .. } => {
++                        assert!(submitted);
++                        assert_eq!(packet.as_ref(), expected.as_slice());
++                        break;
++                    }
++                    Event::Stopped => panic!("stopped before returned IP packet"),
++                    _ => {}
++                }
++            }
++        }
++    }).await.unwrap();
++    assert_eq!(fixture.received_ip_packets(), 1);
++    stop.cancel();
++    timeout(Duration::from_secs(2), task).await.unwrap().unwrap().unwrap();
++    timeout(Duration::from_secs(5), async {
++        loop {
++            if matches!(session.next_event().await.unwrap(), Event::Stopped) { break; }
++        }
++    }).await.unwrap();
++    session.shutdown().await.unwrap();
++    // Observe the actual asynchronous Drop lease RPC result; never manually
++    // release a descriptor or fake the Agent's acknowledgement.
++    timeout(Duration::from_secs(5), released).await.unwrap().unwrap().unwrap();
++    client.empty(Operation::Disconnect(fence)).await.unwrap();
++    assert!(clean(&client.status().await.unwrap()));
++    client.abandon();
++    eprintln!("ordinary Engine verified authenticated OpenVPN IP roundtrip and real Agent cleanup");
++}
+diff --git a/crates/usque-engine/src/macos_socket.rs b/crates/usque-engine/src/macos_socket.rs
+--- a/crates/usque-engine/src/macos_socket.rs
++++ b/crates/usque-engine/src/macos_socket.rs
+@@ -22,25 +22,37 @@
+     dns: Vec<SocketAddr>,
+     control: Vec<SocketAddr>,
+-    hostname_policy_host: Option<String>,
+-}
+-struct Lease {
+-    agent: MacAgentClient,
+-    fence: p::MacosFence,
+-    id: u64,
+-    runtime: tokio::runtime::Handle,
+-}
+-impl Drop for Lease {
+-    fn drop(&mut self) {
+-        let (agent, fence, id) = (self.agent.clone(), self.fence.clone(), self.id);
+-        self.runtime.spawn(async move {
+-            let _ = agent
+-                .empty(Operation::ReleaseSocket(p::MacosReleaseSocket {
+-                    fence: Some(fence),
+-                    lease_id: id,
+-                }))
+-                .await;
+-        });
+-    }
+-}
++    hostname_policy_host: Option<String>,
++    #[cfg(test)]
++    standalone_release_observer: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<io::Result<()>>>>,
++}
++struct Lease {
++    agent: MacAgentClient,
++    fence: p::MacosFence,
++    id: u64,
++    runtime: tokio::runtime::Handle,
++    #[cfg(test)]
++    completion: Option<tokio::sync::oneshot::Sender<io::Result<()>>>,
++}
++impl Drop for Lease {
++    fn drop(&mut self) {
++        let (agent, fence, id) = (self.agent.clone(), self.fence.clone(), self.id);
++        #[cfg(test)]
++        let completion = self.completion.take();
++        self.runtime.spawn(async move {
++            let result = agent
++                .empty(Operation::ReleaseSocket(p::MacosReleaseSocket {
++                    fence: Some(fence),
++                    lease_id: id,
++                }))
++                .await;
++            #[cfg(test)]
++            if let Some(completion) = completion {
++                let _ = completion.send(result);
++            }
++            #[cfg(not(test))]
++            let _ = result;
++        });
++    }
++}
+ impl MacSocketProtector {
+     pub fn invalidate(&self) {
+@@ -80,10 +92,22 @@
+             dns,
+             control,
+-            hostname_policy_host: hostname_policy_host
+-                .as_deref()
+-                .and_then(usque_core::endpoint_subscriptions::canonical_public_domain),
+-        }))
+-    }
+-    pub fn probe_protector(
++            hostname_policy_host: hostname_policy_host
++                .as_deref()
++                .and_then(usque_core::endpoint_subscriptions::canonical_public_domain),
++            #[cfg(test)]
++            standalone_release_observer: std::sync::Mutex::new(None),
++        }))
++    }
++    /// A test can await the actual lease RPC completion; no production
++    /// scheduling, socket ownership or release behavior is changed.
++    #[cfg(test)]
++    pub(super) fn observe_next_standalone_release(&self) -> tokio::sync::oneshot::Receiver<io::Result<()>> {
++        let (send, receive) = tokio::sync::oneshot::channel();
++        let mut slot = self.standalone_release_observer.lock().unwrap();
++        assert!(slot.is_none());
++        *slot = Some(send);
++        receive
++    }
++    pub fn probe_protector(
+         self: &Arc<Self>,
+         dns_hostname: Option<String>,
+@@ -173,7 +197,13 @@
+             return Err(STALE_GENERATION_REASON.into());
+         }
+-        let agent = self.agent.clone();
+-        let fence = self.fence.clone();
+-        // Cancelling a candidate cannot cancel a request already sent to the Agent.
++        let agent = self.agent.clone();
++        let fence = self.fence.clone();
++        #[cfg(test)]
++        let completion = if purpose == p::MacosSocketPurpose::OpenVpnEndpoint {
++            self.standalone_release_observer.lock().map_err(|_| "release observer poisoned")?.take()
++        } else {
++            None
++        };
++        // Cancelling a candidate cannot cancel a request already sent to the Agent.
+         // Keep receiving its reply and own the lease before returning it to the caller.
+         let (info, fd, lease) = tokio::spawn(async move {
+@@ -191,8 +221,10 @@
+                 agent,
+                 fence,
+-                id: info.lease_id,
+-                runtime: tokio::runtime::Handle::current(),
+-            };
+-            Ok::<_, String>((info, fd, lease))
++                id: info.lease_id,
++                runtime: tokio::runtime::Handle::current(),
++                #[cfg(test)]
++                completion,
++            };
++            Ok::<_, String>((info, fd, lease))
+         })
+         .await
