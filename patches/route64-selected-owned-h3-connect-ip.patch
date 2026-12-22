@@ -1,0 +1,497 @@
+diff --git a/crates/usque-transport/src/h3.rs b/crates/usque-transport/src/h3.rs
+--- a/crates/usque-transport/src/h3.rs
++++ b/crates/usque-transport/src/h3.rs
+@@ -43,7 +43,8 @@
+ use crate::network_quality::{H3MetricsSample, MigrationReasonCode, NetworkQualityTelemetry};
+ use crate::packet_batch::{MAX_PACKET_BATCH_PACKETS, PacketBatch, PacketBatchResult};
+ use crate::path_socket::{
+-    PathId, PathReceiveEvent, PathSocket, PathSocketRole, PathSocketSet, PathSocketSetError,
++    PathBinding, PathDatagramIo, PathId, PathReceiveEvent, PathSocket, PathSocketRole, PathSocketSet,
++    PathSocketSetError,
+ };
+ use crate::pmtu::{
+     INITIAL_SAFE_UDP_PAYLOAD, PMTUD_MAX_PROBES, PmtuController, PmtuLossSample, PmtuObservation,
+@@ -324,7 +325,97 @@
+     egress_lease: DirectEgressLease,
+ }
+ 
+-async fn prepare_initial_udp_socket(
++// An already prepared alternate path owns its datagram transport and the
++// exact generation lease. There is deliberately no physical retry path.
++pub(crate) struct OwnedH3Path {
++    io: Box<dyn PathDatagramIo>,
++    peer: SocketAddr,
++    lease: DirectEgressLease,
++    generation: u64,
++}
++
++impl OwnedH3Path {
++    pub(crate) fn new(
++        io: Box<dyn PathDatagramIo>,
++        peer: SocketAddr,
++        lease: DirectEgressLease,
++        generation: u64,
++    ) -> Result<Self, TransportError> {
++        let local = io.local_addr();
++        if io.exact_peer_addr() != Some(peer)
++            || lease.generation() != Some(generation)
++            || local.port() == 0
++            || peer.port() == 0
++            || local.is_ipv4() != peer.is_ipv4()
++            || local == peer
++        {
++            // Drop selected transport before dropping its authorization.
++            drop(io);
++            drop(lease);
++            return Err(TransportError::Io(std::io::ErrorKind::InvalidInput.into()));
++        }
++        Ok(Self { io, peer, lease, generation })
++    }
++
++    fn into_active_socket(self) -> std::io::Result<PathSocket> {
++        let binding = PathBinding {
++            path_id: PathId::new(0),
++            local_addr: self.io.local_addr(),
++            peer_addr: self.peer,
++            network_generation: self.generation,
++        };
++        PathSocket::spawn_bound_io(
++            binding, PathSocketRole::Active, self.io, self.lease,
++        )
++    }
++}
++
++// No generation reporting or physical socket preparation is available to
++// the H3 actor for an explicitly selected path, including migration.
++struct SelectedPathProtector;
++
++#[async_trait::async_trait]
++impl SocketProtector for SelectedPathProtector {
++    fn protect(&self, _: crate::socket::SocketHandle) -> Result<(), String> {
++        Err("selected H3 path does not allow physical sockets".into())
++    }
++
++    fn requires_owned_sockets(&self) -> bool { true }
++
++    async fn prepare_udp(
++        &self, _: SocketAddr, _: crate::socket::PhysicalSocketPurpose, _: u64,
++    ) -> Result<(std::net::UdpSocket, DirectEgressLease), String> {
++        Err("selected H3 path does not allow physical UDP".into())
++    }
++
++    async fn prepare_tcp(
++        &self, _: SocketAddr, _: crate::socket::PhysicalSocketPurpose, _: u64,
++    ) -> Result<(crate::socket::PreparedTcpSocket, DirectEgressLease), String> {
++        Err("selected H3 path does not allow physical TCP".into())
++    }
++}
++
++/// Start one CONNECT-IP session exclusively on an already-owned datagram path.
++/// The caller is responsible for bringing up and retaining the authorized
++/// transport and its lifecycle, before supplying it here. Errors are returned
++/// directly: no HTTP/2 downgrade, endpoint race, physical retry or migration.
++#[allow(dead_code, reason = "consumed by the future owned front-path session coordinator")]
++pub(crate) async fn connect_h3_over_owned_path(
++    path: OwnedH3Path,
++    sni: &str,
++    identity: &MasqueTlsIdentity,
++    settings: H3ConnectSettings,
++    attempt: Option<&ConnectionAttemptTelemetry>,
++    cancellation: CancellationToken,
++) -> Result<H3Tunnel, TransportError> {
++    let endpoint = path.peer;
++    connect_h3_application(
++        endpoint, sni, identity, settings, Arc::new(SelectedPathProtector), attempt,
++        None, Some(path), cancellation,
++    ).await
++}
++
++async fn prepare_initial_udp_socket(
+     target: SocketAddr,
+     protector: &dyn SocketProtector,
+ ) -> Result<PreparedPathSocket, SocketPrepareError> {
+@@ -488,16 +579,17 @@
+         identity,
+         settings,
+         protector,
+-        attempt,
+-        None,
+-        cancellation,
+-    )
+-    .await
+-}
+-
+-#[expect(
+-    clippy::too_many_arguments,
+-    reason = "L4 candidates
++        attempt,
++        None,
++        None,
++        cancellation,
++    )
++    .await
++}
++
++#[expect(
++    clippy::too_many_arguments,
++    reason = "L4 candidates
+ )]
+ pub(crate) async fn connect_l4_h3_with_cancellation(
+     endpoint: SocketAddr,
+@@ -519,8 +611,9 @@
+         settings,
+         protector,
+         attempt,
+-        Some(actor),
+-        cancellation,
++        Some(actor),
++        None,
++        cancellation,
+     )
+     .await
+ }
+@@ -536,21 +629,40 @@
+     settings: H3ConnectSettings,
+     protector: Arc<dyn SocketProtector>,
+     attempt: Option<&ConnectionAttemptTelemetry>,
+-    l4: Option<crate::l4::L4Actor>,
+-    cancellation: CancellationToken,
+-) -> Result<H3Tunnel, TransportError> {
++    l4: Option<crate::l4::L4Actor>,
++    owned_path: Option<OwnedH3Path>,
++    cancellation: CancellationToken,
++) -> Result<H3Tunnel, TransportError> {
+     let H3ConnectSettings {
+         inner_mtu: profile_inner_mtu,
+         congestion_control,
+     } = settings;
+-    let prepared = tokio::select! {
+-        biased;
+-        _ = cancellation.cancelled() => return Err(TransportError::TunnelClosed),
+-        result = prepare_initial_udp_socket(endpoint, protector.as_ref()) => result.map_err(SocketPrepareError::into_transport_error)?,
+-    };
+-    let local_address = prepared.local_addr;
+-    let initial_generation = prepared.network_generation;
+-    let migration_generation = protector.network_generation().map(|_| initial_generation);
++    if cancellation.is_cancelled() {
++        return Err(TransportError::TunnelClosed);
++    }
++    let selected = owned_path.is_some();
++    if selected && (l4.is_some() || owned_path.as_ref().is_some_and(|path| path.peer != endpoint)) {
++        return Err(TransportError::Io(std::io::ErrorKind::InvalidInput.into()));
++    }
++    let prepared = if selected {
++        None
++    } else {
++        Some(tokio::select! {
++            biased;
++            _ = cancellation.cancelled() => return Err(TransportError::TunnelClosed),
++            result = prepare_initial_udp_socket(endpoint, protector.as_ref()) => result.map_err(SocketPrepareError::into_transport_error)?,
++        })
++    };
++    let (local_address, initial_generation) = match (&owned_path, &prepared) {
++        (Some(path), None) => (path.io.local_addr(), path.generation),
++        (None, Some(path)) => (path.local_addr, path.network_generation),
++        _ => unreachable!("a connection owns exactly one initial path"),
++    };
++    let migration_generation = if selected {
++        None
++    } else {
++        protector.network_generation().map(|_| initial_generation)
++    };
+     if let Some(attempt) = attempt {
+         attempt.record(
+             ConnectionEventType::SocketConnected,
+@@ -567,8 +679,11 @@
+         // created, including callers that do not go through L4Runtime.
+         quality.use_stream_data_plane();
+     }
+-    let features = quality.features();
+-    let (mut quic_config, pin_state) =
++    let mut features = quality.features();
++    if selected {
++        features.quic_migration = false;
++    }
++    let (mut quic_config, pin_state) =
+         quic_config_with_features(identity, family_ceiling, features, congestion_control)?;
+     if let Some(actor) = &l4 {
+         crate::l4::Limits::platform().configure_connections(&mut quic_config, actor.connections);
+@@ -577,7 +692,7 @@
+     if let Some(actor) = &l4 {
+         actor
+             .test_options
+-            .apply(&mut quic_config, &prepared.socket)
++            .apply(&mut quic_config, &prepared.as_ref().expect("L4 uses physical setup").socket)
+             .map_err(TransportError::Io)?;
+     }
+     let mut source_connection_id = [0u8; CONNECTION_ID_LENGTH];
+@@ -619,17 +734,21 @@
+     let (control_tx, control_rx) = watch::channel(PeerNetworkState::default());
+     let (startup_tx, startup_rx) = oneshot::channel();
+     let (budget_tx, packet_budget) = watch::channel(None);
+-    let active_path = PathSocket::spawn(
+-        PathId::new(0),
+-        prepared.local_addr,
+-        prepared.peer_addr,
+-        prepared.network_generation,
+-        PathSocketRole::Active,
+-        prepared.socket,
+-        prepared.egress_lease,
+-        quality.clone(),
+-        UdpReceivePool::default(),
+-    )?;
++    let active_path = match (owned_path, prepared) {
++        (Some(path), None) => path.into_active_socket()?,
++        (None, Some(prepared)) => PathSocket::spawn(
++            PathId::new(0),
++            prepared.local_addr,
++            prepared.peer_addr,
++            prepared.network_generation,
++            PathSocketRole::Active,
++            prepared.socket,
++            prepared.egress_lease,
++            quality.clone(),
++            UdpReceivePool::default(),
++        )?,
++        _ => unreachable!("a connection owns exactly one initial path"),
++    };
+     let path_sockets = PathSocketSet::with_active(active_path)
+         .map_err(|error| TransportError::Http3(error.to_string()))?;
+     let actor_cancellation = cancellation.child_token();
+diff --git a/crates/usque-transport/src/path_socket.rs b/crates/usque-transport/src/path_socket.rs
+--- a/crates/usque-transport/src/path_socket.rs
++++ b/crates/usque-transport/src/path_socket.rs
+@@ -64,7 +64,9 @@
+ // Implementations must own their I/O; sending errors are never a path switch.
+ #[async_trait::async_trait]
+ pub(crate) trait PathDatagramIo: std::fmt::Debug + Send + Sync {
+-    fn local_addr(&self) -> SocketAddr;
++    fn local_addr(&self) -> SocketAddr;
++    // A selected logical path must describe its immutable remote identity.
++    fn exact_peer_addr(&self) -> Option<SocketAddr> { None }
+     fn socket_buffer_sizes(&self) -> (Option<u64>, Option<u64>);
+     fn receive_source(&self) -> Option<crate::udp_io::receive_observation::ReceiveSource>;
+     fn receive_pool(&self) -> UdpReceivePool;
+@@ -161,9 +163,9 @@
+         )
+     }
+ 
+-    // Deliberately private. Alternative transports are not enabled by this
+-    // refactor and must obtain their own exact-peer authorization before use.
+-    fn spawn_bound_io(
++    // Callers supplying logical I/O must already own authorization for its
++    // exact remote identity; this does not obtain a new physical lease.
++    pub(crate) fn spawn_bound_io(
+         binding: PathBinding,
+         role: PathSocketRole,
+         io: Box<dyn PathDatagramIo>,
+diff --git a/crates/usque-transport/src/udp_io/route64_path.rs b/crates/usque-transport/src/udp_io/route64_path.rs
+--- a/crates/usque-transport/src/udp_io/route64_path.rs
++++ b/crates/usque-transport/src/udp_io/route64_path.rs
+@@ -58,7 +58,8 @@
+ }
+ #[async_trait::async_trait]
+ impl PathDatagramIo for WireGuardPathIo {
+-    fn local_addr(&self) -> SocketAddr { self.local.into() }
++    fn local_addr(&self) -> SocketAddr { self.local.into() }
++    fn exact_peer_addr(&self) -> Option<SocketAddr> { Some(self.peer.into()) }
+     fn socket_buffer_sizes(&self) -> (Option<u64>, Option<u64>) { (None, None) }
+     fn receive_source(&self) -> Option<receive_observation::ReceiveSource> { None }
+     fn receive_pool(&self) -> UdpReceivePool { self.pool.clone() }
+diff --git a/crates/usque-transport/src/wireguard/tests.rs b/crates/usque-transport/src/wireguard/tests.rs
+--- a/crates/usque-transport/src/wireguard/tests.rs
++++ b/crates/usque-transport/src/wireguard/tests.rs
+@@ -744,3 +744,193 @@
+     session.shutdown().await.unwrap();
+     assert!(input.push(2, GENERATION, &[]).await.is_err());
+ }
++
++#[tokio::test]
++async fn route64_selected_path_runs_pinned_h3_connect_ip_roundtrip() {
++    use crate::chain_udp::{Reassembler, fragments};
++    use crate::h2::MasqueTlsIdentity;
++    use crate::h3::{H3ConnectSettings, H3MigrationResult, OwnedH3Path, connect_h3_over_owned_path};
++    use crate::h3_buffer::H3BufferFactory;
++    use crate::network_quality::{MigrationReasonCode, NetworkQualityTelemetry};
++    use crate::socket::DirectEgressLease;
++    use crate::udp_io::{UdpReceivePool, route64_path::WireGuardPathIo};
++    use std::net::SocketAddrV6;
++    use usque_core::MasqueKeyPair;
++
++    // In-memory authenticated WireGuard peer and pinned QUIC server. Routing
++    // identities are documentation addresses; no host socket or external DNS.
++    let local: SocketAddrV6 = "[2001:db8::1]:40000".parse().unwrap();
++    let remote: SocketAddrV6 = "[2001:db8::2]:443".parse().unwrap();
++    let private = StaticSecret::from([1u8; 32]);
++    let peer_private = StaticSecret::from([2u8; 32]);
++    let profile = WireGuardProfile {
++        private_key: Zeroizing::new(private.to_bytes()),
++        public_key: PublicKey::from(&peer_private).to_bytes(),
++        preshared_key: None,
++        endpoint: usque_core::chain_exit::Endpoint::parse("192.0.2.1", "51820", 0).unwrap(),
++        addresses: vec!["2001:db8::1/128".parse().unwrap()],
++        dns_servers: vec![],
++        allowed_ips: vec!["2001:db8::2/128".parse().unwrap()],
++        mtu: 1280,
++        keepalive: None,
++    };
++    let public = PublicKey::from(&private);
++    let mut session = Session::start(profile);
++    let mut peer = Tunn::new(peer_private, public, None, None, 2, None);
++    let input = session.input();
++    timeout(Duration::from_secs(3), async {
++        let mut connected = false;
++        let mut confirmed = false;
++        loop {
++            match session.next_event().await.unwrap() {
++                Event::Dial { generation } => input.push(3, generation, &[]).await.unwrap(),
++                Event::TransportPacket { packet, .. } => {
++                    peer_receive(&mut peer, &packet, &input).await;
++                    confirmed |= packet.starts_with(&[4, 0, 0, 0]);
++                }
++                Event::Network { config, .. } => {
++                    assert_eq!(config.ipv6, Some(*local.ip()));
++                    assert_eq!(config.ipv4, None);
++                }
++                Event::State { name, .. } if name == "CONNECTED" => connected = true,
++                _ => {}
++            }
++            if connected && confirmed { break; }
++        }
++    }).await.unwrap();
++
++    let (mut outer, packets) = session.split_packet_outputs().unwrap();
++    let adapter = WireGuardPathIo::new(local, remote, GENERATION, 1280, input.clone(),
++        packets, UdpReceivePool::default(), NetworkQualityTelemetry::default()).unwrap();
++    // This synthetic owner records that the H3 path stops its WG input before
++    // relinquishing the outer lease. Production must retain the actual owner.
++    struct LeaseProbe(Input, Arc<AtomicBool>);
++    impl Drop for LeaseProbe {
++        fn drop(&mut self) {
++            self.1.store(!self.0.ready_for(GENERATION), Ordering::Release);
++        }
++    }
++    let stopped_before_release = Arc::new(AtomicBool::new(false));
++    let path = OwnedH3Path::new(
++        Box::new(adapter), remote.into(),
++        DirectEgressLease::hold_for_generation(
++            LeaseProbe(input.clone(), stopped_before_release.clone()), GENERATION),
++        GENERATION,
++    ).unwrap();
++
++    let client_key = MasqueKeyPair::generate();
++    let server_key = MasqueKeyPair::generate();
++    let client_identity = MasqueTlsIdentity::new(
++        client_key.private_sec1_der().unwrap(), &server_key.public_spki_der().unwrap(),
++        Ipv4Addr::new(172, 16, 0, 2), "2001:db8:1::2".parse().unwrap()).unwrap();
++    let server_identity = MasqueTlsIdentity::new(
++        server_key.private_sec1_der().unwrap(), &client_key.public_spki_der().unwrap(),
++        Ipv4Addr::new(172, 16, 0, 3), "2001:db8:1::3".parse().unwrap()).unwrap();
++    let cancel_peer = CancellationToken::new();
++    let peer_stop = cancel_peer.clone();
++    let peer_input = input.clone();
++    let actor = AbortOnDropHandle::new(tokio::spawn(async move {
++        let (mut config, _) = crate::h3::quic_config(
++            &server_identity, crate::pmtu::family_udp_payload_ceiling(remote.into())).unwrap();
++        config.enable_pacing(false);
++        config.set_max_ack_delay(0);
++        let mut server = quiche::accept_with_buf_factory::<H3BufferFactory>(
++            &quiche::ConnectionId::from_ref(&[0x51; 20]), None,
++            remote.into(), local.into(), &mut config).unwrap();
++        let mut h3_config = quiche::h3::Config::new().unwrap();
++        h3_config.enable_extended_connect(true);
++        let mut http3 = None;
++        let mut received_initial = false;
++        let mut reassembler = Reassembler::default();
++        let mut datagrams = 0usize;
++        let mut fragment_id = 1u32;
++        let mut wire = vec![0u8; 65535];
++        let mut encrypted = vec![0u8; MAX_PACKET + 256];
++        loop {
++            if server.is_established() && http3.is_none() {
++                http3 = Some(quiche::h3::Connection::with_transport(&mut server, &h3_config).unwrap());
++            }
++            if let Some(http3) = http3.as_mut() {
++                loop {
++                    match http3.poll(&mut server) {
++                        Ok((stream, quiche::h3::Event::Headers { .. })) => {
++                            http3.send_response(&mut server, stream, &[
++                                quiche::h3::Header::new(b":status", b"200"),
++                                quiche::h3::Header::new(b"capsule-protocol", b"?1"),
++                            ], false).unwrap();
++                        }
++                        Ok(_) => {}
++                        Err(quiche::h3::Error::Done) => break,
++                        Err(error) => panic!("controlled H3 peer: {error:?}"),
++                    }
++                }
++                loop {
++                    match server.dgram_recv(&mut wire) {
++                        Ok(length) => {
++                            server.dgram_send(&wire[..length]).unwrap();
++                            datagrams += 1;
++                        }
++                        Err(quiche::Error::Done) => break,
++                        Err(error) => panic!("controlled datagram receive: {error:?}"),
++                    }
++                }
++            }
++            while received_initial {
++                match server.send(&mut wire) {
++                    Ok((length, info)) => {
++                        assert_eq!(info.from, std::net::SocketAddr::V6(remote));
++                        assert_eq!(info.to, std::net::SocketAddr::V6(local));
++                        for fragment in fragments(remote, local, &wire[..length], fragment_id).unwrap() {
++                            let TunnResult::WriteToNetwork(bytes) = peer.encapsulate(&fragment, &mut encrypted) else {
++                                panic!("missing encrypted H3 reply");
++                            };
++                            peer_input.push(1, GENERATION, bytes).await.unwrap();
++                        }
++                        fragment_id += 1;
++                    }
++                    Err(quiche::Error::Done) => break,
++                    Err(error) => panic!("controlled QUIC send: {error:?}"),
++                }
++            }
++            let timer = tokio::time::sleep(server.timeout().unwrap_or(Duration::from_secs(60)));
++            tokio::select! {
++                biased;
++                _ = peer_stop.cancelled() => return datagrams,
++                next = outer.recv() => {
++                    let Some(Event::TransportPacket { packet, generation }) = next else {
++                        return datagrams;
++                    };
++                    assert_eq!(generation, GENERATION);
++                    for plain in peer_receive(&mut peer, &packet, &peer_input).await {
++                        if let Some(body) = reassembler.receive(&plain, remote, local) {
++                            let mut udp = body.to_vec();
++                            received_initial = true;
++                            server.recv(&mut udp, quiche::RecvInfo {
++                                from: local.into(), to: remote.into(),
++                            }).unwrap();
++                        }
++                    }
++                }
++                _ = timer => server.on_timeout(),
++            }
++        }
++    }));
++
++    let tunnel = connect_h3_over_owned_path(path, "owned-path.test", &client_identity,
++        H3ConnectSettings { inner_mtu: 1280, congestion_control: usque_core::CongestionControlAlgorithm::default() },
++        None, CancellationToken::new()).await.unwrap();
++    assert!(!tunnel.migration_handle().enabled());
++    assert_eq!(tunnel.migration_handle().migrate(GENERATION + 1).await,
++        H3MigrationResult::Failed(MigrationReasonCode::Unsupported));
++    let (mut send, mut receive, driver, _) = tunnel.into_parts();
++    let data = packet([172, 16, 0, 2], [172, 16, 0, 3], 128);
++    timeout(Duration::from_secs(3), send.send_packet(&data)).await.unwrap().unwrap();
++    let echoed = timeout(Duration::from_secs(3), receive.receive_packet()).await.unwrap().unwrap();
++    assert_eq!(echoed.as_ref(), data);
++    cancel_peer.cancel();
++    assert_eq!(timeout(Duration::from_secs(2), actor).await.unwrap().unwrap(), 1);
++    driver.shutdown().await;
++    assert!(stopped_before_release.load(Ordering::Acquire));
++    session.shutdown().await.unwrap();
++    assert!(input.push(2, GENERATION, &[]).await.is_err());
++}
