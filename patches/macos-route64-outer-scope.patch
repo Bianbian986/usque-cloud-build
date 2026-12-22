@@ -1,0 +1,360 @@
+diff --git a/proto/usque/agent/v1/agent.proto b/proto/usque/agent/v1/agent.proto
+--- a/proto/usque/agent/v1/agent.proto
++++ b/proto/usque/agent/v1/agent.proto
+@@ -831,6 +831,7 @@
+   MACOS_SOCKET_PURPOSE_CONTROL = 4;
+   MACOS_SOCKET_PURPOSE_ENDPOINT_PROBE = 5;
+   MACOS_SOCKET_PURPOSE_OPEN_VPN_ENDPOINT = 6;
++  MACOS_SOCKET_PURPOSE_ROUTE64_OUTER = 7;
+ }
+ message MacosEndpointCandidates {
+   MacosFence fence = 1;
+diff --git a/crates/usque-transport/src/socket.rs b/crates/usque-transport/src/socket.rs
+--- a/crates/usque-transport/src/socket.rs
++++ b/crates/usque-transport/src/socket.rs
+@@ -109,6 +109,7 @@
+     Direct,
+     Control,
+     OpenVpnEndpoint,
++    Route64Outer,
+ }
+ 
+ impl DirectProtocol {
+@@ -379,6 +380,7 @@
+             return Err("platform requires an Agent-created socket".into());
+         }
+         match purpose {
++            PhysicalSocketPurpose::Route64Outer => Err("Route64 requires an explicitly authorized outer socket".into()),
+             PhysicalSocketPurpose::OpenVpnEndpoint => {
+                 Err("standalone OpenVPN requires an explicitly authorized socket".into())
+             }
+diff --git a/crates/usque-engine/src/macos_socket.rs b/crates/usque-engine/src/macos_socket.rs
+--- a/crates/usque-engine/src/macos_socket.rs
++++ b/crates/usque-engine/src/macos_socket.rs
+@@ -126,6 +126,8 @@
+                 p::MacosSocketPurpose::Direct
+             }
+             PhysicalSocketPurpose::Control => p::MacosSocketPurpose::Control,
++            PhysicalSocketPurpose::Route64Outer if protocol == 17 => p::MacosSocketPurpose::Route64Outer,
++            PhysicalSocketPurpose::Route64Outer => return Err("Route64 outer requires UDP".into()),
+             PhysicalSocketPurpose::OpenVpnEndpoint if protocol == 17 => {
+                 p::MacosSocketPurpose::OpenVpnEndpoint
+             }
+diff --git a/crates/usque-agent/src/macos/backend.rs b/crates/usque-agent/src/macos/backend.rs
+--- a/crates/usque-agent/src/macos/backend.rs
++++ b/crates/usque-agent/src/macos/backend.rs
+@@ -144,6 +144,8 @@
+     plan: Option<ValidatedTunnelPlan>,
+     #[cfg(test)]
+     standalone_stage: Option<StandaloneOpenVpnScope>,
++    #[cfg(test)]
++    route64_stage: Option<(Fence, SocketAddr)>,
+     device: Option<Utun>,
+     leases: BTreeMap<u64, PhysicalSocket>,
+     next_lease: u64,
+@@ -172,6 +174,8 @@
+             plan: None,
+             #[cfg(test)]
+             standalone_stage: None,
++            #[cfg(test)]
++            route64_stage: None,
+             device: None,
+             leases: BTreeMap::new(),
+             next_lease: 0,
+@@ -224,9 +228,20 @@
+         (retained, network.ok())
+     }
+     #[cfg(test)]
++    fn stage_route64_start(&mut self, fence: Fence, peer: SocketAddr) -> io::Result<()> {
++        self.require_certain()?;
++        if self.plan.is_some() || self.receipts.is_some() || self.standalone_stage.is_some()
++            || self.route64_stage.is_some() || fence.session.is_nil() || fence.configuration == 0
++            || fence.network == 0 || peer.port() == 0 || !usable_address(peer.ip()) {
++            return Err(unavailable());
++        }
++        self.route64_stage = Some((fence, peer));
++        Ok(())
++    }
++    #[cfg(test)]
+     pub(super) fn stage_standalone_start(&mut self, scope: StandaloneOpenVpnScope) -> io::Result<()> {
+         self.require_certain()?;
+-        if self.plan.is_some() || self.receipts.is_some() || self.standalone_stage.is_some() {
++        if self.plan.is_some() || self.receipts.is_some() || self.standalone_stage.is_some() || self.route64_stage.is_some() {
+             return Err(unavailable());
+         }
+         self.standalone_stage = Some(scope);
+@@ -237,7 +252,7 @@
+     pub fn set_plan(&mut self, plan: ValidatedTunnelPlan) -> io::Result<()> {
+         self.require_certain()?;
+         #[cfg(test)]
+-        if self.standalone_stage.is_some() {
++        if self.standalone_stage.is_some() || self.route64_stage.is_some() {
+             return Err(unavailable());
+         }
+         plan.validate_network_fields().map_err(io::Error::other)?;
+@@ -552,6 +567,15 @@
+         protocol: u8,
+         purpose: MacosSocketPurpose,
+     ) -> io::Result<()> {
++        #[cfg(test)]
++        if let Some((fence, peer)) = self.route64_stage {
++            let allowed = self.receipts.as_ref().is_some_and(|r|
++                fence == r.fence && r.control_api_candidates.is_empty())
++                && self.network.is_some() && self.plan.is_none() && self.leases.is_empty()
++                && remote == peer && protocol == 17 && purpose == MacosSocketPurpose::Route64Outer;
++            return if allowed { Ok(()) } else { Err(io::Error::new(
++                io::ErrorKind::PermissionDenied, "outside staged Route64 outer socket scope")) };
++        }
+         // Only the separately staged, owner-fenced test transaction can
+         // authorize OpenVPN. The public release stays on the deny path.
+         #[cfg(test)]
+@@ -606,7 +630,7 @@
+             MacosSocketPurpose::BootstrapDns => network.dns.contains(&remote),
+             // No standalone OpenVPN plan exists yet. Never use a WARP or
+             // direct-egress policy to authorize this distinct request.
+-            MacosSocketPurpose::OpenVpnEndpoint => false,
++            MacosSocketPurpose::OpenVpnEndpoint | MacosSocketPurpose::Route64Outer => false,
+             MacosSocketPurpose::Direct => self.active,
+             MacosSocketPurpose::Control => {
+                 protocol == 6 && plan.control_api_candidates.contains(&remote)
+@@ -795,7 +819,7 @@
+     }
+     fn rebase(&mut self, previous: Fence, next: Fence) -> io::Result<()> {
+         #[cfg(test)]
+-        if self.standalone_stage.is_some() {
++        if self.standalone_stage.is_some() || self.route64_stage.is_some() {
+             return Err(unavailable());
+         }
+         self.check(previous)?;
+@@ -834,6 +858,11 @@
+         match step {
+             Step::Protection => {
+                 #[cfg(test)]
++                if let Some((expected, _)) = self.route64_stage {
++                    if expected != fence { return Err(unavailable()); }
++                    return self.install_startup_protection(fence, Vec::new());
++                }
++                #[cfg(test)]
+                 if let Some(scope) = self.standalone_stage {
+                     if fence != scope.fence {
+                         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "wrong standalone fence"));
+@@ -1026,12 +1055,13 @@
+     }
+     fn restore_and_verify(&mut self, fence: Fence, step: Step) -> io::Result<()> {
+         #[cfg(test)]
+-        if self.standalone_stage.is_some_and(|scope| scope.fence != fence) {
++        if self.standalone_stage.is_some_and(|scope| scope.fence != fence) || self.route64_stage.is_some_and(|(expected, _)| expected != fence) {
+             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "wrong standalone recovery fence"));
+         }
+         #[cfg(test)]
+         if step == Step::Protection && self.receipts.is_none() {
+             self.standalone_stage = None;
++            self.route64_stage = None;
+         }
+         self.require_certain()?;
+         let Some(receipts) = self.receipts.as_ref() else {
+@@ -1159,7 +1189,7 @@
+                 self.network = None;
+                 self.plan = None;
+                 #[cfg(test)]
+-                { self.standalone_stage = None; }
++                { self.standalone_stage = None; self.route64_stage = None; }
+             }
+         }
+         Ok(())
+diff --git a/crates/usque-agent/src/macos/backend/tests.rs b/crates/usque-agent/src/macos/backend/tests.rs
+--- a/crates/usque-agent/src/macos/backend/tests.rs
++++ b/crates/usque-agent/src/macos/backend/tests.rs
+@@ -125,6 +125,7 @@
+         network: None,
+         plan: None,
+         standalone_stage: None,
++        route64_stage: None,
+         device: None,
+         leases: BTreeMap::new(),
+         next_lease: 0,
+@@ -192,6 +193,40 @@
+ }
+ 
+ #[test]
++fn staged_route64_outer_socket_is_exclusive_and_fenced() {
++    use crate::macos::transaction::{Coordinator, Owner, Store, Transaction};
++    struct TestStore;
++    impl Store for TestStore {
++        fn save(&mut self, _: Option<&Transaction>) -> io::Result<()> { Ok(()) }
++    }
++    let (_dir, mut backend, fence) = fixture();
++    let peer: SocketAddr = "192.0.2.50:51820".parse().unwrap();
++    backend.stage_route64_start(fence, peer).unwrap();
++    assert!(backend.stage_route64_start(fence, peer).is_err());
++    assert!(backend.authorize_destination(peer, 17, MacosSocketPurpose::Route64Outer).is_err());
++    let owner = Owner { uid: 501, pid: 123, pid_version: 1 };
++    let mut coordinator = Coordinator::new(TestStore, backend, None).unwrap();
++    coordinator.prepare(owner, fence, false).unwrap();
++    let backend = coordinator.backend_mut();
++    assert!(backend.authorize_destination(peer, 17, MacosSocketPurpose::Route64Outer).is_ok());
++    for purpose in [MacosSocketPurpose::Direct, MacosSocketPurpose::Masque,
++                    MacosSocketPurpose::OpenVpnEndpoint, MacosSocketPurpose::BootstrapDns,
++                    MacosSocketPurpose::Control, MacosSocketPurpose::EndpointProbe] {
++        assert!(backend.authorize_destination(peer, 17, purpose).is_err());
++    }
++    let wrong = SocketAddr::new(peer.ip(), peer.port()+1);
++    let stale = Fence { configuration: fence.configuration+1, ..fence };
++    assert!(backend.create_socket(fence, wrong, 17, MacosSocketPurpose::Route64Outer).is_err());
++    assert!(backend.create_socket(fence, peer, 6, MacosSocketPurpose::Route64Outer).is_err());
++    assert!(backend.create_socket(stale, peer, 17, MacosSocketPurpose::Route64Outer).is_err());
++    assert!(backend.leases.is_empty());
++    coordinator.disconnect(owner, fence).unwrap();
++    assert!(coordinator.backend().route64_stage.is_none());
++    assert!(coordinator.backend().authorize_destination(peer, 17, MacosSocketPurpose::Route64Outer).is_err());
++    assert!(coordinator.backend().receipts().is_none());
++}
++
++#[test]
+ fn staged_openvpn_socket_authorization_is_exclusive_and_fenced() {
+     use crate::macos::transaction::{Coordinator, Owner, Store, Transaction};
+     struct TestStore;
+diff --git a/crates/usque-agent/src/macos/backend/disposable.rs b/crates/usque-agent/src/macos/backend/disposable.rs
+--- a/crates/usque-agent/src/macos/backend/disposable.rs
++++ b/crates/usque-agent/src/macos/backend/disposable.rs
+@@ -454,3 +454,140 @@
+     observer.probe("after");
+     observer.finish()
+ }
++
++/// Exercise the real root socket factory and durable exact PF grant, rather
++/// than the FakeRunner authorization check. The peer is another UDP socket
++/// bound to this same disposable machine's observed physical IPv4 address.
++/// No external packet destination, account, WARP identity, or TUN is needed.
++#[test]
++#[ignore = "real session-owned PF mutation; disposable GitHub-hosted macOS only"]
++fn route64_outer_real_agent_udp_grant_and_revocation() -> io::Result<()> {
++    use std::{net::UdpSocket, os::unix::net::UnixStream};
++    use usque_ipc::{agent_v1 as p, darwin_fd, decode_frame, encode_frame};
++
++    check(unsafe { libc::geteuid() } == 0, "requires root")?;
++    for (name, value) in [
++        ("USQUE_DISPOSABLE_MAC", "1"),
++        ("GITHUB_ACTIONS", "true"),
++        ("RUNNER_ENVIRONMENT", "github-hosted"),
++    ] {
++        check(
++            std::env::var(name).as_deref() == Ok(value),
++            &format!("missing {name}"),
++        )?;
++    }
++    let uid = std::env::var("SUDO_UID")
++        .ok()
++        .and_then(|s| s.parse().ok())
++        .filter(|uid| *uid > 0)
++        .ok_or_else(|| io::Error::other("missing ordinary invoking user"))?;
++    let owner = Owner { uid, pid: std::process::id(), pid_version: 1 };
++    let fence = Fence { session: Uuid::new_v4(), configuration: 1, network: 1 };
++    let _single = journal::service_lock()?;
++    let mut store = JournalStore::open()?;
++    check(store.load()?.is_none(), "existing transaction requires recovery")?;
++    let mut backend = NativeBackend::open()?;
++    check(backend.receipts().is_none(), "existing native resources require recovery")?;
++    let physical = backend.preflight()?;
++    let path = physical.paths.iter().find(|p| p.address.is_ipv4())
++        .ok_or_else(|| io::Error::other("missing physical IPv4 uplink"))?;
++    let peer = UdpSocket::bind((path.address, 0))?;
++    peer.set_read_timeout(Some(Duration::from_secs(2)))?;
++    let remote = peer.local_addr()?;
++    let original_routes = route_probes()?;
++    let original_dns = effective_dns()?;
++    let mut coordinator = Coordinator::new(store, backend, None)?;
++
++    // No unwrap or assert after preparation: every ordinary test failure
++    // still attempts the original administrator recovery path below.
++    let run = (|| -> io::Result<()> {
++        coordinator.backend_mut().stage_route64_start(fence, remote)?;
++        coordinator.prepare(owner, fence, false)?;
++        check(coordinator.state().is_some_and(|t| t.phase == Phase::Preparing),
++            "Route64 outer session is not preparing")?;
++        let backend = coordinator.backend_mut();
++        check(backend.plan.is_none(), "unexpected WARP plan")?;
++        check(backend.receipts().is_some_and(|r|
++            r.control_api_candidates.is_empty() && r.interface.is_none()),
++            "unexpected control candidates or tunnel interface")?;
++        check(backend.authorize_destination(remote, 17, MacosSocketPurpose::Masque).is_err(), "WARP purpose accepted")?;
++        check(backend.authorize_destination(remote, 6, MacosSocketPurpose::Route64Outer).is_err(), "TCP accepted")?;
++        let stale = Fence { configuration: fence.configuration + 1, ..fence };
++        check(backend.create_socket(stale, remote, 17, MacosSocketPurpose::Route64Outer).is_err(), "stale fence accepted")?;
++        let (lease, fd, permit) = backend.create_socket(
++            fence, remote, 17, MacosSocketPurpose::Route64Outer)?;
++        check(permit.remote == remote && permit.protocol == 17
++            && permit.interface == path.name && permit.local.ip() == path.address,
++            "wrong physical tuple")?;
++        check(backend.leases.len() == 1, "socket lease not owned by Agent")?;
++        backend.verify_protection()?;
++        let saved = backend.store.load()?.ok_or_else(|| io::Error::other("missing native receipt"))?;
++        let rules = saved.pf.as_ref().ok_or_else(|| io::Error::other("missing PF receipt"))?;
++        let expected = firewall::rules(&physical, None, &[permit.clone()])?;
++        let expected = firewall::canonical(&mut backend.runner, &rules.anchor, &expected)?;
++        check(rules.intended_rules == expected, "exact UDP permit was not persisted")?;
++        // Send the descriptor with the actual Darwin framing mechanism used
++        // by the service, rather than hand it to the UDP client directly.
++        let (sender, receiver) = UnixStream::pair()?;
++        sender.set_write_timeout(Some(Duration::from_secs(2)))?;
++        let wire = p::MacosDescriptor {
++            fence: Some(fence.into()),
++            lease_id: lease,
++            interface_name: permit.interface.clone(),
++            interface_index: path.index,
++            local_endpoint: permit.local.to_string(),
++            remote_endpoint: remote.to_string(),
++            protocol: 17,
++        };
++        darwin_fd::send_frame(&sender, &encode_frame(&wire).map_err(io::Error::other)?, Some(&fd))?;
++        drop(fd);
++        let frame = darwin_fd::receive_frame(&receiver, darwin_fd::peer_identity(&receiver)?)?;
++        let returned: p::MacosDescriptor = decode_frame(frame.bytes.into()).map_err(io::Error::other)?;
++        check(returned == wire, "socket descriptor authorization metadata changed")?;
++        let client = UdpSocket::from(frame.descriptor.ok_or_else(|| io::Error::other("missing transferred UDP descriptor"))?);
++        client.set_nonblocking(false)?;
++        client.set_read_timeout(Some(Duration::from_secs(2)))?;
++        check(client.peer_addr()? == remote, "descriptor is not connected to authorized peer")?;
++        const REQUEST: &[u8] = b"Route64 outer-request";
++        const RESPONSE: &[u8] = b"Route64 outer-response";
++        check(client.send(REQUEST)? == REQUEST.len(), "short UDP request")?;
++        let mut data = [0u8; 64];
++        let (n, from) = peer.recv_from(&mut data)?;
++        check(from == permit.local && &data[..n] == REQUEST, "wrong request or source")?;
++        check(peer.send_to(RESPONSE, from)? == RESPONSE.len(), "short UDP reply")?;
++        let n = client.recv(&mut data)?;
++        check(&data[..n] == RESPONSE, "wrong UDP reply")?;
++        // Revoke even while the returned descriptor is held. The exact
++        // permit must disappear durably and the duplicate must stop sending.
++        backend.release_socket(fence, lease)?;
++        check(backend.leases.is_empty(), "Agent retained a completed lease")?;
++        backend.verify_protection()?;
++        let saved = backend.store.load()?.ok_or_else(|| io::Error::other("missing native receipt"))?;
++        let rules = saved.pf.as_ref().ok_or_else(|| io::Error::other("missing PF receipt"))?;
++        let expected = firewall::rules(&physical, None, &[])?;
++        let expected = firewall::canonical(&mut backend.runner, &rules.anchor, &expected)?;
++        check(rules.intended_rules == expected, "exact UDP permit survived release")?;
++        check(client.send(REQUEST).is_err(), "revoked descriptor can still send")?;
++        drop(client);
++        coordinator.disconnect(owner, fence)?;
++        check(coordinator.state().is_none() && coordinator.backend().receipts().is_none(),
++            "Route64 outer disconnect left recovery pending")?;
++        check(coordinator.backend().route64_stage.is_none(), "staged scope survived disconnect")?;
++        check(coordinator.backend().leases.is_empty(), "lease survived disconnect")?;
++        Ok(())
++    })();
++    if let Err(error) = run {
++        if let Err(restore) = coordinator.recover_as_administrator() {
++            return Err(io::Error::other(format!(
++                "Route64 outer test failed: {error}; administrator recovery incomplete: {restore}"
++            )));
++        }
++        return Err(error);
++    }
++    await_dns(&original_dns)?;
++    check(route_probes()? == original_routes, "Route64 outer guard changed baseline routes")?;
++    check(coordinator.backend_mut().preflight()? == physical,
++        "physical network differs after disconnect")?;
++    eprintln!("Route64 outer Agent exact UDP grant, bidirectional local packets and revocation verified");
++    Ok(())
++}
