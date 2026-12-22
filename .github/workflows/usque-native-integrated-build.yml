@@ -55,6 +55,7 @@ on:
       - 'patches/macos-native-ui-cleanup-diagnostics-action.patch'
       - 'patches/macos-native-ui-app-proxy-compatibility.patch'
       - 'patches/macos-native-home-dashboard-layout.patch'
+      - 'patches/macos-native-settings-layout.patch'
   workflow_dispatch:
 permissions:
   contents: read
@@ -138,6 +139,7 @@ jobs:
           apply_patch macos-native-ui-cleanup-diagnostics-action.patch
           apply_patch macos-native-ui-app-proxy-compatibility.patch
           apply_patch macos-native-home-dashboard-layout.patch
+          apply_patch macos-native-settings-layout.patch
           git -C upstream diff --check
       - name: Install pinned build toolchains and fetch locked dependencies
         shell: bash
