@@ -2,6 +2,9 @@ name: Native edition - Mac safety gates
 on:
   push:
     branches: [dev/usque-native-edition]
+    paths:
+      - 'patches/usque-dns-recovery.patch'
+      - '.github/workflows/usque-native-mac.yml'
   workflow_dispatch:
 permissions:
   contents: read
