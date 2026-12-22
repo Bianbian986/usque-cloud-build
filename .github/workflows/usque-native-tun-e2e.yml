@@ -138,6 +138,12 @@ jobs:
           git apply "$route64_local_socket"
           cargo +1.97.1 test --locked -p usque-transport --features wireguard --lib route64_ipv6_udp_roundtrip_over_local_outer_socket -- --color never | tee "$RUNNER_TEMP/route64-local-socket.txt"
           grep -F 'route64_ipv6_udp_roundtrip_over_local_outer_socket ... ok' "$RUNNER_TEMP/route64-local-socket.txt"
+          route64_masque_path="$GITHUB_WORKSPACE/patches/route64-masque-path-datagram-seam.patch"
+          git apply --check "$route64_masque_path"
+          git apply "$route64_masque_path"
+          cargo +1.97.1 test --locked -p usque-transport --lib path_socket::tests -- --color never | tee "$RUNNER_TEMP/route64-masque-path.txt"
+          grep -F 'explicit_path_datagram_io_failure_does_not_retry_physical_path ... ok' "$RUNNER_TEMP/route64-masque-path.txt"
+          grep -F 'socket_closes_before_its_egress_lease_is_released ... ok' "$RUNNER_TEMP/route64-masque-path.txt"
       - name: Prepare independent helper and user namespaces
         shell: bash
         run: |
