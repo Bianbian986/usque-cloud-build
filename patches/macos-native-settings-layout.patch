@@ -1,0 +1,161 @@
+diff --git a/apps/usque_gui/lib/screens/settings_screen.dart b/apps/usque_gui/lib/screens/settings_screen.dart
+--- a/apps/usque_gui/lib/screens/settings_screen.dart
++++ b/apps/usque_gui/lib/screens/settings_screen.dart
+@@ -56,5 +56,5 @@
+     return PageFrame(
+       title: strings.get('settings'),
+-      contentWidth: defaultTargetPlatform == TargetPlatform.macOS ? 748 : 880,
++      contentWidth: defaultTargetPlatform == TargetPlatform.macOS ? 960 : 880,
+       subtitle: strings.get('settings_subtitle'),
+       child: Column(
+@@ -82,9 +82,9 @@
+           BannerSlot(child: _networkSettingsProblem(controller)),
+           RowTileTheme(
+-            child: PanelStack(
+-              spacing: defaultTargetPlatform == TargetPlatform.macOS ? 20 : 32,
++            child: _SettingsGroups(
+               children: <Widget>[
+                 ContentGroup(
++                  key: const ValueKey('settings-group-connection_protection_group'),
+                   title: strings.get('connection_protection_group'),
+                   children: [
+                     if (controller.supportsMacosServiceMaintenance)
+@@ -149,6 +149,7 @@
+                   ],
+                 ),
+-                ContentGroup(
+-                  title: strings.get('proxy_routing_group'),
++                ContentGroup(
++                  key: const ValueKey('settings-group-proxy_routing_group'),
++                  title: strings.get('proxy_routing_group'),
+                   children: [
+                     LinkRow(
+@@ -189,6 +190,7 @@
+                   ],
+                 ),
+-                ContentGroup(
+-                  title: strings.get('tools_group'),
++                ContentGroup(
++                  key: const ValueKey('settings-group-tools_group'),
++                  title: strings.get('tools_group'),
+                   children: [
+                     if (defaultTargetPlatform == TargetPlatform.macOS)
+@@ -224,6 +226,7 @@
+                   ],
+                 ),
+-                ContentGroup(
+-                  title: strings.get('application_group'),
++                ContentGroup(
++                  key: const ValueKey('settings-group-application_group'),
++                  title: strings.get('application_group'),
+                   children: [
+                     ContentSection(
+@@ -367,5 +370,40 @@
+ }
+ 
+-void _open(BuildContext context, Widget page) =>
++/// Wide Mac windows keep connection and routing together, beside tools and
++/// application settings. Narrow windows and large text retain one readable
++/// column. Both layouts use the same existing controls and the same scroll
++/// viewport, avoiding competing nested scroll areas.
++class _SettingsGroups extends StatelessWidget {
++  const _SettingsGroups({required this.children});
++
++  final List<Widget> children;
++
++  @override
++  Widget build(BuildContext context) {
++    final mac = defaultTargetPlatform == TargetPlatform.macOS;
++    if (!mac) return PanelStack(spacing: 32, children: children);
++    return LayoutBuilder(builder: (context, constraints) {
++      final largeText = MediaQuery.textScalerOf(context).scale(16) > 20;
++      if (constraints.maxWidth < 850 || largeText) {
++        return PanelStack(
++          key: const ValueKey('mac-settings-stacked'),
++          spacing: 20,
++          children: children,
++        );
++      }
++      return Row(
++        key: const ValueKey('mac-settings-wide'),
++        crossAxisAlignment: CrossAxisAlignment.start,
++        children: [
++          Expanded(child: PanelStack(spacing: 20, children: children.sublist(0, 2))),
++          const SizedBox(width: 20),
++          Expanded(child: PanelStack(spacing: 20, children: children.sublist(2))),
++        ],
++      );
++    });
++  }
++}
++
++void _open(BuildContext context, Widget page) =>
+     Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => page));
+ 
+diff --git a/apps/usque_gui/test/native_macos_settings_layout_test.dart b/apps/usque_gui/test/native_macos_settings_layout_test.dart
+new file mode 100644
+--- /dev/null
++++ b/apps/usque_gui/test/native_macos_settings_layout_test.dart
+@@ -0,0 +1,62 @@
++import 'package:flutter/foundation.dart';
++import 'package:flutter/material.dart';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:usque/core/usque_theme.dart';
++import 'package:usque/screens/about_screen.dart';
++import 'package:usque/screens/settings_screen.dart';
++import 'package:usque/services/engine_client.dart';
++import 'package:usque/state/app_controller.dart';
++
++class _OfflineEngine extends Fake implements EngineClient {}
++
++Finder group(String name) => find.byKey(ValueKey('settings-group-${name}_group'));
++
++void main() {
++  for (final locale in [const Locale('en', 'US'), const Locale('zh', 'CN')]) {
++    for (final width in [760.0, 1120.0]) {
++      testWidgets('Mac settings ${locale.languageCode} at $width', (tester) async {
++        await tester.binding.setSurfaceSize(Size(width, 900));
++        addTearDown(() => tester.binding.setSurfaceSize(null));
++        final controller = AppController(_OfflineEngine());
++        addTearDown(controller.dispose);
++        controller.noteSystemLocale(locale);
++        await tester.pumpWidget(MaterialApp(
++          theme: UsqueTheme.light(),
++          darkTheme: UsqueTheme.dark(),
++          themeMode: width == 760 ? ThemeMode.light : ThemeMode.dark,
++          home: Scaffold(body: SettingsScreen(controller: controller)),
++        ));
++        final protection = group('connection_protection');
++        final routing = group('proxy_routing');
++        final tools = group('tools');
++        final app = group('application');
++        for (final finder in [protection, routing, tools, app]) {
++          expect(finder, findsOneWidget);
++        }
++        expect(find.byKey(const ValueKey('settings-kill-switch-row')), findsOneWidget);
++        expect(find.text(controller.strings.get('diagnostics')), findsOneWidget);
++        final pr = tester.getRect(protection);
++        final tr = tester.getRect(tools);
++        expect(tester.getRect(routing).top, greaterThan(pr.bottom));
++        expect(tester.getRect(app).top, greaterThan(tr.bottom));
++        if (width == 760) {
++          expect(find.byKey(const ValueKey('mac-settings-stacked')), findsOneWidget);
++          expect(tr.top, greaterThan(tester.getRect(routing).bottom));
++        } else {
++          expect(find.byKey(const ValueKey('mac-settings-wide')), findsOneWidget);
++          expect(tr.left, greaterThan(pr.right));
++          expect(tr.top, closeTo(pr.top, 1));
++        }
++        final about = find.byKey(const ValueKey('settings-about'));
++        await tester.ensureVisible(about);
++        await tester.pumpAndSettle();
++        expect(about.hitTestable(), findsOneWidget);
++        await tester.tap(about);
++        await tester.pumpAndSettle();
++        expect(find.byType(AboutScreen), findsOneWidget);
++        expect(tester.takeException(), isNull);
++        await tester.pumpWidget(const SizedBox.shrink());
++      }, variant: TargetPlatformVariant({TargetPlatform.macOS}));
++    }
++  }
++}
