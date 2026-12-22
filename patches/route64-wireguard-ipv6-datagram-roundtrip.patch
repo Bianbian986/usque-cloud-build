@@ -1,0 +1,122 @@
+diff --git a/crates/usque-transport/src/wireguard/tests.rs b/crates/usque-transport/src/wireguard/tests.rs
+--- a/crates/usque-transport/src/wireguard/tests.rs
++++ b/crates/usque-transport/src/wireguard/tests.rs
+@@ -364,5 +364,118 @@
+     })
+     .await
+     .unwrap();
+     session.shutdown().await.unwrap();
+ }
++
++#[tokio::test]
++async fn route64_ipv6_udp_roundtrip_through_authenticated_wireguard_session() {
++    use crate::chain_udp::{Reassembler, fragments};
++    use std::net::SocketAddrV6;
++
++    // Documentation-only peers; the existing in-memory peer fixture carries
++    // encrypted transport packets. No public DNS, physical socket, or OS route.
++    let local: SocketAddrV6 = "[2001:db8::1]:40000".parse().unwrap();
++    let remote: SocketAddrV6 = "[2001:db8::2]:443".parse().unwrap();
++    let private = StaticSecret::from([1u8; 32]);
++    let peer_private = StaticSecret::from([2u8; 32]);
++    let profile = WireGuardProfile {
++        private_key: Zeroizing::new(private.to_bytes()),
++        public_key: PublicKey::from(&peer_private).to_bytes(),
++        preshared_key: None,
++        endpoint: usque_core::chain_exit::Endpoint::parse("192.0.2.1", "51820", 0).unwrap(),
++        addresses: vec!["2001:db8::1/128".parse().unwrap()],
++        dns_servers: vec![],
++        allowed_ips: vec!["2001:db8::2/128".parse().unwrap()],
++        mtu: 1280,
++        keepalive: None,
++    };
++    let public = PublicKey::from(&private);
++    let mut session = Session::start(profile);
++    let mut peer = Tunn::new(peer_private, public, None, None, 2, None);
++    let input = session.input();
++    timeout(Duration::from_secs(3), async {
++        let mut assignment = false;
++        let mut connected = false;
++        let mut confirmed = false;
++        loop {
++            match session.next_event().await.unwrap() {
++                Event::Dial { generation } => input.push(3, generation, &[]).await.unwrap(),
++                Event::TransportPacket { packet, .. } => {
++                    peer_receive(&mut peer, &packet, &input).await;
++                    confirmed |= packet.starts_with(&[4, 0, 0, 0]);
++                }
++                Event::Network { config, .. } => {
++                    assert_eq!(config.ipv6, Some(*local.ip()));
++                    assert_eq!(config.ipv4, None);
++                    assignment = true;
++                }
++                Event::State { name, .. } if name == "CONNECTED" => {
++                    assert!(assignment);
++                    connected = true;
++                }
++                _ => {}
++            }
++            if connected && confirmed {
++                break;
++            }
++        }
++    }).await.unwrap();
++
++    let request = vec![0x41; 2048];
++    let outgoing = fragments(local, remote, &request, 1).unwrap();
++    let mut peer_reassembly = Reassembler::default();
++    let mut request_at_peer = None;
++    for fragment in &outgoing {
++        assert!(fragment.len() <= 1280);
++        input.push(2, GENERATION, fragment).await.unwrap();
++        let plaintext = timeout(Duration::from_secs(2), async {
++            loop {
++                if let Event::TransportPacket { packet, generation } =
++                    session.next_event().await.unwrap()
++                {
++                    assert_eq!(generation, GENERATION);
++                    let received = peer_receive(&mut peer, &packet, &input).await;
++                    if !received.is_empty() {
++                        assert_eq!(received.len(), 1);
++                        break received.into_iter().next().unwrap();
++                    }
++                }
++            }
++        }).await.unwrap();
++        assert_eq!(&plaintext, fragment);
++        request_at_peer = peer_reassembly
++            .receive(&plaintext, remote, local)
++            .or(request_at_peer);
++    }
++    assert_eq!(request_at_peer.unwrap().as_ref(), request.as_slice());
++
++    let reply = vec![0x52; 1536];
++    let mut client_reassembly = Reassembler::default();
++    let mut reply_at_client = None;
++    let mut buffer = vec![0; MAX_PACKET + 256];
++    for fragment in fragments(remote, local, &reply, 2).unwrap().iter().rev() {
++        let TunnResult::WriteToNetwork(bytes) = peer.encapsulate(fragment, &mut buffer) else {
++            panic!("missing encrypted reply");
++        };
++        input.push(1, GENERATION, bytes).await.unwrap();
++        let plaintext = timeout(Duration::from_secs(2), async {
++            loop {
++                if let Event::IpPacket { packet, generation } = session.next_event().await.unwrap() {
++                    assert_eq!(generation, GENERATION);
++                    break packet;
++                }
++            }
++        }).await.unwrap();
++        assert_eq!(plaintext.as_ref(), fragment.as_slice());
++        reply_at_client = client_reassembly
++            .receive(&plaintext, local, remote)
++            .or(reply_at_client);
++    }
++    assert_eq!(reply_at_client.unwrap().as_ref(), reply.as_slice());
++
++    // The worker cannot transmit old-generation fragments or continue once
++    // stopped. This checks the worker lifecycle, not OS route fallback.
++    assert!(input.push(2, GENERATION + 1, &outgoing[0]).await.is_err());
++    session.shutdown().await.unwrap();
++    assert_eq!(input.push(2, GENERATION, &outgoing[0]).await, Err(Error::Closed));
++}
