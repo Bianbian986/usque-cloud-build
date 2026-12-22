@@ -1,7 +1,7 @@
 diff --git a/crates/usque-agent/src/macos/server.rs b/crates/usque-agent/src/macos/server.rs
 --- a/crates/usque-agent/src/macos/server.rs
 +++ b/crates/usque-agent/src/macos/server.rs
-@@ -1295,4 +1295,241 @@
+@@ -1295,4 +1295,258 @@
              !validated_pre_proxy_install(&marker, &receipt, || panic!("dangling receipt")).unwrap()
          );
      }
@@ -92,11 +92,28 @@ diff --git a/crates/usque-agent/src/macos/server.rs b/crates/usque-agent/src/mac
 +        std::os::unix::fs::chown(socket_path, Some(0), Some(gid))?;
 +        fs::set_permissions(socket_path, fs::Permissions::from_mode(0o660))?;
 +        listener.set_nonblocking(true)?;
-+        let mut child = ChildGuard(Command::new(&binary)
++        let mut command = Command::new(&binary);
++        // SAFETY: pre-exec uses only credential syscalls and errno. The parent
++        // remains root; the exact spawned child PID is still audited below.
++        unsafe {
++            command.pre_exec(move || {
++                if libc::setgroups(1, &gid) != 0
++                    || libc::setgid(gid) != 0 || libc::setuid(uid) != 0
++                {
++                    return Err(io::Error::last_os_error());
++                }
++                Ok(())
++            });
++        }
++        let mut child = ChildGuard(command
 +            .args(["--ignored", "--exact", "macos_agent::request_tests::standalone_openvpn_real_root_agent_child",
 +                "--test-threads=1", "--nocapture", "--color=never"])
-+            .gid(gid).uid(uid)
++            // Darwin may clear the supplementary group list when Command::uid
++            // is used, losing the group credential required by the private
++            // mode-0660 socket. Install only the selected group, then drop all
++            // root UID/GID credentials in the child before exec.
 +            .env("USQUE_REAL_ENGINE_TEST", "1")
++            .env("USQUE_REAL_ENGINE_GID", gid.to_string())
 +            .env("USQUE_REAL_ENGINE_UID", uid.to_string())
 +            .env("USQUE_REAL_ENGINE_IP", local_ip.to_string())
 +            .env("USQUE_REAL_ENGINE_SESSION", &fence.session_id)
@@ -246,7 +263,7 @@ diff --git a/crates/usque-agent/src/macos/server.rs b/crates/usque-agent/src/mac
 diff --git a/crates/usque-engine/src/macos_agent/request_tests.rs b/crates/usque-engine/src/macos_agent/request_tests.rs
 --- a/crates/usque-engine/src/macos_agent/request_tests.rs
 +++ b/crates/usque-engine/src/macos_agent/request_tests.rs
-@@ -715,4 +715,136 @@
+@@ -715,4 +715,145 @@
      assert!(clean(&client.status().await.unwrap()));
      client.abandon();
      server.join().unwrap();
@@ -272,6 +289,15 @@ diff --git a/crates/usque-engine/src/macos_agent/request_tests.rs b/crates/usque
 +    let uid: u32 = std::env::var("USQUE_REAL_ENGINE_UID").unwrap().parse().unwrap();
 +    assert_ne!(uid, 0);
 +    assert_eq!(unsafe { libc::geteuid() }, uid);
++    assert_eq!(unsafe { libc::getuid() }, uid);
++    let gid: u32 = std::env::var("USQUE_REAL_ENGINE_GID").unwrap().parse().unwrap();
++    assert_eq!(unsafe { libc::getegid() }, gid);
++    assert_eq!(unsafe { libc::getgid() }, gid);
++    let metadata = fs::symlink_metadata(SOCKET_PATH).expect("fixture socket metadata");
++    assert_eq!(metadata.uid(), 0);
++    assert_eq!(metadata.gid(), gid);
++    assert_eq!(metadata.mode() & 0o777, 0o660);
++    trusted_socket().expect("fixture socket and root-parent trust preflight");
 +    let local_ip: std::net::Ipv4Addr = std::env::var("USQUE_REAL_ENGINE_IP").unwrap().parse().unwrap();
 +    let peer = tokio::net::UdpSocket::bind((local_ip, 0)).await.unwrap();
 +    let endpoint = peer.local_addr().unwrap();
@@ -286,7 +312,7 @@ diff --git a/crates/usque-engine/src/macos_agent/request_tests.rs b/crates/usque
 +    let profile_id = Uuid::parse_str(&std::env::var("USQUE_REAL_ENGINE_PROFILE").unwrap()).unwrap();
 +    // Use the actual Engine's socket checks and Darwin connection, not local_pair
 +    // or a simulated descriptor reply.
-+    let client = MacAgentClient::connect().await.unwrap();
++    let client = MacAgentClient::connect().await.expect("connect to scoped root-owned socket");
 +    let before = client.status().await.unwrap();
 +    assert!(clean(&before) && before.preflight_passed);
 +    let network = before.physical_network.unwrap();
