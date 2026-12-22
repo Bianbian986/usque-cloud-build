@@ -291,6 +291,6 @@ jobs:
           cargo +1.97.1 test --locked -p usque-agent --lib --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/standalone-agent-build.jsonl"
           binary=$(jq -ers 'map(select(.reason == "compiler-artifact" and (.target.kind | index("lib")) and (.target.name == "usque_agent" or .target.name == "usque-agent") and .profile.test and .executable != null)) | if length == 1 then .[0].executable else error("expected one Agent test binary") end' "$RUNNER_TEMP/standalone-agent-build.jsonl")
           name=macos::backend::disposable::standalone_openvpn_real_agent_udp_grant_and_revocation
-          python3 tool/macos_tun_deadline.py sudo -n env USQUE_DISPOSABLE_MAC=1 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted "$binary" --ignored --exact "$name" --test-threads=1 --nocapture --color=never | tee "$RUNNER_TEMP/standalone-agent-real.txt"
+          python3 tool/macos_tun_deadline.py sudo -n env USQUE_DISPOSABLE_MAC=1 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted "$binary" --ignored --exact "$name" --test-threads=1 --nocapture --color=never 2>&1 | tee "$RUNNER_TEMP/standalone-agent-real.txt"
           grep -Fx "test $name ... ok" "$RUNNER_TEMP/standalone-agent-real.txt"
           grep -F 'standalone Agent exact UDP grant, bidirectional local packets and revocation verified' "$RUNNER_TEMP/standalone-agent-real.txt"
