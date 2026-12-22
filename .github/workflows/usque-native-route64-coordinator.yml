@@ -14,6 +14,7 @@ on:
       - 'patches/route64-selected-owned-h3-connect-ip.patch'
       - 'patches/route64-owned-loopback-coordinator.patch'
       - 'patches/route64-staged-front-owner.patch'
+      - 'patches/route64-staged-engine-owner.patch'
   workflow_dispatch:
 permissions:
   contents: read
@@ -58,6 +59,7 @@ jobs:
           apply_patch route64-selected-owned-h3-connect-ip.patch
           apply_patch route64-owned-loopback-coordinator.patch
           apply_patch route64-staged-front-owner.patch
+          apply_patch route64-staged-engine-owner.patch
           git diff --check
           rustup toolchain install 1.97.1 --profile minimal
       - name: Authenticate, exchange IP, reject mismatches, disconnect and reconnect
@@ -90,3 +92,11 @@ jobs:
           grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/route64-coordinator.txt"
           cleanup
           trap - EXIT
+      - name: Compile and test release-gated Engine front owner slot
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.97.1 test --locked -p usque-engine --features wireguard --lib empty_front_slot_disconnect_is_idempotent -- --color never | tee "$RUNNER_TEMP/route64-engine-owner.txt"
+          grep -F 'empty_front_slot_disconnect_is_idempotent ... ok' "$RUNNER_TEMP/route64-engine-owner.txt"
+          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/route64-engine-owner.txt"
