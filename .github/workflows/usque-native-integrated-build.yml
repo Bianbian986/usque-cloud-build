@@ -5,6 +5,9 @@ on:
     paths:
       - '.github/workflows/usque-native-integrated-build.yml'
       - 'tools/prepare_macos_bundle_namespace.py'
+      - 'tools/prepare_macos_agent_namespace.py'
+      - 'tools/prepare_macos_user_namespace.py'
+      - 'patches/route64-selected-owned-h3-connect-ip.patch'
   workflow_dispatch:
 permissions:
   contents: read
@@ -69,6 +72,7 @@ jobs:
           apply_patch route64-local-outer-udp-roundtrip.patch
           apply_patch route64-masque-path-datagram-seam.patch
           apply_patch route64-wireguard-path-datagram-adapter.patch
+          apply_patch route64-selected-owned-h3-connect-ip.patch
           python3 tools/prepare_macos_agent_namespace.py upstream
           python3 tools/prepare_macos_user_namespace.py upstream
           python3 tools/prepare_macos_bundle_namespace.py upstream
