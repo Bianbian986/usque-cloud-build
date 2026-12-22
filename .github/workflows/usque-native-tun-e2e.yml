@@ -148,6 +148,11 @@ jobs:
           git apply "$route64_wg_path"
           cargo +1.97.1 test --locked -p usque-transport --features wireguard --lib route64_path_datagram_io_runs_authenticated_session -- --color never | tee "$RUNNER_TEMP/route64-wg-path.txt"
           grep -F 'route64_path_datagram_io_runs_authenticated_session ... ok' "$RUNNER_TEMP/route64-wg-path.txt"
+          route64_h3_selected="$GITHUB_WORKSPACE/patches/route64-selected-owned-h3-connect-ip.patch"
+          git apply --check "$route64_h3_selected"
+          git apply "$route64_h3_selected"
+          cargo +1.97.1 test --locked -p usque-transport --features wireguard --lib route64_selected_path_runs_pinned_h3_connect_ip_roundtrip -- --color never | tee "$RUNNER_TEMP/route64-h3-selected.txt"
+          grep -F 'route64_selected_path_runs_pinned_h3_connect_ip_roundtrip ... ok' "$RUNNER_TEMP/route64-h3-selected.txt"
           grep -F 'socket_closes_before_its_egress_lease_is_released ... ok' "$RUNNER_TEMP/route64-masque-path.txt"
       - name: Prepare independent helper and user namespaces
         shell: bash
