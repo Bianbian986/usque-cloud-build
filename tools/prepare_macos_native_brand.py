@@ -62,6 +62,9 @@ EDITS = {
         ("import 'package:flutter/material.dart';", "import 'package:flutter/foundation.dart';\nimport 'package:flutter/material.dart';\n\nString get nativeBrandName => defaultTargetPlatform == TargetPlatform.macOS\n    ? 'AetherLink Native' : 'Usque';"),
         ("      brightness == Brightness.dark ? darkAsset : lightAsset;", "      defaultTargetPlatform == TargetPlatform.macOS\n          ? '"+ART+"'\n          : brightness == Brightness.dark ? darkAsset : lightAsset;"),
     ],
+    "lib/core/app_strings.dart": [
+        ("  String get(String key, {TargetPlatform? platform}) {\n    final text = _raw(key);", "  String get(String key, {TargetPlatform? platform}) {\n    if (key == 'app_name' && (platform ?? defaultTargetPlatform) == TargetPlatform.macOS) {\n      return 'AetherLink Native';\n    }\n    final text = _raw(key);"),
+    ],
     "lib/app.dart": [
         ("import 'widgets/window_titlebar.dart';", "import 'widgets/window_titlebar.dart';\nimport 'widgets/usque_logo.dart';"),
         ("title: 'Usque',", "title: nativeBrandName,"),
