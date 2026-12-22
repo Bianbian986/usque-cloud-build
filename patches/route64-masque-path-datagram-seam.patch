@@ -1,0 +1,191 @@
+diff --git a/crates/usque-transport/src/path_socket.rs b/crates/usque-transport/src/path_socket.rs
+--- a/crates/usque-transport/src/path_socket.rs
++++ b/crates/usque-transport/src/path_socket.rs
+@@ -11,7 +11,7 @@
+ 
+ use crate::network_quality::NetworkQualityTelemetry;
+ use crate::socket::DirectEgressLease;
+-use crate::udp_io::{RecvBatch, UdpBatchIo, UdpReceivePool};
++use crate::udp_io::{RecvBatch, SendDatagram, UdpBatchIo, UdpReceivePool};
+ 
+ const PATH_RECEIVE_CHANNEL_CAPACITY: usize = 4;
+ pub(crate) const MAX_PATH_SOCKETS: usize = 3;
+@@ -60,10 +60,38 @@
+     PromotionUnavailable,
+ }
+ 
++// A path is one explicitly selected datagram transport for its entire lifetime.
++// Implementations must own their I/O; sending errors are never a path switch.
++#[async_trait::async_trait]
++pub(crate) trait PathDatagramIo: std::fmt::Debug + Send + Sync {
++    fn local_addr(&self) -> SocketAddr;
++    fn socket_buffer_sizes(&self) -> (Option<u64>, Option<u64>);
++    fn receive_source(&self) -> Option<crate::udp_io::receive_observation::ReceiveSource>;
++    fn receive_pool(&self) -> UdpReceivePool;
++    fn new_recv_batch(&self) -> RecvBatch;
++    async fn recv_batch(&self, output: &mut RecvBatch, cancel: &CancellationToken) -> io::Result<usize>;
++    async fn send_batch(&self, batch: &[SendDatagram<'_>], cancel: &CancellationToken) -> io::Result<usize>;
++}
++
++#[async_trait::async_trait]
++impl PathDatagramIo for UdpBatchIo {
++    fn local_addr(&self) -> SocketAddr { UdpBatchIo::local_addr(self) }
++    fn socket_buffer_sizes(&self) -> (Option<u64>, Option<u64>) { UdpBatchIo::socket_buffer_sizes(self) }
++    fn receive_source(&self) -> Option<crate::udp_io::receive_observation::ReceiveSource> { UdpBatchIo::receive_source(self) }
++    fn receive_pool(&self) -> UdpReceivePool { UdpBatchIo::receive_pool(self) }
++    fn new_recv_batch(&self) -> RecvBatch { UdpBatchIo::new_recv_batch(self) }
++    async fn recv_batch(&self, output: &mut RecvBatch, cancel: &CancellationToken) -> io::Result<usize> {
++        UdpBatchIo::recv_batch(self, output, cancel).await
++    }
++    async fn send_batch(&self, batch: &[SendDatagram<'_>], cancel: &CancellationToken) -> io::Result<usize> {
++        UdpBatchIo::send_batch(self, batch, cancel).await
++    }
++}
++
+ struct PathIoLease {
+     // Field order is intentional: the socket closes before its authorization
+     // lease is released, including when an aborted receiver owns the last Arc.
+-    io: UdpBatchIo,
++    io: Box<dyn PathDatagramIo>,
+     _egress_lease: DirectEgressLease,
+ }
+ 
+@@ -126,10 +154,31 @@
+                 "path socket identity does not match its prepared lease",
+             ));
+         }
+-        let io_lease = Arc::new(PathIoLease {
+-            io: UdpBatchIo::with_receive_pool(socket, quality, receive_pool)?,
+-            _egress_lease: egress_lease,
+-        });
++        let io = UdpBatchIo::with_receive_pool(socket, quality, receive_pool)?;
++        Self::spawn_bound_io(
++            PathBinding { path_id, local_addr, peer_addr, network_generation },
++            role, Box::new(io), egress_lease,
++        )
++    }
++
++    // Deliberately private. Alternative transports are not enabled by this
++    // refactor and must obtain their own exact-peer authorization before use.
++    fn spawn_bound_io(
++        binding: PathBinding,
++        role: PathSocketRole,
++        io: Box<dyn PathDatagramIo>,
++        egress_lease: DirectEgressLease,
++    ) -> io::Result<Self> {
++        let PathBinding { path_id, local_addr, peer_addr, network_generation } = binding;
++        if egress_lease.generation() != Some(network_generation) || io.local_addr() != local_addr {
++            drop(io);
++            drop(egress_lease);
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "path I/O identity does not match its prepared lease",
++            ));
++        }
++        let io_lease = Arc::new(PathIoLease { io, _egress_lease: egress_lease });
+         let (sender, receiver) = mpsc::channel(PATH_RECEIVE_CHANNEL_CAPACITY);
+         let receiver_cancel = CancellationToken::new();
+         let task_cancel = receiver_cancel.clone();
+@@ -172,12 +221,12 @@
+         })
+     }
+ 
+-    fn io(&self) -> &UdpBatchIo {
+-        &self
++    fn io(&self) -> &dyn PathDatagramIo {
++        self
+             .io_lease
+             .as_ref()
+             .expect("live path socket retains its I/O lease")
+-            .io
++            .io.as_ref()
+     }
+ 
+     pub(crate) fn binding(&self) -> PathBinding {
+@@ -306,7 +355,7 @@
+         &self,
+         from: SocketAddr,
+         to: SocketAddr,
+-    ) -> Result<&UdpBatchIo, PathSocketSetError> {
++    ) -> Result<&dyn PathDatagramIo, PathSocketSetError> {
+         let Some(path) = self.iter().find(|path| path.local_addr == from) else {
+             return Err(PathSocketSetError::SendSourceNotFound);
+         };
+@@ -415,6 +464,77 @@
+         }
+     }
+ 
++    // Exercise the production receiver and H3-facing send selector with
++    // a deliberately failing implementation. Neither direction opens a
++    // second physical socket or selects another path on I/O failure.
++    struct FailingPathIo {
++        physical: UdpBatchIo,
++        sends: Arc<AtomicUsize>,
++    }
++    impl std::fmt::Debug for FailingPathIo {
++        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++            f.write_str("FailingPathIo")
++        }
++    }
++    #[async_trait::async_trait]
++    impl PathDatagramIo for FailingPathIo {
++        fn local_addr(&self) -> SocketAddr { self.physical.local_addr() }
++        fn socket_buffer_sizes(&self) -> (Option<u64>, Option<u64>) { (None, None) }
++        fn receive_source(&self) -> Option<crate::udp_io::receive_observation::ReceiveSource> { None }
++        fn receive_pool(&self) -> UdpReceivePool { self.physical.receive_pool() }
++        fn new_recv_batch(&self) -> RecvBatch { self.physical.new_recv_batch() }
++        async fn recv_batch(&self, _: &mut RecvBatch, _: &CancellationToken) -> io::Result<usize> {
++            Err(io::ErrorKind::BrokenPipe.into())
++        }
++        async fn send_batch(&self, _: &[SendDatagram<'_>], _: &CancellationToken) -> io::Result<usize> {
++            self.sends.fetch_add(1, Ordering::AcqRel);
++            Err(io::ErrorKind::BrokenPipe.into())
++        }
++    }
++
++    #[tokio::test]
++    async fn explicit_path_datagram_io_failure_does_not_retry_physical_path() {
++        let peer_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
++        let peer_addr = peer_socket.local_addr().unwrap();
++        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
++        let local_addr = socket.local_addr().unwrap();
++        let attempts = Arc::new(AtomicUsize::new(0));
++        let drops = Arc::new(AtomicUsize::new(0));
++        let path = PathSocket::spawn_bound_io(
++            PathBinding { path_id: PathId::new(1), local_addr, peer_addr, network_generation: 1 },
++            PathSocketRole::Active,
++            Box::new(FailingPathIo {
++                physical: UdpBatchIo::new(socket, NetworkQualityTelemetry::default()).unwrap(),
++                sends: Arc::clone(&attempts),
++            }),
++            DirectEgressLease::hold_for_generation(LeaseDropCounter(Arc::clone(&drops)), 1),
++        ).unwrap();
++        let mut set = PathSocketSet::with_active(path).unwrap();
++        let data = SendDatagram {
++            payload: b"probe", source: local_addr, destination: peer_addr,
++            due_at: std::time::Instant::now(),
++        };
++        let result = set.io_for_send(local_addr, peer_addr).unwrap()
++            .send_batch(&[data], &CancellationToken::new()).await;
++        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
++        assert_eq!(attempts.load(Ordering::Acquire), 1);
++        let mut received = [0; 64];
++        assert_eq!(peer_socket.try_recv_from(&mut received).unwrap_err().kind(),
++            io::ErrorKind::WouldBlock);
++        let event = tokio::time::timeout(std::time::Duration::from_secs(1), set.recv_any())
++            .await.unwrap();
++        match event {
++            PathReceiveEvent::Failed { path_id, error } => {
++                assert_eq!(path_id, PathId::new(1));
++                assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
++            }
++            _ => panic!("expected the selected path error"),
++        }
++        set.shutdown_all().await;
++        assert_eq!(drops.load(Ordering::Acquire), 1);
++        assert!(StdUdpSocket::bind(local_addr).is_ok());
++    }
++
+     struct LeaseSocketClosedProbe {
+         local_addr: SocketAddr,
+         socket_was_closed: Arc<AtomicBool>,
