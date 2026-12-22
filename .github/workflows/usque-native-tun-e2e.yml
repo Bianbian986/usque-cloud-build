@@ -128,6 +128,11 @@ jobs:
           git apply "$route64_codec"
           cargo +1.97.1 test --locked -p usque-transport --lib route64_front_ipv6_udp_codec_roundtrip -- --color never | tee "$RUNNER_TEMP/route64-codec-result.txt"
           grep -F 'route64_front_ipv6_udp_codec_roundtrip ... ok' "$RUNNER_TEMP/route64-codec-result.txt"
+          route64_wg_roundtrip="$GITHUB_WORKSPACE/patches/route64-wireguard-ipv6-datagram-roundtrip.patch"
+          git apply --check "$route64_wg_roundtrip"
+          git apply "$route64_wg_roundtrip"
+          cargo +1.97.1 test --locked -p usque-transport --features wireguard --lib route64_ipv6_udp_roundtrip_through_authenticated_wireguard_session -- --color never | tee "$RUNNER_TEMP/route64-wg-result.txt"
+          grep -F 'route64_ipv6_udp_roundtrip_through_authenticated_wireguard_session ... ok' "$RUNNER_TEMP/route64-wg-result.txt"
       - name: Prepare independent helper and user namespaces
         shell: bash
         run: |
