@@ -1,0 +1,326 @@
+diff --git a/apps/usque_gui/lib/services/gemini_proxy_preference.dart b/apps/usque_gui/lib/services/gemini_proxy_preference.dart
+new file mode 100644
+--- /dev/null
++++ b/apps/usque_gui/lib/services/gemini_proxy_preference.dart
+@@ -0,0 +1,85 @@
++import 'dart:convert';
++import 'dart:io';
++
++/// Only this preference is editable; other application state is never touched.
++/// The UI requires explicit consent and asks the user to quit Gemini first.
++class GeminiProxyPreference {
++  GeminiProxyPreference(this.home);
++  final Directory home;
++  static const key = 'EnableProxyResolver';
++  static const maxBytes = 1024 * 1024;
++
++  Directory get _directory {
++    var directory = home;
++    for (final name in [
++      'Library', 'Application Support', 'com.google.GeminiMacOS',
++    ]) {
++      directory = Directory('${directory.path}/$name');
++      if (FileSystemEntity.typeSync(directory.path, followLinks: false) !=
++          FileSystemEntityType.directory) {
++        throw StateError('Missing or unsupported application directory');
++      }
++    }
++    return directory;
++  }
++
++  File get _file => File('${_directory.path}/sys_preferences.json');
++
++  GeminiProxySnapshot read() {
++    final file = _file;
++    final type = FileSystemEntity.typeSync(file.path, followLinks: false);
++    if (type == FileSystemEntityType.notFound) {
++      return GeminiProxySnapshot._(null, null, <String, dynamic>{});
++    }
++    if (type != FileSystemEntityType.file || file.lengthSync() > maxBytes) {
++      throw StateError('Unsupported preference file');
++    }
++    final raw = file.readAsStringSync();
++    final decoded = jsonDecode(raw);
++    if (decoded is! Map<String, dynamic> ||
++        (decoded.containsKey(key) && decoded[key] is! bool)) {
++      throw FormatException('Unsupported preference data');
++    }
++    return GeminiProxySnapshot._(raw, decoded[key] as bool?, decoded);
++  }
++
++  /// An absent value selects the app default. No other key is removed.
++  GeminiProxySnapshot apply(GeminiProxySnapshot expected, bool? value) {
++    final current = read();
++    if (current._raw != expected._raw) {
++      throw StateError('Preference changed; reopen to review');
++    }
++    if (current.value == value) return current;
++    final updated = Map<String, dynamic>.of(current._data);
++    if (value == null) {
++      updated.remove(key);
++    } else {
++      updated[key] = value;
++    }
++    final encoded = '${const JsonEncoder.withIndent('  ').convert(updated)}\n';
++    // The temporary directory is private and in the same filesystem.
++    // Restrict the staging file before writing any existing preferences.
++    final file = _file;
++    final stage = _directory.createTempSync('.proxy-preference-');
++    try {
++      final staged = File('${stage.path}/preferences.json')..createSync(exclusive: true);
++      final mode = Process.runSync('/bin/chmod', ['600', staged.path]);
++      if (mode.exitCode != 0) throw StateError('Cannot secure preference file');
++      staged.writeAsStringSync(encoded, flush: true);
++      if (read()._raw != expected._raw) {
++        throw StateError('Preference changed; reopen to review');
++      }
++      staged.renameSync(file.path);
++      return read();
++    } finally {
++      stage.deleteSync(recursive: true);
++    }
++  }
++}
++
++class GeminiProxySnapshot {
++  GeminiProxySnapshot._(this._raw, this.value, this._data);
++  final String? _raw;
++  final bool? value;
++  final Map<String, dynamic> _data;
++}
+diff --git a/apps/usque_gui/lib/screens/proxy_compatibility_screen.dart b/apps/usque_gui/lib/screens/proxy_compatibility_screen.dart
+new file mode 100644
+--- /dev/null
++++ b/apps/usque_gui/lib/screens/proxy_compatibility_screen.dart
+@@ -0,0 +1,144 @@
++import 'dart:io';
++import 'package:flutter/material.dart';
++import '../services/gemini_proxy_preference.dart';
++
++class ProxyCompatibilityScreen extends StatefulWidget {
++  const ProxyCompatibilityScreen({super.key});
++
++  @override
++  State<ProxyCompatibilityScreen> createState() => _ProxyCompatibilityScreenState();
++}
++
++class _ProxyCompatibilityScreenState extends State<ProxyCompatibilityScreen> {
++  GeminiProxyPreference? _preference;
++  GeminiProxySnapshot? _observed;
++  bool _failed = false;
++  bool _busy = false;
++
++  bool get _zh => Localizations.localeOf(context).languageCode == 'zh';
++  String _t(String zh, String en) => _zh ? zh : en;
++
++  @override
++  void initState() {
++    super.initState();
++    final home = Platform.environment['HOME'];
++    if (Platform.isMacOS && home != null && home.startsWith('/')) {
++      _preference = GeminiProxyPreference(Directory(home));
++    }
++    _refresh();
++  }
++
++  void _refresh() {
++    try {
++      _observed = _preference?.read();
++      _failed = _observed == null;
++    } catch (_) {
++      // Do not display raw preference contents or paths.
++      _observed = null;
++      _failed = true;
++    }
++  }
++
++  Future<void> _apply(bool? value) async {
++    final observed = _observed;
++    final preference = _preference;
++    if (_busy || observed == null || preference == null) return;
++    final approved = await showDialog<bool>(
++      context: context,
++      builder: (context) => AlertDialog(
++        title: Text(_t('修改 Gemini 代理偏好？', 'Change Gemini proxy preference?')),
++        content: Text(_t(
++          '请先彻底退出 Gemini。只修改其系统代理解析偏好，不更改账号、系统网络或其他设置。',
++          'Quit Gemini completely first. Only its system proxy resolver preference will change, not accounts, system networking or other settings.',
++        )),
++        actions: [
++          TextButton(onPressed: () => Navigator.pop(context, false),
++              child: Text(_t('取消', 'Cancel'))),
++          FilledButton(onPressed: () => Navigator.pop(context, true),
++              child: Text(_t('已退出，保存', 'Quit, save'))),
++        ],
++      ),
++    );
++    if (!mounted || approved != true) return;
++    setState(() => _busy = true);
++    try {
++      _observed = preference.apply(observed, value);
++      _failed = false;
++      if (mounted) {
++        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
++          content: Text(_t('已保存，请正常打开 Gemini 验证。', 'Saved. Open Gemini normally to verify.')),
++        ));
++      }
++    } catch (_) {
++      _failed = true;
++      _observed = null;
++    } finally {
++      if (mounted) setState(() => _busy = false);
++    }
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final observed = _observed;
++    return Scaffold(
++      appBar: AppBar(title: Text(_t('应用代理兼容', 'App proxy compatibility'))),
++      body: Center(
++        child: ConstrainedBox(
++          constraints: const BoxConstraints(maxWidth: 620),
++          child: Padding(
++            padding: const EdgeInsets.all(24),
++            child: Column(
++              crossAxisAlignment: CrossAxisAlignment.start,
++              children: [
++                Text('Gemini', style: Theme.of(context).textTheme.titleLarge),
++                const SizedBox(height: 12),
++                Text(_t(
++                  '使用应用本身的系统代理解析。仅在你明确选择后保存，连接和断开均不会自动改动其他应用。',
++                  'Use the app’s own system proxy resolver. Changes require your explicit choice and are never applied automatically on connect or disconnect.',
++                )),
++                const SizedBox(height: 16),
++                if (_failed)
++                  Text(_t(
++                    '无法安全读取或保存 Gemini 的偏好，请检查安装状态，并刷新后重试。',
++                    'Could not safely read or save Gemini preferences. Check installation and refresh.',
++                  ))
++                else if (observed != null)
++                  Text(_t('当前设置：', 'Current preference: ') +
++                      (switch (observed.value) {
++                        true => _t('启用', 'Enabled'),
++                        false => _t('关闭', 'Disabled'),
++                        null => _t('应用默认值', 'App default'),
++                      })),
++                const SizedBox(height: 16),
++                Wrap(
++                  spacing: 8,
++                  runSpacing: 8,
++                  children: [
++                    FilledButton(
++                      key: const ValueKey('gemini-proxy-enable'),
++                      onPressed: _busy || observed == null || observed.value == true
++                          ? null : () => _apply(true),
++                      child: Text(_t('启用', 'Enable')),
++                    ),
++                    OutlinedButton(
++                      onPressed: _busy || observed == null || observed.value == false
++                          ? null : () => _apply(false),
++                      child: Text(_t('关闭', 'Disable')),
++                    ),
++                    OutlinedButton(
++                      onPressed: _busy || observed == null || observed.value == null
++                          ? null : () => _apply(null),
++                      child: Text(_t('恢复应用默认', 'Reset to app default')),
++                    ),
++                    TextButton(onPressed: _busy ? null : () => setState(_refresh),
++                      child: Text(_t('刷新', 'Refresh'))),
++                  ],
++                ),
++              ],
++            ),
++          ),
++        ),
++      ),
++    );
++  }
++}
+diff --git a/apps/usque_gui/test/gemini_proxy_preference_test.dart b/apps/usque_gui/test/gemini_proxy_preference_test.dart
+new file mode 100644
+--- /dev/null
++++ b/apps/usque_gui/test/gemini_proxy_preference_test.dart
+@@ -0,0 +1,54 @@
++import 'dart:convert';
++import 'dart:io';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:usque/services/gemini_proxy_preference.dart';
++
++void main() {
++  late Directory home;
++  late File file;
++  late GeminiProxyPreference preference;
++  setUp(() {
++    home = Directory.systemTemp.createTempSync('proxy-preference-test-');
++    final folder = Directory('${home.path}/Library/Application Support/com.google.GeminiMacOS')
++        ..createSync(recursive: true);
++    file = File('${folder.path}/sys_preferences.json');
++    preference = GeminiProxyPreference(home);
++  });
++  tearDown(() => home.deleteSync(recursive: true));
++
++  test('explicit enable/disable/default preserves unrelated keys', () {
++    file.writeAsStringSync('{"unrelated":{"keep":42},"EnableProxyResolver":false}');
++    final enabled = preference.apply(preference.read(), true);
++    expect(enabled.value, true);
++    expect(jsonDecode(file.readAsStringSync())['unrelated'], {'keep':42});
++    final disabled = preference.apply(enabled, false);
++    expect(disabled.value, false);
++    expect(preference.apply(disabled, null).value, null);
++    expect(jsonDecode(file.readAsStringSync()), {'unrelated':{'keep':42}});
++  });
++
++  test('absent file is not created by reading', () {
++    final snapshot = preference.read();
++    expect(snapshot.value, null);
++    expect(file.existsSync(), false);
++    expect(preference.apply(snapshot, true).value, true);
++  });
++
++  test('stale snapshot and malformed values cannot overwrite', () {
++    file.writeAsStringSync('{}');
++    final snapshot = preference.read();
++    file.writeAsStringSync('{"changed":true}');
++    expect(() => preference.apply(snapshot, true), throwsStateError);
++    expect(file.readAsStringSync(), '{"changed":true}');
++    file.writeAsStringSync('{"EnableProxyResolver":"unknown"}');
++    expect(() => preference.read(), throwsFormatException);
++    expect(file.readAsStringSync(), '{"EnableProxyResolver":"unknown"}');
++  });
++
++  test('symlink is rejected', () {
++    final target = File('${home.path}/other.json')..writeAsStringSync('{}');
++    Link(file.path).createSync(target.path);
++    expect(() => preference.read(), throwsStateError);
++    expect(target.readAsStringSync(), '{}');
++  });
++}
+diff --git a/apps/usque_gui/lib/screens/settings_screen.dart b/apps/usque_gui/lib/screens/settings_screen.dart
+--- a/apps/usque_gui/lib/screens/settings_screen.dart
++++ b/apps/usque_gui/lib/screens/settings_screen.dart
+@@ -17,5 +17,6 @@
+ import 'geo_direct_settings_screen.dart';
+ import 'network_quality_screen.dart';
+ import 'per_app_proxy_screen.dart';
++import 'proxy_compatibility_screen.dart';
+ 
+ class SettingsScreen extends StatefulWidget {
+@@ -190,6 +191,17 @@
+                 ContentGroup(
+                   title: strings.get('tools_group'),
+                   children: [
++                    if (defaultTargetPlatform == TargetPlatform.macOS)
++                      LinkRow(
++                        icon: LucideIcons.slidersHorizontal,
++                        title: Localizations.localeOf(context).languageCode == 'zh'
++                            ? '应用代理兼容'
++                            : 'App proxy compatibility',
++                        onTap: () => _open(
++                          context,
++                          const ProxyCompatibilityScreen(),
++                        ),
++                      ),
+                     if (controller.engineCapabilities?.networkQuality ?? false)
+                       LinkRow(
+                         icon: LucideIcons.gauge,
