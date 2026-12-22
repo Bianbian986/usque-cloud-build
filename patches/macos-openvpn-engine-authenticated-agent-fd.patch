@@ -1,0 +1,256 @@
+diff --git a/crates/usque-engine/src/macos_socket.rs b/crates/usque-engine/src/macos_socket.rs
+--- a/crates/usque-engine/src/macos_socket.rs
++++ b/crates/usque-engine/src/macos_socket.rs
+@@ -95,6 +95,29 @@
+                 .and_then(usque_core::endpoint_subscriptions::canonical_public_domain),
+         })
+     }
++    /// Test-gated bridge for a profile already scoped by the independent
++    /// PrepareStandaloneOpenVpn transaction. No arbitrary purpose or peer
++    /// choice, no dial through the public WARP socket purpose path.
++    #[cfg(test)]
++    pub(super) async fn prepare_standalone_openvpn_udp(
++        &self,
++        imported: &usque_core::chain_exit::StandaloneOpenVpnProfile,
++        generation: u64,
++    ) -> Result<usque_transport::OpenVpnEndpointUdp, String> {
++        let peer = imported.peer();
++        let (fd, lease, local) = self.open_with_purpose(
++            peer, 17, p::MacosSocketPurpose::OpenVpnEndpoint, generation,
++        ).await?;
++        let socket = UdpSocket::from(fd);
++        if socket.local_addr().map_err(|e| e.to_string())? != local {
++            return Err("physical socket address mismatch".into());
++        }
++        let socket = tokio::net::UdpSocket::from_std(socket)
++            .map_err(|e| e.to_string())?;
++        usque_transport::OpenVpnEndpointUdp::from_prepared(
++            socket, lease, peer, generation,
++        ).map_err(|e| e.to_string())
++    }
+     pub fn observe(&self, status: &p::MacosPlatformStatus) -> bool {
+         let current = status.fence.as_ref() == Some(&self.fence)
+             && !status.recovery_pending
+diff --git a/crates/usque-engine/Cargo.toml b/crates/usque-engine/Cargo.toml
+--- a/crates/usque-engine/Cargo.toml
++++ b/crates/usque-engine/Cargo.toml
+@@ -53,7 +53,10 @@
+ [dev-dependencies]
+ tokio = { workspace = true, features = ["test-util"] }
+ base64.workspace = true
+ p256.workspace = true
+ 
++[target.'cfg(target_os = "macos")'.dev-dependencies]
++usque-openvpn = { path = "../usque-openvpn", features = ["interop-test"] }
++
+ [lints]
+ workspace = true
+diff --git a/Cargo.lock b/Cargo.lock
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3124,7 +3124,8 @@
+  "usque-core",
+  "usque-geo",
+  "usque-ipc",
+  "usque-macos-runtime",
++ "usque-openvpn",
+  "usque-platform",
+  "usque-transport",
+  "uuid",
+diff --git a/crates/usque-engine/src/macos_agent/request_tests.rs b/crates/usque-engine/src/macos_agent/request_tests.rs
+--- a/crates/usque-engine/src/macos_agent/request_tests.rs
++++ b/crates/usque-engine/src/macos_agent/request_tests.rs
+@@ -526,3 +526,193 @@
+         server.join().unwrap();
+     }
+ }
++
++#[tokio::test]
++#[ignore = "controlled hosted Mac loopback alias required"]
++async fn standalone_openvpn_engine_agent_fd_authenticated_roundtrip() {
++    use usque_core::chain_exit::{ImportSecrets, StandaloneOpenVpnProfile};
++    use usque_openvpn::{Event, interop_tests::UdpFixture};
++    use tokio::time::timeout;
++    use tokio_util::sync::CancellationToken;
++
++    // Explicitly isolated documentation-address alias on the disposable
++    // hosted Mac. The peer below transfers a connected descriptor by the
++    // real Engine IPC stack; the root Agent has a separate real socket test.
++    const CA: &str = include_str!("../../../usque-openvpn/tests/fixtures/ca.crt");
++    const CERT: &str = include_str!("../../../usque-openvpn/tests/fixtures/client.crt");
++    const KEY: &str = include_str!("../../../usque-openvpn/tests/fixtures/client.key");
++    let peer = tokio::net::UdpSocket::bind("192.0.2.42:0").await.unwrap();
++    let endpoint = peer.local_addr().unwrap();
++    let raw = format!(
++        "client\ndev tun\nproto udp\nremote {} {}\ncipher AES-128-CBC\ndata-ciphers AES-128-CBC\nauth SHA1\ntls-version-min 1.2\nremote-cert-tls server\n<ca>\n{CA}</ca>\n<cert>\n{CERT}</cert>\n<key>\n{KEY}</key>\n",
++        endpoint.ip(), endpoint.port(),
++    );
++    let profile = StandaloneOpenVpnProfile::prepare(&ImportSecrets::new(raw), endpoint).unwrap();
++    let fence = p::MacosFence {
++        session_id: Uuid::from_u128(17).to_string(),
++        configuration: 3,
++        network: 9,
++    };
++    let profile_id = Uuid::from_u128(18);
++    let (client, socket) = local_pair();
++    socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
++    client.socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
++    let protector = crate::macos_socket::MacSocketProtector::new(
++        client.clone(), fence.clone(),
++        &p::PhysicalNetworkInfo {
++            generation: fence.network,
++            interfaces: vec![p::PhysicalInterface {
++                address_family_mask: 1,
++                dns_servers: vec!["127.0.0.1:53".into()],
++                ..Default::default()
++            }],
++        },
++        vec![], None,
++    ).unwrap();
++    let expected_fence = fence.clone();
++    let (released, release) = tokio::sync::oneshot::channel();
++    let (local_tx, local_rx) = tokio::sync::oneshot::channel();
++    let server = std::thread::spawn(move || {
++        let empty = || p::MacosAgentResponse {
++            failure: 0, payload: Some(Payload::Empty(p::Empty {})),
++        };
++        assert_eq!(respond(&socket, 1, empty()), Operation::PrepareStandaloneOpenVpn(
++            p::MacosStandaloneOpenVpnPrepare {
++                fence: Some(expected_fence.clone()),
++                profile_id: profile_id.to_string(),
++                udp_endpoint: endpoint.to_string(),
++            }
++        ));
++        let (id, request) = receive_request(&socket, 2);
++        assert_eq!(request, Operation::CreateSocket(p::MacosSocketRequest {
++            fence: Some(expected_fence.clone()),
++            remote_endpoint: endpoint.to_string(),
++            protocol: 17,
++            purpose: p::MacosSocketPurpose::OpenVpnEndpoint as i32,
++        }));
++        let udp = std::net::UdpSocket::bind("192.0.2.42:0").unwrap();
++        udp.set_nonblocking(true).unwrap();
++        let index = unsafe { libc::if_nametoindex(c"lo0".as_ptr()) };
++        assert_ne!(index, 0);
++        assert_eq!(unsafe {
++            libc::setsockopt(udp.as_raw_fd(), libc::IPPROTO_IP, libc::IP_BOUND_IF,
++                (&index as *const u32).cast(), std::mem::size_of_val(&index) as _)
++        }, 0);
++        udp.connect(endpoint).unwrap();
++        let caller = udp.local_addr().unwrap();
++        local_tx.send(caller).unwrap();
++        let info = p::MacosDescriptor {
++            fence: Some(expected_fence.clone()),
++            interface_index: index,
++            interface_name: "lo0".into(),
++            protocol: 17,
++            local_endpoint: caller.to_string(),
++            remote_endpoint: endpoint.to_string(),
++            lease_id: 37,
++        };
++        let fd: OwnedFd = udp.into();
++        verify_socket(&fd, &info, endpoint, 17).unwrap();
++        send_reply(&socket, id, p::MacosAgentResponse {
++            failure: 0, payload: Some(Payload::Descriptor(info)),
++        }, Some(&fd));
++        drop(fd);
++        let (id, request) = receive_request(&socket, 3);
++        assert_eq!(request, Operation::ReleaseSocket(p::MacosReleaseSocket {
++            fence: Some(expected_fence.clone()), lease_id: 37,
++        }));
++        // The transferred descriptor must be gone before releasing the lease.
++        let _rebound = std::net::UdpSocket::bind(caller).unwrap();
++        send_reply(&socket, id, empty(), None);
++        released.send(()).unwrap();
++        assert_eq!(respond(&socket, 4, empty()), Operation::Disconnect(expected_fence));
++        let status = p::MacosPlatformStatus {
++            protocol_version: PROTOCOL_VERSION,
++            agent_version: env!("CARGO_PKG_VERSION").into(),
++            architecture: std::env::consts::ARCH.into(),
++            phase: p::AgentPhase::Clean as i32,
++            ..Default::default()
++        };
++        assert!(matches!(respond(&socket, 5, p::MacosAgentResponse {
++            failure: 0, payload: Some(Payload::Status(status)),
++        }), Operation::Status(_)));
++        socket
++    });
++    client.empty(standalone_openvpn_prepare_operation(fence.clone(), profile_id, &profile))
++        .await.unwrap();
++    // A stale epoch may not even enqueue a descriptor request.
++    assert!(protector.prepare_standalone_openvpn_udp(&profile, fence.network - 1)
++        .await.is_err());
++    let io = protector.prepare_standalone_openvpn_udp(&profile, fence.network)
++        .await.unwrap();
++    let caller = local_rx.await.unwrap();
++    let mut session = io.start_imported_session(profile).unwrap();
++    let (transport, mut ip) = session.split_packet_outputs().unwrap();
++    let generation = timeout(Duration::from_secs(5), async {
++        loop {
++            match session.next_event().await.unwrap() {
++                Event::Dial { generation } => break generation,
++                Event::State { error: true, name, .. } => panic!("OpenVPN: {name}"),
++                Event::Stopped => panic!("stopped before dial"),
++                _ => {}
++            }
++        }
++    }).await.unwrap();
++    let stop = CancellationToken::new();
++    let task = tokio::spawn(io.drive(session.input(), transport, generation, stop.clone()));
++    let fixture = UdpFixture::new();
++    let expected = UdpFixture::ip_packet(0);
++    let mut wire = [0; 2048];
++    let mut configured = false;
++    let mut connected = false;
++    let mut submitted = false;
++    timeout(Duration::from_secs(10), async {
++        loop {
++            while let len @ 1.. = fixture.pop(&mut wire) {
++                assert_eq!(peer.send_to(&wire[..len], caller).await.unwrap(), len);
++            }
++            if configured && connected && !submitted {
++                session.input().send_ip(generation, &expected).await.unwrap();
++                submitted = true;
++            }
++            tokio::select! {
++                frame = peer.recv_from(&mut wire) => {
++                    let (n, source) = frame.unwrap();
++                    assert_eq!(source, caller);
++                    fixture.receive(&wire[..n]);
++                }
++                event = session.next_event() => match event.unwrap() {
++                    Event::Network { .. } => configured = true,
++                    Event::State { name, error, fatal, .. } => {
++                        assert!(!error && !fatal, "OpenVPN: {name}");
++                        connected |= name == "CONNECTED";
++                    }
++                    Event::Stopped => panic!("stopped before authenticated transfer"),
++                    _ => {}
++                },
++                output = ip.next_event() => match output.unwrap() {
++                    Event::IpPacket { packet, .. } => {
++                        assert!(submitted);
++                        assert_eq!(packet.as_ref(), expected.as_slice());
++                        break;
++                    }
++                    Event::Stopped => panic!("IP output stopped before transfer"),
++                    _ => {}
++                }
++            }
++        }
++    }).await.unwrap();
++    assert_eq!(fixture.received_ip_packets(), 1);
++    stop.cancel();
++    timeout(Duration::from_secs(2), task).await.unwrap().unwrap().unwrap();
++    timeout(Duration::from_secs(5), async {
++        loop {
++            if matches!(session.next_event().await.unwrap(), Event::Stopped) { break; }
++        }
++    }).await.unwrap();
++    session.shutdown().await.unwrap();
++    timeout(Duration::from_secs(3), release).await.unwrap().unwrap();
++    client.empty(Operation::Disconnect(fence)).await.unwrap();
++    assert!(clean(&client.status().await.unwrap()));
++    client.abandon();
++    server.join().unwrap();
++}
