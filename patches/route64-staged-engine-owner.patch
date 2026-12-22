@@ -1,0 +1,209 @@
+diff --git a/crates/usque-transport/src/route64_front_session.rs b/crates/usque-transport/src/route64_front_session.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/usque-transport/src/route64_front_session.rs
+@@ -0,0 +1,73 @@
++//! Release-gated ownership boundary for a front transport and its H3 session.
++#![allow(dead_code, reason = "not yet selected by production engine settings")]
++use tokio::net::UdpSocket;
++use tokio_util::sync::CancellationToken;
++use usque_core::{CongestionControlAlgorithm, chain_exit::WireGuardIpv6Front};
++use crate::{DirectEgressLease, H3Driver, H3ReceiveHalf, H3SendHalf, MasqueTlsIdentity, TransportError};
++use crate::h3::H3ConnectSettings;
++use crate::wireguard::front_owner::{Coordinator, Outer};
++
++/// This owns only a previously authorized, connected physical socket.
++/// No socket creation, route changes, or physical fallback is available here.
++pub struct Route64FrontSession {
++    // Close the inner data path before dropping the front owner.
++    driver: Option<H3Driver>,
++    send: Option<H3SendHalf>,
++    receive: Option<H3ReceiveHalf>,
++    owner: Coordinator,
++    generation: u64,
++    stopping: bool,
++}
++
++impl Route64FrontSession {
++    pub async fn start(front: WireGuardIpv6Front, socket: UdpSocket, lease: DirectEgressLease,
++        generation: u64, local_port: u16, cancel: CancellationToken) -> Result<Self, String> {
++        let owner = Coordinator::start(front, Outer { socket, lease }, generation, local_port, cancel).await?;
++        Ok(Self { driver: None, send: None, receive: None, owner, generation, stopping: false })
++    }
++
++    pub fn generation(&self) -> u64 { self.generation }
++
++    /// Attempt exactly the selected H3 path once. Failed or canceled handshakes
++    /// leave the front owner available for explicit cleanup.
++    pub async fn attach_h3(&mut self, generation: u64, sni: &str, identity: &MasqueTlsIdentity,
++        inner_mtu: usize, congestion_control: CongestionControlAlgorithm,
++        cancel: CancellationToken) -> Result<(), TransportError> {
++        if self.stopping || self.driver.is_some() || generation != self.generation {
++            return Err(TransportError::TunnelClosed);
++        }
++        let tunnel = self.owner.connect(sni, identity, H3ConnectSettings { inner_mtu, congestion_control }, cancel).await?;
++        if tunnel.migration_handle().enabled() {
++            tunnel.shutdown().await;
++            return Err(TransportError::TunnelClosed);
++        }
++        let (send, receive, driver, _) = tunnel.into_parts();
++        self.driver = Some(driver);
++        self.send = Some(send);
++        self.receive = Some(receive);
++        Ok(())
++    }
++
++    pub async fn send_packet(&mut self, generation: u64, packet: &[u8]) -> Result<(), TransportError> {
++        if self.stopping || generation != self.generation { return Err(TransportError::TunnelClosed); }
++        self.send.as_mut().ok_or(TransportError::TunnelClosed)?.send_packet(packet).await
++    }
++
++    pub async fn receive_packet(&mut self, generation: u64) -> Result<bytes::Bytes, TransportError> {
++        if self.stopping || generation != self.generation { return Err(TransportError::TunnelClosed); }
++        self.receive.as_mut().ok_or(TransportError::TunnelClosed)?.receive_packet().await
++    }
++
++    /// Preserve the driver handle across cancellation; only release the outer
++    /// transport after the inner driver has actually joined.
++    pub async fn stop(&mut self) -> Result<(), String> {
++        self.stopping = true;
++        self.send.take();
++        self.receive.take();
++        if let Some(driver) = self.driver.as_mut() {
++            let _ = driver.join_after_cancel().await;
++        }
++        self.driver.take();
++        self.owner.stop().await
++    }
++}
+diff --git a/crates/usque-engine/src/route64_front_slot.rs b/crates/usque-engine/src/route64_front_slot.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/usque-engine/src/route64_front_slot.rs
+@@ -0,0 +1,45 @@
++//! Owner slot for staged IPv6 front sessions. No startup path calls this yet.
++#![allow(dead_code, reason = "release-gated pending dedicated Agent physical authorization")]
++use usque_transport::Route64FrontSession;
++
++#[derive(Default)]
++pub(crate) struct FrontSlot {
++    owner: Option<Route64FrontSession>,
++}
++
++impl FrontSlot {
++    pub(crate) fn publish(&mut self, owner: Route64FrontSession, expected_generation: u64)
++        -> Result<(), Route64FrontSession> {
++        if self.owner.is_some() || owner.generation() != expected_generation { return Err(owner); }
++        self.owner = Some(owner);
++        Ok(())
++    }
++
++    pub(crate) fn active(&mut self, generation: u64) -> Option<&mut Route64FrontSession> {
++        self.owner.as_mut().filter(|owner| owner.generation() == generation)
++    }
++
++    /// Keep the owner on failure so another mode cannot overwrite cleanup evidence.
++    pub(crate) async fn stop(&mut self, generation: u64) -> Result<(), String> {
++        let Some(owner) = self.owner.as_mut() else { return Ok(()); };
++        if owner.generation() != generation { return Err("stale front generation".into()); }
++        owner.stop().await?;
++        self.owner.take();
++        Ok(())
++    }
++
++    pub(crate) fn is_empty(&self) -> bool { self.owner.is_none() }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[tokio::test]
++    async fn empty_front_slot_disconnect_is_idempotent() {
++        let mut slot = FrontSlot::default();
++        assert!(slot.active(1).is_none());
++        slot.stop(1).await.unwrap();
++        slot.stop(2).await.unwrap();
++        assert!(slot.is_empty());
++    }
++}
+diff --git a/crates/usque-transport/src/lib.rs b/crates/usque-transport/src/lib.rs
+--- a/crates/usque-transport/src/lib.rs
++++ b/crates/usque-transport/src/lib.rs
+@@ -74,3 +74,7 @@
+ #[cfg(feature = "wireguard")]
+ mod wireguard;
++#[cfg(feature = "wireguard")]
++mod route64_front_session;
++#[cfg(feature = "wireguard")]
++pub use route64_front_session::Route64FrontSession;
+ pub use system_proxy::{
+diff --git a/crates/usque-engine/src/lib.rs b/crates/usque-engine/src/lib.rs
+--- a/crates/usque-engine/src/lib.rs
++++ b/crates/usque-engine/src/lib.rs
+@@ -78,3 +78,5 @@
+ mod protected_chain;
++#[cfg(all(target_os = "macos", feature = "wireguard"))]
++mod route64_front_slot;
+ #[cfg(test)]
+ mod protected_chain_tests;
+diff --git a/crates/usque-transport/src/h3.rs b/crates/usque-transport/src/h3.rs
+--- a/crates/usque-transport/src/h3.rs
++++ b/crates/usque-transport/src/h3.rs
+@@ -293,5 +293,14 @@
++    #[cfg(feature = "wireguard")]
++    pub(crate) async fn join_after_cancel(&mut self) {
++        self.cancellation.cancel();
++        if let Some(task) = self.task.as_mut() {
++            let _ = task.await;
++        }
++        self.task.take();
++    }
++
+     pub async fn wait(mut self) -> Result<(), TransportError> {
+         let task = self
+             .task
+             .take()
+             .expect("H3 driver task is present until wait");
+diff --git a/crates/usque-transport/src/wireguard/tests.rs b/crates/usque-transport/src/wireguard/tests.rs
+--- a/crates/usque-transport/src/wireguard/tests.rs
++++ b/crates/usque-transport/src/wireguard/tests.rs
+@@ -1110,20 +1110,20 @@
+-            let outer = Outer { socket: client, lease: DirectEgressLease::hold_for_generation(
+-                ClosedPortProbe(c, closed.clone()), OUTER_GENERATION) };
+-            let mut owner = Coordinator::start(profile(s, remote), outer, OUTER_GENERATION, local.port(), CancellationToken::new()).await.unwrap();
+-            assert!(!closed.load(Ordering::Acquire));
+-            let tunnel = timeout(Duration::from_secs(5),
+-                owner.connect("owned-path.test", &client_identity, H3ConnectSettings { inner_mtu: 1280, congestion_control: usque_core::CongestionControlAlgorithm::default() }, CancellationToken::new())).await.unwrap().unwrap();
+-            assert!(!tunnel.migration_handle().enabled());
+-            // The selected coordinator is one-shot; no second path/fallback.
+-            assert!(owner.connect("owned-path.test", &client_identity, H3ConnectSettings { inner_mtu: 1280, congestion_control: usque_core::CongestionControlAlgorithm::default() }, CancellationToken::new()).await.is_err());
+-            let (mut send, mut receive, driver, _) = tunnel.into_parts();
+-            let data = packet([172, 16, 0, 2], [172, 16, 0, 3], 128);
+-            timeout(Duration::from_secs(3), send.send_packet(&data)).await.unwrap().unwrap();
+-            let echoed = timeout(Duration::from_secs(3), receive.receive_packet()).await.unwrap().unwrap();
+-            assert_eq!(echoed.as_ref(), data);
+-            driver.shutdown().await;
+-            owner.stop().await.unwrap();
+-            owner.stop().await.unwrap();
+-            assert!(closed.load(Ordering::Acquire), "outer socket must close before its lease");
+-            assert!(owner.input.push(2, GENERATION, &[]).await.is_err());
++            let lease = DirectEgressLease::hold_for_generation(ClosedPortProbe(c, closed.clone()), OUTER_GENERATION);
++            let mut owner = crate::Route64FrontSession::start(profile(s, remote), client, lease,
++                OUTER_GENERATION, local.port(), CancellationToken::new()).await.unwrap();
++            assert!(!closed.load(Ordering::Acquire));
++            let cc = usque_core::CongestionControlAlgorithm::default();
++            assert!(owner.attach_h3(OUTER_GENERATION + 1, "owned-path.test", &client_identity, 1280, cc, CancellationToken::new()).await.is_err());
++            timeout(Duration::from_secs(5), owner.attach_h3(OUTER_GENERATION, "owned-path.test",
++                &client_identity, 1280, usque_core::CongestionControlAlgorithm::default(), CancellationToken::new())).await.unwrap().unwrap();
++            assert!(owner.attach_h3(OUTER_GENERATION, "owned-path.test", &client_identity, 1280,
++                usque_core::CongestionControlAlgorithm::default(), CancellationToken::new()).await.is_err());
++            let data = packet([172, 16, 0, 2], [172, 16, 0, 3], 128);
++            assert!(owner.send_packet(OUTER_GENERATION + 1, &data).await.is_err());
++            timeout(Duration::from_secs(3), owner.send_packet(OUTER_GENERATION, &data)).await.unwrap().unwrap();
++            let echoed = timeout(Duration::from_secs(3), owner.receive_packet(OUTER_GENERATION)).await.unwrap().unwrap();
++            assert_eq!(echoed.as_ref(), data);
++            owner.stop().await.unwrap();
++            owner.stop().await.unwrap();
++            assert!(closed.load(Ordering::Acquire), "outer socket must close before its lease");
++            assert!(owner.send_packet(OUTER_GENERATION, &data).await.is_err());
+             halt_peer.cancel();
