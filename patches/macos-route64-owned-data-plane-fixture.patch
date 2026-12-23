@@ -1,0 +1,202 @@
+diff --git a/crates/usque-transport/src/data_plane.rs b/crates/usque-transport/src/data_plane.rs
+--- a/crates/usque-transport/src/data_plane.rs
++++ b/crates/usque-transport/src/data_plane.rs
+@@ -354,6 +354,41 @@
+             }
+         }
+     }
++    /// Hosted fixture only: reuse the existing packet mux and frontends with
++    /// an already authenticated, independently owned carrier. No physical dial.
++    #[cfg(all(target_os = "macos", feature = "route64-fixture", feature = "wireguard"))]
++    pub(crate) async fn start_over_route64_fixture(
++        profile: &Profile, identity: &MasqueTlsIdentity,
++        tunnel: crate::netstack::ManagedTunnelRuntime,
++        protector: Arc<dyn SocketProtector>,
++    ) -> Result<Self, TransportError> {
++        if profile.chain_enabled() || profile.data_plane != DataPlaneMode::ConnectIp {
++            return Err(TransportError::UnsupportedOperatingMode);
++        }
++        let network = FinalNetworkParameters {
++            ipv4: Some(identity.assigned_ipv4),
++            ipv6: Some(identity.assigned_ipv6),
++            mtu: profile.mtu,
++            dns_servers: profile.dns_servers.clone(),
++        };
++        let warp = MasqueRuntime::start_over_bound_tunnel(
++            profile, tunnel, (identity.assigned_ipv4, identity.assigned_ipv6),
++            protector, Arc::new(GeoDirectPolicy::disabled()), None,
++        ).await?;
++        Ok(Self {
++            endpoint_pool: identity.endpoint_pool(),
++            endpoint_preset_tier: identity.endpoint_preset_tier().ok(),
++            inner: RuntimeInner::ConnectIp(Box::new(warp)),
++            gate: None,
++            warp_network: network,
++            final_blocked: false,
++            stopped: false,
++            transition_status: GateStatus::default(),
++            pending_frontends: None,
++            activation_deadline: None,
++            prebound_frontends: None,
++        })
++    }
+     pub async fn start_with_geo_policy(
+         profile: &Profile,
+         identity: MasqueTlsIdentity,
+diff --git a/crates/usque-transport/src/route64_front_session.rs b/crates/usque-transport/src/route64_front_session.rs
+--- a/crates/usque-transport/src/route64_front_session.rs
++++ b/crates/usque-transport/src/route64_front_session.rs
+@@ -71,3 +71,144 @@
+         self.owner.stop().await
+     }
+ }
++
++// Held alongside the actual DataPlaneRuntime, not inside its abort-on-cancel
++// task list. This is the future MacAgentRuntime ownership seam, tested only
++// in the disposable fixture feature. The Agent still owns the outer grant.
++#[cfg(all(target_os = "macos", feature = "route64-fixture"))]
++pub struct Route64DataPlaneFixture {
++    pub runtime: crate::DataPlaneRuntime,
++    session: Route64FrontSession,
++    cancellation: CancellationToken,
++    send_task: Option<tokio::task::JoinHandle<()>>,
++    receive_task: Option<tokio::task::JoinHandle<()>>,
++    shutdown_failure: Option<String>,
++}
++
++#[cfg(all(target_os = "macos", feature = "route64-fixture"))]
++impl Route64DataPlaneFixture {
++    /// A failed mux start returns the still-owned front to its caller for
++    /// explicit shutdown; do not let an error silently discard the lease.
++    pub async fn start(
++        mut session: Route64FrontSession, expected_generation: u64,
++        profile: &usque_core::Profile, identity: &MasqueTlsIdentity,
++        protector: std::sync::Arc<dyn crate::SocketProtector>,
++    ) -> Result<Self, (Route64FrontSession, TransportError)> {
++        use crate::netstack::{ManagedTunnelRuntime, RuntimePath, RuntimeHealth};
++        use crate::packet_batch::PacketBatch;
++        for (name, value) in [("USQUE_DISPOSABLE_MAC", "1"),
++            ("GITHUB_ACTIONS", "true"), ("RUNNER_ENVIRONMENT", "github-hosted")] {
++            assert_eq!(std::env::var(name).as_deref(), Ok(value));
++        }
++        if session.stopping || session.generation != expected_generation
++            || session.driver.is_none() || session.send.is_none() || session.receive.is_none() {
++            return Err((session, TransportError::TunnelClosed));
++        }
++        let path = RuntimePath {
++            transport: usque_core::Transport::Http3,
++            endpoint_family: usque_core::AddressFamily::Ipv6,
++            ipv4_available: true,
++            ipv6_available: true,
++        };
++        let (tunnel, mut channels) = ManagedTunnelRuntime::for_external_packets(
++            path, crate::NetworkQualityTelemetry::default(),
++        );
++        let runtime = match crate::DataPlaneRuntime::start_over_route64_fixture(
++            profile, identity, tunnel, protector).await {
++            Ok(value) => value,
++            Err(error) => return Err((session, error)),
++        };
++        let mut send = session.send.take().expect("validated H3 send");
++        let mut receive = session.receive.take().expect("validated H3 receive");
++        let mut outgoing = channels.outgoing.take().expect("one outgoing receiver");
++        let cancellation = channels.cancellation.clone();
++        let report_failure = |cancel: CancellationToken, failure: tokio::sync::watch::Sender<Option<String>>,
++            health: tokio::sync::watch::Sender<RuntimeHealth>| {
++            move || {
++                if !cancel.is_cancelled() {
++                    let message = "Route64 fixture packet carrier closed".to_owned();
++                    failure.send_replace(Some(message.clone()));
++                    health.send_replace(RuntimeHealth::Failed {
++                        last_path: path, reconnect_count: 0, message,
++                        failure: TransportError::TunnelClosed.failure(None, None),
++                    });
++                    cancel.cancel();
++                }
++            }
++        };
++        let send_task = {
++            let cancel = cancellation.clone();
++            let fail = report_failure(cancel.clone(), channels.failure.clone(), channels.health.clone());
++            let counters = channels.counters.clone();
++            tokio::spawn(async move {
++                loop {
++                    let packet = tokio::select! {
++                        biased;
++                        _ = cancel.cancelled() => break,
++                        packet = outgoing.recv() => match packet { Some(packet) => packet, None => {fail(); break;} },
++                    };
++                    let result = tokio::select! {
++                        biased;
++                        _ = cancel.cancelled() => break,
++                        result = send.send_packet(packet.as_ref()) => result,
++                    };
++                    if result.is_err() { fail(); break; }
++                    counters.record_sent(packet.len());
++                }
++            })
++        };
++        let receive_task = {
++            let cancel = cancellation.clone();
++            let fail = report_failure(cancel.clone(), channels.failure.clone(), channels.health.clone());
++            let counters = channels.counters.clone();
++            let incoming = channels.incoming;
++            tokio::spawn(async move {
++                loop {
++                    let packet = tokio::select! {
++                        biased;
++                        _ = cancel.cancelled() => break,
++                        result = receive.receive_packet() => match result { Ok(packet) => packet, Err(_) => {fail(); break;} },
++                    };
++                    let len = packet.len();
++                    let result = tokio::select! {
++                        biased;
++                        _ = cancel.cancelled() => break,
++                        result = incoming.send_observed(PacketBatch::single(packet), len) => result,
++                    };
++                    if result.is_err() { fail(); break; }
++                    counters.record_received(len);
++                }
++            })
++        };
++        Ok(Self {runtime, session, cancellation, send_task: Some(send_task), receive_task: Some(receive_task), shutdown_failure: None})
++    }
++
++    /// Cancellation is explicit and idempotent. A timed-out or failed join
++    /// retains ownership; never claim clean Agent recovery from an aborted pump.
++    pub async fn shutdown(&mut self, expected_generation: u64) -> Result<(), String> {
++        if expected_generation != self.session.generation {
++            return Err("stale Route64 data plane generation".into());
++        }
++        if let Some(failure) = &self.shutdown_failure { return Err(failure.clone()); }
++        self.runtime.shutdown().await;
++        self.cancellation.cancel();
++        for task in [&mut self.send_task, &mut self.receive_task] {
++            if let Some(handle) = task.as_mut() {
++                let joined = tokio::time::timeout(std::time::Duration::from_secs(3), handle).await
++                    .map_err(|_| "Route64 packet pump shutdown timeout".to_owned())?;
++                task.take();
++                if joined.is_err() {
++                    let failure = "Route64 packet pump failed".to_owned();
++                    self.shutdown_failure = Some(failure.clone());
++                    return Err(failure);
++                }
++            }
++        }
++        self.session.stop().await
++    }
++}
++
++#[cfg(all(target_os = "macos", feature = "route64-fixture"))]
++impl Drop for Route64DataPlaneFixture {
++    fn drop(&mut self) { self.cancellation.cancel(); }
++}
+diff --git a/crates/usque-transport/src/lib.rs b/crates/usque-transport/src/lib.rs
+--- a/crates/usque-transport/src/lib.rs
++++ b/crates/usque-transport/src/lib.rs
+@@ -77,3 +77,5 @@
+ #[cfg(feature = "wireguard")]
+ pub use route64_front_session::Route64FrontSession;
++#[cfg(all(target_os = "macos", feature = "wireguard", feature = "route64-fixture"))]
++pub use route64_front_session::Route64DataPlaneFixture;
+ pub use system_proxy::{
