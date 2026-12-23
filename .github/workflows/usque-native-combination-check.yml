@@ -1,0 +1,47 @@
+name: Native edition - exact verified combination compile only
+on:
+  push:
+    branches: [dev/usque-native-edition]
+    paths:
+      - '.github/workflows/usque-native-combination-check.yml'
+      - 'tools/check_native_combination_plan.py'
+      - 'docs/native-combination-test-plan.json'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-exact-combination-compile
+  cancel-in-progress: false
+jobs:
+  combination:
+    runs-on: macos-26
+    timeout-minutes: 40
+    env:
+      RUNNER_ENVIRONMENT: ${{ runner.environment }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GeorgeXie2333/usque-app
+          ref: f0358c5638929e7ad76565fcbdf3a38270498bda
+          path: upstream
+          persist-credentials: false
+      - name: Verify manifest only; refuse non-hosted or privileged runners
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_ACTIONS" = true
+          test "$(uname -s)" = Darwin
+          test "$(uname -m)" = arm64
+          test "$(id -u)" != 0
+          python3 tools/check_native_combination_plan.py --validate-only
+      - name: Install pinned Rust toolchain for compile only
+        run: rustup toolchain install 1.97.1 --profile minimal
+      - name: Apply exact ordered blobs and compile ordinary Engine and Agent
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/check_native_combination_plan.py --upstream upstream --compile
