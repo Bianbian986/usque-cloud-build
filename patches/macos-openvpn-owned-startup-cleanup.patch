@@ -1,0 +1,185 @@
+diff --git a/crates/usque-engine/src/macos_agent.rs b/crates/usque-engine/src/macos_agent.rs
+--- a/crates/usque-engine/src/macos_agent.rs
++++ b/crates/usque-engine/src/macos_agent.rs
+@@ -48,9 +48,9 @@
+     connection: Arc<Mutex<Option<Connection>>>,
+ }
+ 
+-// Keep this bridge test-only until the Engine owns the native session and
+-// can prove the matching Agent transaction is torn down after every exit.
+-#[cfg(test)]
++// The operation encodes only the exact validated numeric peer. Agent-side
++// production release dispatch remains closed independently of this helper.
++#[allow(dead_code)]
+ fn standalone_openvpn_prepare_operation(
+     fence: p::MacosFence,
+     profile_id: Uuid,
+@@ -63,6 +63,76 @@
+     })
+ }
+ 
++type StandaloneOwnedDial = (
++    usque_transport::OpenVpnEndpointUdp,
++    tokio::sync::oneshot::Receiver<io::Result<()>>,
++);
++
++/// Retire only our exact Agent transaction. A clean status is a receipt;
++/// failed/foreign/unreadable state must remain pending, never be overwritten.
++#[allow(dead_code)]
++async fn retire_early_standalone_start(
++    client: &MacAgentClient, fence: &p::MacosFence, status: p::MacosPlatformStatus,
++) -> io::Result<()> {
++    if clean(&status) { return Ok(()); }
++    if status.fence.as_ref() != Some(fence) || !status.caller_owns_transaction {
++        return Err(io::Error::other("standalone startup cleanup ownership unconfirmed"));
++    }
++    client.empty(Operation::Disconnect(fence.clone())).await?;
++    if !clean(&client.status().await?) {
++        return Err(io::Error::other("standalone startup cleanup readback unconfirmed"));
++    }
++    Ok(())
++}
++
++/// Normal-compiled, exact authorized startup seam. Caller owns the startup
++/// lock and supplies a freshly audited clean status; the root Agent refuses
++/// the prepare operation outside the explicit hosted test gate. Cancellation
++/// never aborts a sent Agent request; resolve the ownership and retire it.
++#[allow(dead_code)]
++async fn prepare_owned_standalone_dial(
++    client: &MacAgentClient,
++    before: &p::MacosPlatformStatus,
++    fence: &p::MacosFence,
++    profile_id: Uuid,
++    profile: &usque_core::chain_exit::StandaloneOpenVpnProfile,
++    cancel: &tokio_util::sync::CancellationToken,
++) -> io::Result<StandaloneOwnedDial> {
++    if cancel.is_cancelled() || !clean(before) || !before.preflight_passed
++        || before.physical_network.as_ref().map(|network| network.generation) != Some(fence.network) {
++        return Err(io::Error::other("standalone startup baseline or cancellation rejected"));
++    }
++    let network = before.physical_network.as_ref().ok_or_else(invalid)?;
++    let protector = crate::macos_socket::MacSocketProtector::new(client.clone(), fence.clone(), network, vec![], None)?;
++    let prepare = client.empty(standalone_openvpn_prepare_operation(fence.clone(), profile_id, profile)).await;
++    let observed = client.status().await?;
++    if prepare.is_err() || cancel.is_cancelled()
++        || observed.fence.as_ref() != Some(fence) || !observed.caller_owns_transaction
++        || observed.phase != p::AgentPhase::Preparing as i32 || observed.failure != 0
++        || observed.recovery_pending {
++        retire_early_standalone_start(client, fence, observed).await?;
++        return Err(io::Error::other("standalone startup did not reach exact Prepare readiness"));
++    }
++    match protector.prepare_standalone_openvpn_owned(profile, fence.network).await {
++        Ok((io, released)) if !cancel.is_cancelled() => Ok((io, released)),
++        Ok((io, released)) => {
++            // Close the transport first; do not claim clean if its exact
++            // lease acknowledgement can't be observed.
++            drop(io);
++            let release = tokio::time::timeout(Duration::from_secs(5), released).await;
++            retire_early_standalone_start(client, fence, client.status().await?).await?;
++            if !matches!(release, Ok(Ok(Ok(())))) {
++                return Err(io::Error::other("standalone startup socket release unconfirmed"));
++            }
++            Err(io::Error::other("standalone startup cancelled"))
++        }
++        Err(_) => {
++            retire_early_standalone_start(client, fence, client.status().await?).await?;
++            Err(io::Error::other("standalone startup authorized socket rejected"))
++        }
++    }
++}
++
+ #[test]
+ fn imported_standalone_openvpn_encodes_only_owned_agent_scope() {
+     use usque_core::chain_exit::{ImportSecrets, StandaloneOpenVpnProfile};
+diff --git a/crates/usque-engine/src/macos_agent/request_tests.rs b/crates/usque-engine/src/macos_agent/request_tests.rs
+--- a/crates/usque-engine/src/macos_agent/request_tests.rs
++++ b/crates/usque-engine/src/macos_agent/request_tests.rs
+@@ -984,7 +984,7 @@
+     let client = MacAgentClient::connect().await.expect("connect to scoped root-owned socket");
+     let before = client.status().await.unwrap();
+     assert!(clean(&before) && before.preflight_passed);
+-    let network = before.physical_network.unwrap();
++    let network = before.physical_network.clone().unwrap();
+     let fence = p::MacosFence {
+         session_id: if std::env::var("USQUE_APP_ENGINE_RECONNECT").as_deref() == Ok("1")
+             && std::env::var("USQUE_REAL_ENGINE_PROFILE_NEXT").ok().and_then(|id| Uuid::parse_str(&id).ok()) == Some(profile_id) {
+@@ -996,15 +996,11 @@
+     let protector = crate::macos_socket::MacSocketProtector::new(
+         client.clone(), fence.clone(), &network, vec![], None,
+     ).unwrap();
+-    client.empty(standalone_openvpn_prepare_operation(fence.clone(), profile_id, &profile))
+-        .await.unwrap();
+-    let prepared = client.status().await.unwrap();
+-    assert_eq!(prepared.fence.as_ref(), Some(&fence));
+-    assert!(prepared.caller_owns_transaction);
+-    assert_eq!(prepared.phase, p::AgentPhase::Preparing as i32);
+-    assert!(protector.prepare_standalone_openvpn_owned(&profile, fence.network - 1)
+-        .await.is_err());
+-    let (io, released) = protector.prepare_standalone_openvpn_owned(&profile, fence.network).await.unwrap();
++    assert!(protector.prepare_standalone_openvpn_owned(&profile, fence.network - 1)
++        .await.is_err());
++    let (io, released) = prepare_owned_standalone_dial(
++        &client, &before, &fence, profile_id, &profile, &startup_cancel,
++    ).await.unwrap();
+     eprintln!("exact standalone endpoint descriptor and operation-local release receipt acquired together");
+     let mut session = io.start_imported_session(profile).unwrap();
+     let (transport, mut ip) = session.split_packet_outputs().unwrap();
+@@ -1260,6 +1256,58 @@
+     eprintln!("ordinary application received reversed OpenVPN UDP service reply through kernel utun");
+ }
+ 
++#[tokio::test]
++async fn standalone_prepare_cancel_after_agent_acquisition_retires_exact_owner() {
++    use usque_core::chain_exit::{ImportSecrets, StandaloneOpenVpnProfile};
++    let peer = "192.0.2.42:1194".parse().unwrap();
++    let profile = StandaloneOpenVpnProfile::prepare(&ImportSecrets::new(
++        "client\ndev tun\nproto udp\nremote 192.0.2.42 1194\nauth-user-pass\n<ca>\nTEST\n</ca>\n".into()
++    ), peer).unwrap();
++    let id = Uuid::from_u128(2);
++    let fence = p::MacosFence { session_id: Uuid::from_u128(1).to_string(), configuration: 1, network: 3 };
++    let (client, socket) = local_pair();
++    socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
++    client.socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
++    let network = p::PhysicalNetworkInfo {
++        generation: fence.network,
++        interfaces: vec![p::PhysicalInterface {
++            address_family_mask: 1, dns_servers: vec!["127.0.0.1:53".into()], ..Default::default()
++        }],
++    };
++    let before = p::MacosPlatformStatus {
++        preflight_passed: true, phase: p::AgentPhase::Clean as i32,
++        physical_network: Some(network.clone()), ..Default::default()
++    };
++    let cancel = tokio_util::sync::CancellationToken::new();
++    let remote_cancel = cancel.clone();
++    let expected = fence.clone();
++    let worker = std::thread::spawn(move || {
++        let empty = || p::MacosAgentResponse { failure: 0, payload: Some(Payload::Empty(p::Empty {})) };
++        assert_eq!(respond(&socket, 1, empty()), Operation::PrepareStandaloneOpenVpn(
++            p::MacosStandaloneOpenVpnPrepare { fence: Some(expected.clone()), profile_id: id.to_string(), udp_endpoint: peer.to_string() }
++        ));
++        remote_cancel.cancel();
++        let status = |phase, fence, owns| p::MacosAgentResponse {
++            failure: 0, payload: Some(Payload::Status(p::MacosPlatformStatus {
++                protocol_version: PROTOCOL_VERSION,
++                agent_version: env!("CARGO_PKG_VERSION").into(),
++                architecture: std::env::consts::ARCH.into(),
++                phase, fence, caller_owns_transaction: owns, ..Default::default()
++            }))
++        };
++        assert!(matches!(respond(&socket, 2, status(p::AgentPhase::Preparing as i32, Some(expected.clone()), true)), Operation::Status(_)));
++        assert_eq!(respond(&socket, 3, empty()), Operation::Disconnect(expected));
++        assert!(matches!(respond(&socket, 4, status(p::AgentPhase::Clean as i32, None, false)), Operation::Status(_)));
++        // Hold the authenticated peer until the final clean status is read.
++        socket
++    });
++    let result = prepare_owned_standalone_dial(&client, &before, &fence, id, &profile, &cancel).await;
++    assert_eq!(result.err().unwrap().to_string(), "standalone startup did not reach exact Prepare readiness");
++    assert!(cancel.is_cancelled());
++    client.abandon();
++    worker.join().unwrap();
++}
++
+ #[cfg(feature = "macos-test-tun")]
+ pub(crate) struct StandalonePreviewFixture {
+     pub(crate) profile_id: Uuid,
