@@ -158,13 +158,19 @@ jobs:
           echo "$sdk/bin" >> "$GITHUB_PATH"
           (cd upstream && cargo fetch --locked --target aarch64-apple-darwin)
           (cd upstream/apps/usque_gui && "$sdk/bin/flutter" --suppress-analytics pub get --enforce-lockfile)
-      - name: Assemble CI-only disk image and inspect bundle without installing
+      - name: Assemble and verify CI-only disk image without installing
         working-directory: upstream
         shell: bash
         run: |
           set -euo pipefail
-          python3 tool/macos_package.py build --arch arm64 --output "$RUNNER_TEMP/native-build"
-          app="$RUNNER_TEMP/native-build/AetherLinkNative.app"
+          set -E
+          trap 'rc=$?; echo "::error::CI disk image command failed at line $LINENO (exit $rc): $BASH_COMMAND"; exit "$rc"' ERR
+          out="$GITHUB_WORKSPACE/ci-native-artifact"
+          mkdir "$out"
+          python3 tool/macos_package.py build --arch arm64 --output "$out"
+          echo "Package builder output:"
+          ls -la "$out"
+          app="$out/AetherLinkNative.app"
           python3 "$GITHUB_WORKSPACE/tools/check_macos_app_artifact.py" "$app" --bundle-id org.aetherlink.native --expected-minimum-macos "$MACOSX_DEPLOYMENT_TARGET"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")" = AetherLinkNative
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$app/Contents/Info.plist")" = "AetherLink Native"
@@ -174,24 +180,24 @@ jobs:
           test -x "$app/Contents/Helpers/usque-agent"
           test -x "$app/Contents/Helpers/usque-agent-maintenance"
           echo "Bundle build and metadata/signature checks only; no installation, launch, network, permissions, notarization or release."
-      - name: Verify CI disk image, manifest, version and mounted bundle (read only)
-        shell: bash
-        run: |
-          set -euo pipefail
-          out="$RUNNER_TEMP/native-build"
+          echo "Verifying disk image and all required sidecars in the same build step."
           dmg="$out/usque-v0.4.0-macos-arm64.dmg"
           manifest="$out/usque-v0.4.0-macos-arm64.manifest.json"
-          test -f "$dmg"
-          test -f "$manifest"
-          test -f "$dmg.sha256"
-          test -f "$out/usque-v0.4.0-macos-arm64.spdx.json"
+          for required_file in "$dmg" "$manifest" "$dmg.sha256" "$out/usque-v0.4.0-macos-arm64.spdx.json"; do
+            if [ ! -f "$required_file" ]; then
+              echo "::error::Required package file missing: $required_file"
+              ls -la "$out"
+              exit 1
+            fi
+            printf 'Found: %s (%s bytes)\n' "$(basename "$required_file")" "$(stat -f %z "$required_file")"
+          done
           (cd "$out" && shasum -a 256 -c "$(basename "$dmg").sha256")
           /usr/bin/hdiutil verify "$dmg"
           mountpoint="$(mktemp -d "$RUNNER_TEMP/native-dmg.XXXXXX")"
           trap 'if /sbin/mount | grep -Fq " on $mountpoint ("; then /usr/bin/hdiutil detach "$mountpoint"; fi; rmdir "$mountpoint"' EXIT
           /usr/bin/hdiutil attach -readonly -nobrowse -mountpoint "$mountpoint" "$dmg"
           app="$mountpoint/AetherLinkNative.app"
-          python3 tools/check_macos_app_artifact.py "$app" --bundle-id org.aetherlink.native --expected-minimum-macos "$MACOSX_DEPLOYMENT_TARGET" --host-macos "$(/usr/bin/sw_vers -productVersion)"
+          python3 "$GITHUB_WORKSPACE/tools/check_macos_app_artifact.py" "$app" --bundle-id org.aetherlink.native --expected-minimum-macos "$MACOSX_DEPLOYMENT_TARGET" --host-macos "$(/usr/bin/sw_vers -productVersion)"
           /usr/bin/codesign --verify --deep --strict "$app"
           /usr/bin/codesign -dv --verbose=4 "$app" 2>&1 | tee "$out/signature.txt"
           grep -Fx 'Signature=adhoc' "$out/signature.txt"
@@ -255,18 +261,18 @@ jobs:
           print(f"Mounted CI disk image verified: {len(actual)} file hashes; 0.4.0+33; arm64; macOS >=13.0; development only; ad-hoc; not notarized.")
           PY
           /usr/bin/hdiutil detach "$mountpoint"
-          printf 'CI TEST ARTIFACT ONLY; NOT FOR INSTALLATION OR RELEASE.\nUpstream: %s\nBuild repository commit: %s\nVersion: 0.4.0+33; Apple Silicon arm64; declared macOS minimum 13.0.\nAd-hoc signature, not notarized; runtime, Agent setup and network acceptance not established.\n' "$(git -C upstream rev-parse HEAD)" "$GITHUB_SHA" > "$out/CI-TEST-NOTICE.txt"
+          printf 'CI TEST ARTIFACT ONLY; NOT FOR INSTALLATION OR RELEASE.\nUpstream: %s\nBuild repository commit: %s\nVersion: 0.4.0+33; Apple Silicon arm64; declared macOS minimum 13.0.\nAd-hoc signature, not notarized; runtime, Agent setup and network acceptance not established.\n' "$(git -C "$GITHUB_WORKSPACE/upstream" rev-parse HEAD)" "$GITHUB_SHA" > "$out/CI-TEST-NOTICE.txt"
       - name: Retain verified disk image as a temporary CI-only artifact (no release)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: AetherLink-native-CI-TEST-ONLY-v0.4.0-build33-arm64
           path: |
-            ${{ runner.temp }}/native-build/usque-v0.4.0-macos-arm64.dmg
-            ${{ runner.temp }}/native-build/usque-v0.4.0-macos-arm64.dmg.sha256
-            ${{ runner.temp }}/native-build/usque-v0.4.0-macos-arm64.manifest.json
-            ${{ runner.temp }}/native-build/usque-v0.4.0-macos-arm64.spdx.json
-            ${{ runner.temp }}/native-build/signature.txt
-            ${{ runner.temp }}/native-build/CI-TEST-NOTICE.txt
+            ${{ github.workspace }}/ci-native-artifact/usque-v0.4.0-macos-arm64.dmg
+            ${{ github.workspace }}/ci-native-artifact/usque-v0.4.0-macos-arm64.dmg.sha256
+            ${{ github.workspace }}/ci-native-artifact/usque-v0.4.0-macos-arm64.manifest.json
+            ${{ github.workspace }}/ci-native-artifact/usque-v0.4.0-macos-arm64.spdx.json
+            ${{ github.workspace }}/ci-native-artifact/signature.txt
+            ${{ github.workspace }}/ci-native-artifact/CI-TEST-NOTICE.txt
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
