@@ -194,9 +194,11 @@ diff --git a/crates/usque-transport/src/route64_front_session.rs b/crates/usque-
 diff --git a/crates/usque-transport/src/lib.rs b/crates/usque-transport/src/lib.rs
 --- a/crates/usque-transport/src/lib.rs
 +++ b/crates/usque-transport/src/lib.rs
-@@ -77,3 +77,5 @@
+@@ -78,5 +78,7 @@
  #[cfg(feature = "wireguard")]
  pub use route64_front_session::Route64FrontSession;
 +#[cfg(all(target_os = "macos", feature = "wireguard", feature = "route64-fixture"))]
 +pub use route64_front_session::Route64DataPlaneFixture;
+ #[cfg(all(target_os = "macos", feature = "route64-fixture"))]
+ pub mod route64_fixture;
  pub use system_proxy::{
