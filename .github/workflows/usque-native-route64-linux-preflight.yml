@@ -1,0 +1,89 @@
+name: Native edition - Route64 Linux exact patch and transport preflight
+on:
+  push:
+    branches: [dev/usque-native-edition]
+    paths: ['.github/workflows/usque-native-route64-linux-preflight.yml']
+concurrency:
+  group: native-route64-linux-preflight
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  owned-data-plane:
+    if: github.ref == 'refs/heads/dev/usque-native-edition'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GeorgeXie2333/usque-app
+          ref: f0358c5638929e7ad76565fcbdf3a38270498bda
+          path: upstream
+          persist-credentials: false
+      - name: Apply exact prerequisites, verify staged owner
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_ACTIONS" = true
+          test "$(uname -s)" = Linux
+          test "$(git rev-parse HEAD)" = f0358c5638929e7ad76565fcbdf3a38270498bda
+          apply_patch() {
+            echo "CHECK+APPLY $1"
+            git apply --check "$GITHUB_WORKSPACE/patches/$1"
+            git apply "$GITHUB_WORKSPACE/patches/$1"
+          }
+          apply_patch usque-dns-recovery.patch
+          apply_patch macos-repeat-clean-disconnect.patch
+          apply_patch macos-openvpn-purpose-deny.patch
+          apply_patch macos-openvpn-dial-scope.patch
+          apply_patch macos-openvpn-prepare-dispatch.patch
+          apply_patch macos-startup-protection.patch
+          apply_patch macos-standalone-guard-regression.patch
+          apply_patch native-switch-pending-handoff.patch
+          apply_patch native-switch-rejected-suspend.patch
+          apply_patch macos-openvpn-stage-coordinator.patch
+          apply_patch macos-openvpn-agent-prepare-bridge.patch
+          apply_patch macos-openvpn-authenticated-wire-dispatch.patch
+          apply_patch macos-openvpn-wire-positive.patch
+          apply_patch macos-openvpn-profile-prepare.patch
+          apply_patch macos-openvpn-staged-socket-authorization.patch
+          apply_patch openvpn-loopback-udp-interop.patch
+          apply_patch openvpn-endpoint-socket.patch
+          apply_patch macos-openvpn-import-to-dial.patch
+          apply_patch macos-openvpn-import-auth-roundtrip.patch
+          apply_patch macos-openvpn-engine-import-scope.patch
+          apply_patch macos-openvpn-engine-owner-cleanup.patch
+          apply_patch macos-openvpn-engine-authenticated-agent-fd.patch
+          apply_patch macos-openvpn-real-root-engine-dispatch.patch
+          apply_patch macos-route64-outer-scope.patch
+          apply_patch route64-front-preflight.patch
+          apply_patch route64-datagram-boundary.patch
+          apply_patch route64-ipv6-udp-codec-roundtrip.patch
+          apply_patch route64-wireguard-ipv6-datagram-roundtrip.patch
+          apply_patch route64-local-outer-udp-roundtrip.patch
+          apply_patch route64-masque-path-datagram-seam.patch
+          apply_patch route64-wireguard-path-datagram-adapter.patch
+          apply_patch route64-selected-owned-h3-connect-ip.patch
+          apply_patch route64-owned-loopback-coordinator.patch
+          apply_patch route64-staged-front-owner.patch
+          apply_patch route64-staged-engine-owner.patch
+          apply_patch macos-route64-root-engine.patch
+          apply_patch route64-startup-selection.patch
+          apply_patch macos-route64-registered-startup-closure.patch
+          apply_patch macos-route64-vault-startup-closure.patch
+          apply_patch macos-route64-owned-data-plane-fixture.patch
+          git diff --check
+          rustup toolchain install 1.97.1 --profile minimal
+      - name: Compile portable WireGuard transport without dialing
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo 'Linux does not compile macOS-gated data-plane owner or privileged Agent fixture.'
+          cargo +1.97.1 check --locked -p usque-transport --features wireguard
+          cargo +1.97.1 check --locked -p usque-transport
