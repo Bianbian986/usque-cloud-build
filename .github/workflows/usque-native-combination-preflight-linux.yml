@@ -35,5 +35,5 @@ jobs:
           test "$(uname -s)" = Linux
           test "$(id -u)" != 0
           python3 tools/check_native_combination_plan.py --validate-only
-          python3 tools/check_native_combination_plan.py --upstream upstream
+          python3 tools/check_native_combination_reconciled.py upstream
           echo "Linux patch / namespace preflight only; Mac compile and runtime not tested."
