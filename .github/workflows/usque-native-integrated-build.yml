@@ -183,7 +183,7 @@ jobs:
           echo "Verifying disk image and all required sidecars in the same build step."
           dmg="$out/usque-v0.4.0-macos-arm64.dmg"
           manifest="$out/usque-v0.4.0-macos-arm64.manifest.json"
-          for required_file in "$dmg" "$manifest" "$dmg.sha256" "$out/usque-v0.4.0-macos-arm64.spdx.json"; do
+          for required_file in "$dmg" "$manifest" "$dmg.sha256" "$out/usque-v0.4.0-macos-arm64.dmg.spdx.json"; do
             if [ ! -f "$required_file" ]; then
               echo "::error::Required package file missing: $required_file"
               ls -la "$out"
@@ -206,6 +206,7 @@ jobs:
           from pathlib import Path
           app, dmg, manifest_path = map(Path, sys.argv[1:])
           manifest = json.loads(manifest_path.read_text())
+          sbom = json.loads(dmg.with_name(dmg.name + ".spdx.json").read_text())
           info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
           def digest(path):
               h = hashlib.sha256()
@@ -239,6 +240,20 @@ jobs:
           expected = {row["path"]: row for row in manifest["files"]}
           if len(expected) != len(manifest["files"]):
               raise ValueError("duplicate manifest inventory path")
+          if sbom.get("spdxVersion") != "SPDX-2.3" or sbom.get("SPDXID") != "SPDXRef-DOCUMENT":
+              raise ValueError("invalid SPDX file inventory identity")
+          sbom_hashes = {}
+          for row in sbom["files"]:
+              name = row["fileName"]
+              if not name.startswith("./") or name[2:] in sbom_hashes:
+                  raise ValueError("invalid or duplicate SPDX file inventory path")
+              hashes = [x["checksumValue"] for x in row["checksums"] if x["algorithm"] == "SHA256"]
+              if len(hashes) != 1:
+                  raise ValueError(f"missing or duplicate SPDX SHA256: {name}")
+              sbom_hashes[name[2:]] = hashes[0]
+          if sbom_hashes != {name: row["sha256"] for name, row in expected.items()}:
+              raise ValueError("SPDX inventory paths/hashes differ from manifest")
+          print(f"SPDX inventory verified against manifest: {len(sbom_hashes)} file hashes.")
           actual = {}
           for path in app.rglob("*"):
               if path.is_symlink():
@@ -262,6 +277,10 @@ jobs:
           PY
           /usr/bin/hdiutil detach "$mountpoint"
           printf 'CI TEST ARTIFACT ONLY; NOT FOR INSTALLATION OR RELEASE.\nUpstream: %s\nBuild repository commit: %s\nVersion: 0.4.0+33; Apple Silicon arm64; declared macOS minimum 13.0.\nAd-hoc signature, not notarized; runtime, Agent setup and network acceptance not established.\n' "$(git -C "$GITHUB_WORKSPACE/upstream" rev-parse HEAD)" "$GITHUB_SHA" > "$out/CI-TEST-NOTICE.txt"
+          for verified_file in "$dmg" "$manifest" "$dmg.sha256" "$dmg.spdx.json" "$out/signature.txt" "$out/CI-TEST-NOTICE.txt"; do
+            test -s "$verified_file" || { echo "::error::Verified CI artifact missing or empty: $verified_file"; exit 1; }
+            printf 'Verified output ready: %s (%s bytes)\n' "$(basename "$verified_file")" "$(stat -f %z "$verified_file")"
+          done
       - name: Retain verified disk image as a temporary CI-only artifact (no release)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -270,7 +289,7 @@ jobs:
             ${{ github.workspace }}/ci-native-artifact/usque-v0.4.0-macos-arm64.dmg
             ${{ github.workspace }}/ci-native-artifact/usque-v0.4.0-macos-arm64.dmg.sha256
             ${{ github.workspace }}/ci-native-artifact/usque-v0.4.0-macos-arm64.manifest.json
-            ${{ github.workspace }}/ci-native-artifact/usque-v0.4.0-macos-arm64.spdx.json
+            ${{ github.workspace }}/ci-native-artifact/usque-v0.4.0-macos-arm64.dmg.spdx.json
             ${{ github.workspace }}/ci-native-artifact/signature.txt
             ${{ github.workspace }}/ci-native-artifact/CI-TEST-NOTICE.txt
           if-no-files-found: error
