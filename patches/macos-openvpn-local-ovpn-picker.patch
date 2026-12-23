@@ -1,0 +1,386 @@
+diff --git a/proto/usque/v1/control.proto b/proto/usque/v1/control.proto
+--- a/proto/usque/v1/control.proto
++++ b/proto/usque/v1/control.proto
+@@ -1421,18 +1421,21 @@
+ }
+ 
+ // Disposable fixture-only command. Opaque ID references the exact registered
+-// test profile/socket; no endpoint, path or credentials cross this message.
++// test profile/socket. ImportFile may carry only bytes of the registered
++// synthetic profile (never real provider credentials or arbitrary files).
+ // Production engines reject every operation before mutation.
+ enum StandaloneOpenVpnPreviewOperation {
+   STANDALONE_OPEN_VPN_PREVIEW_OPERATION_UNSPECIFIED = 0;
+   STANDALONE_OPEN_VPN_PREVIEW_OPERATION_IMPORT = 1;
+   STANDALONE_OPEN_VPN_PREVIEW_OPERATION_CONNECT = 2;
+   STANDALONE_OPEN_VPN_PREVIEW_OPERATION_CANCEL_IMPORT = 3;
++  STANDALONE_OPEN_VPN_PREVIEW_OPERATION_IMPORT_FILE = 4;
+ }
+ message StandaloneOpenVpnPreviewRequest {
+   string fixture_id = 1;
+   StandaloneOpenVpnPreviewOperation operation = 2;
+   bool confirmed = 3;
++  bytes configuration_utf8 = 4;
+ }
+ 
+ message ControlRequest {
+diff --git a/crates/usque-ipc/build.rs b/crates/usque-ipc/build.rs
+--- a/crates/usque-ipc/build.rs
++++ b/crates/usque-ipc/build.rs
+@@ -22,6 +22,7 @@
+     for field in [
+         ".usque.v1.ProtonVpnRequest.sensitive_input",
+         ".usque.v1.ProtonVpnResponse.sensitive_handoff",
++        ".usque.v1.StandaloneOpenVpnPreviewRequest.configuration_utf8",
+     ] {
+         config.field_attribute(field, "#[serde(skip)]");
+     }
+@@ -29,6 +30,7 @@
+         ".usque.v1.SensitiveClipboardValue",
+         ".usque.v1.ProtonVpnRequest",
+         ".usque.v1.ProtonVpnResponse",
++        ".usque.v1.StandaloneOpenVpnPreviewRequest",
+     ]);
+     for message in ["RecoveryObservation", "RecoveryResourceObservation"] {
+         config.type_attribute(format!(".usque.agent.v1.{message}"), "#[serde(default)]");
+diff --git a/crates/usque-ipc/src/lib.rs b/crates/usque-ipc/src/lib.rs
+--- a/crates/usque-ipc/src/lib.rs
++++ b/crates/usque-ipc/src/lib.rs
+@@ -53,6 +53,12 @@
+     }
+ }
+ 
++impl std::fmt::Debug for v1::StandaloneOpenVpnPreviewRequest {
++    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        formatter.write_str("StandaloneOpenVpnPreviewRequest { [REDACTED] }")
++    }
++}
++
+ pub const MAX_FRAME_SIZE: usize = 4 * 1024 * 1024;
+ 
+ pub fn encode_frame<M: Message>(message: &M) -> Result<Bytes, FrameError> {
+@@ -136,7 +142,7 @@
+         let request = v1::ControlRequest {
+             request_id: "x".into(),
+             payload: Some(v1::control_request::Payload::StandaloneOpenvpnPreview(
+-                v1::StandaloneOpenVpnPreviewRequest { fixture_id: "f".into(), operation: 2, confirmed: true }
++                v1::StandaloneOpenVpnPreviewRequest { fixture_id: "f".into(), operation: 2, confirmed: true, configuration_utf8: Vec::new() }
+             )),
+         };
+         assert_eq!(request.encode_to_vec(), [0x0a, 1, b'x', 0xba, 3, 7, 0x0a, 1, b'f', 0x10, 2, 0x18, 1]);
+diff --git a/crates/usque-engine/src/lib.rs b/crates/usque-engine/src/lib.rs
+--- a/crates/usque-engine/src/lib.rs
++++ b/crates/usque-engine/src/lib.rs
+@@ -1200,7 +1200,7 @@
+                 #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
+                 return Box::pin(self.standalone_preview_command(request)).await;
+                 #[cfg(not(all(target_os = "macos", test, feature = "macos-test-tun")))]
+-                { let _ = request; Err(ControlServiceError::FeatureUnavailable("standalone OpenVPN preview unavailable in this build")) }
++                { let _bytes = Zeroizing::new(request.configuration_utf8); Err(ControlServiceError::FeatureUnavailable("standalone OpenVPN preview unavailable in this build")) }
+             }
+             control_request::Payload::Disconnect(_) => {
+                 #[cfg(target_os = "macos")]
+@@ -1257,10 +1257,11 @@
+ 
+     #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
+     async fn standalone_preview_command(
+-        &self, request: v1::StandaloneOpenVpnPreviewRequest,
+-    ) -> Result<control_response::Payload, ControlServiceError> {
+-        use v1::StandaloneOpenVpnPreviewOperation as Action;
+-        use usque_core::chain_exit::StandaloneOpenVpnProfile;
++        &self, mut request: v1::StandaloneOpenVpnPreviewRequest,
++    ) -> Result<control_response::Payload, ControlServiceError> {
++        use v1::StandaloneOpenVpnPreviewOperation as Action;
++        use usque_core::chain_exit::{ImportSecrets, StandaloneOpenVpnProfile};
++        let bytes = Zeroizing::new(std::mem::take(&mut request.configuration_utf8));
+         // Only a disposable runner whose root fixture registered this exact
+         // socket and profile may enter this branch. No user input path.
+         if std::env::var("USQUE_REAL_ENGINE_TEST").as_deref() != Ok("1")
+@@ -1275,6 +1276,9 @@
+         let id = parse_profile_id(&request.fixture_id)?;
+         let action = Action::try_from(request.operation)
+             .map_err(|_| ControlServiceError::InvalidRequest("preview operation invalid".into()))?;
++        if action != Action::ImportFile && !bytes.is_empty() {
++            return Err(ControlServiceError::InvalidRequest("unexpected preview file bytes".into()));
++        }
+         if action == Action::Connect && !request.confirmed {
+             return Err(ControlServiceError::InvalidRequest("preview connection confirmation required".into()));
+         }
+@@ -1290,10 +1294,25 @@
+         let fixture = slot.as_mut().filter(|fixture| fixture.profile_id == id)
+             .ok_or_else(|| ControlServiceError::InvalidRequest("preview fixture not registered".into()))?;
+         match action {
+-            Action::Import => {
+-                let peer = fixture.peer.as_ref().ok_or_else(|| ControlServiceError::InvalidRequest("preview fixture consumed".into()))?;
+-                let exact = peer.local_addr().map_err(|_| ControlServiceError::InvalidRequest("preview fixture socket unavailable".into()))?;
+-                let candidate = StandaloneOpenVpnProfile::prepare(&fixture.raw, exact)
++            Action::Import | Action::ImportFile => {
++                let peer = fixture.peer.as_ref().ok_or_else(|| ControlServiceError::InvalidRequest("preview fixture consumed".into()))?;
++                let exact = peer.local_addr().map_err(|_| ControlServiceError::InvalidRequest("preview fixture socket unavailable".into()))?;
++                let selected;
++                let source = if action == Action::ImportFile {
++                    // No user configuration is allowed here. Read the actual
++                    // selection bytes only if byte-identical to the registered
++                    // local synthetic .ovpn. Reject before parsing or Agent I/O.
++                    if bytes.is_empty() || bytes.len() > 128 * 1024
++                        || bytes.as_slice() != fixture.raw.configuration.as_bytes() {
++                        return Err(ControlServiceError::InvalidRequest("preview file does not match registered fixture".into()));
++                    }
++                    let text = std::str::from_utf8(&bytes)
++                        .map_err(|_| ControlServiceError::InvalidRequest("preview file encoding rejected".into()))?;
++                    selected = ImportSecrets::new(text.to_owned());
++                    &selected
++                } else { &fixture.raw };
++                let candidate = StandaloneOpenVpnProfile::prepare(source, exact)
+                     .map_err(|_| ControlServiceError::InvalidRequest("preview configuration rejected".into()))?;
++                if action == Action::ImportFile { eprintln!("registered selected OpenVPN fixture parsed from actual IPC file bytes"); }
+                 fixture.prepared = Some(candidate);
+             }
+diff --git a/crates/usque-engine/src/macos_agent/request_tests.rs b/crates/usque-engine/src/macos_agent/request_tests.rs
+--- a/crates/usque-engine/src/macos_agent/request_tests.rs
++++ b/crates/usque-engine/src/macos_agent/request_tests.rs
+@@ -823,6 +823,15 @@
+         let serving = service.clone();
+         let task = tokio::spawn(async move { server.serve(serving).await });
+         // The App starts only after both real sockets have been bound.
++        // A real local, private synthetic .ovpn is handed to the App's native
++        // picker boundary. Only the loopback fixture credentials are in it.
++        use std::io::Write;
++        use std::os::unix::fs::OpenOptionsExt;
++        let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
++            .open(path.join("fixture.ovpn")).unwrap();
++        file.write_all(imported.configuration.as_bytes()).unwrap();
++        file.sync_all().unwrap();
++        drop(file);
+         fs::write(path.join("profile.tmp"), profile_id.to_string()).unwrap();
+         fs::rename(path.join("profile.tmp"), path.join("profile")).unwrap();
+         let completion = tokio::time::timeout(Duration::from_secs(25), async {
+@@ -854,7 +863,7 @@
+         let request = v1::ControlRequest {
+             request_id: "preview-command".into(),
+             payload: Some(control_request::Payload::StandaloneOpenvpnPreview(v1::StandaloneOpenVpnPreviewRequest {
+-                fixture_id: id.to_string(), operation: action as i32, confirmed,
++                fixture_id: id.to_string(), operation: action as i32, confirmed, configuration_utf8: Vec::new(),
+             })),
+         };
+         let request = usque_ipc::decode_frame(usque_ipc::encode_frame(&request).unwrap()).unwrap();
+@@ -1190,7 +1199,7 @@
+         request_id: "release-fence".into(),
+         payload: Some(usque_ipc::v1::control_request::Payload::StandaloneOpenvpnPreview(
+             usque_ipc::v1::StandaloneOpenVpnPreviewRequest {
+-                fixture_id: Uuid::nil().to_string(), operation: 2, confirmed: true,
++                fixture_id: Uuid::nil().to_string(), operation: 2, confirmed: true, configuration_utf8: Vec::new(),
+             }
+         )),
+     }).await;
+diff --git a/apps/usque_gui/lib/services/engine_client.dart b/apps/usque_gui/lib/services/engine_client.dart
+--- a/apps/usque_gui/lib/services/engine_client.dart
++++ b/apps/usque_gui/lib/services/engine_client.dart
+@@ -497,12 +497,12 @@
+   final String? errorCode;
+ }
+ 
+-enum StandaloneOpenVpnPreviewAction { importProfile, connect, cancelImport }
++enum StandaloneOpenVpnPreviewAction { importProfile, connect, cancelImport, importFile }
+ 
+ /// Opaque test fixture only. It cannot supply real paths, endpoints or secrets.
+ abstract interface class StandaloneOpenVpnPreviewClient {
+   Future<EngineSnapshot> standaloneOpenVpnPreview(
+-    String fixtureId, StandaloneOpenVpnPreviewAction action, {bool confirmed = false}
++    String fixtureId, StandaloneOpenVpnPreviewAction action, {bool confirmed = false, Uint8List? configurationUtf8}
+   );
+ }
+ 
+diff --git a/apps/usque_gui/lib/services/desktop_engine_client.dart b/apps/usque_gui/lib/services/desktop_engine_client.dart
+--- a/apps/usque_gui/lib/services/desktop_engine_client.dart
++++ b/apps/usque_gui/lib/services/desktop_engine_client.dart
+@@ -917,7 +917,7 @@
+ 
+   @override
+   Future<EngineSnapshot> standaloneOpenVpnPreview(
+-    String fixtureId, StandaloneOpenVpnPreviewAction action, {bool confirmed = false}
++    String fixtureId, StandaloneOpenVpnPreviewAction action, {bool confirmed = false, Uint8List? configurationUtf8}
+   ) {
+     if (!standaloneOpenVpnPreviewEnabled || !Platform.isMacOS) {
+       throw const EngineException('STANDALONE_PREVIEW_UNAVAILABLE', 'Standalone OpenVPN preview unavailable.');
+@@ -925,19 +925,35 @@
+     if (action == StandaloneOpenVpnPreviewAction.connect && !confirmed) {
+       throw const EngineException('STANDALONE_PREVIEW_CONFIRMATION_REQUIRED', 'Confirm the controlled connection first.');
+     }
++    if (action == StandaloneOpenVpnPreviewAction.importFile) {
++      if (Platform.environment['USQUE_DISPOSABLE_MAC'] != '1' ||
++          Platform.environment['GITHUB_ACTIONS'] != 'true' ||
++          Platform.environment['RUNNER_ENVIRONMENT'] != 'github-hosted' ||
++          configurationUtf8 == null || configurationUtf8.isEmpty || configurationUtf8.length > 128 * 1024) {
++        throw const EngineException('STANDALONE_PREVIEW_FILE_REJECTED', 'Only a controlled fixture file may be imported.');
++      }
++    } else if (configurationUtf8 != null) {
++      throw const EngineException('STANDALONE_PREVIEW_FILE_REJECTED', 'Unexpected file content.');
++    }
+     final intent = action == StandaloneOpenVpnPreviewAction.connect ? ++_connectionIntent : null;
+     return _serialized(() async {
+       final payload = ControlPayloadWriter()
+         ..string(1, fixtureId)
+         ..enumeration(2, action.index + 1);
+       if (confirmed) payload.boolean(3, true);
+-      final response = await _request(55, payload.takeBytes(), connectionIntent: intent);
+-      final snapshot = response.snapshot;
+-      if (snapshot == null) {
+-        throw const EngineException('STANDALONE_PREVIEW_STATUS_UNCONFIRMED', 'Standalone status was not confirmed.');
+-      }
+-      _observeSnapshot(snapshot);
+-      return snapshot;
++      if (configurationUtf8 != null) payload.bytes(4, configurationUtf8);
++      final encoded = payload.takeBytes();
++      try {
++        final response = await _request(55, encoded, connectionIntent: intent);
++        final snapshot = response.snapshot;
++        if (snapshot == null) {
++          throw const EngineException('STANDALONE_PREVIEW_STATUS_UNCONFIRMED', 'Standalone status was not confirmed.');
++        }
++        _observeSnapshot(snapshot);
++        return snapshot;
++      } finally {
++        encoded.fillRange(0, encoded.length, 0);
++      }
+     });
+   }
+ 
+diff --git a/apps/usque_gui/lib/state/app_controller.dart b/apps/usque_gui/lib/state/app_controller.dart
+--- a/apps/usque_gui/lib/state/app_controller.dart
++++ b/apps/usque_gui/lib/state/app_controller.dart
+@@ -2001,8 +2001,29 @@
+       defaultTargetPlatform == TargetPlatform.macOS && _engine is StandaloneOpenVpnPreviewClient;
+   bool _standalonePreviewStarting = false;
+ 
+-  Future<bool> standalonePreviewCommand(
+-    String fixtureId, StandaloneOpenVpnPreviewAction action, {bool confirmed = false}
++  Future<bool> standalonePreviewImportFile(String fixtureId) async {
++    if (!standalonePreviewSupported || busy || _exitCleanup != null ||
++        snapshot.isConnected || snapshot.isTransitional || snapshot.standaloneOpenVpnPhase.ownsLifecycle ||
++        Platform.environment['USQUE_DISPOSABLE_MAC'] != '1' ||
++        Platform.environment['GITHUB_ACTIONS'] != 'true' ||
++        Platform.environment['RUNNER_ENVIRONMENT'] != 'github-hosted') return false;
++    // Reuse the official native configuration-file selection boundary. A
++    // dismissed picker never creates an import request.
++    final files = await pickChainConfigurationFiles();
++    if (files.length != 1) return false;
++    final file = files.single;
++    if (!file.name.toLowerCase().endsWith('.ovpn') || file.errorCode != null ||
++        file.configuration == null) return false;
++    final selected = Uint8List.fromList(utf8.encode(file.configuration!));
++    try {
++      return await standalonePreviewCommand(fixtureId, StandaloneOpenVpnPreviewAction.importFile, configurationUtf8: selected);
++    } finally {
++      selected.fillRange(0, selected.length, 0);
++    }
++  }
++
++  Future<bool> standalonePreviewCommand(
++    String fixtureId, StandaloneOpenVpnPreviewAction action, {bool confirmed = false, Uint8List? configurationUtf8}
+   ) async {
+     if (!standalonePreviewSupported || busy || _exitCleanup != null ||
+         snapshot.isConnected || snapshot.isTransitional || snapshot.standaloneOpenVpnPhase.ownsLifecycle) return false;
+@@ -2018,14 +2039,14 @@
+     }
+     try {
+       final success = await _run(() async {
+-        final reply = await client.standaloneOpenVpnPreview(fixtureId, action, confirmed: confirmed);
++        final reply = await client.standaloneOpenVpnPreview(fixtureId, action, confirmed: confirmed, configurationUtf8: configurationUtf8);
+         if (intent != _connectionIntent) return;
+         if (!connecting && reply.standaloneOpenVpnPhase.ownsLifecycle) {
+           snapshot = reply;
+           throw const EngineException('STANDALONE_PREVIEW_STATUS_UNCONFIRMED', 'Unexpected owner during import.');
+         }
+         snapshot = reply;
+-        _standalonePreviewImportedId = action == StandaloneOpenVpnPreviewAction.importProfile ? fixtureId : null;
++        _standalonePreviewImportedId = action == StandaloneOpenVpnPreviewAction.importProfile || action == StandaloneOpenVpnPreviewAction.importFile ? fixtureId : null;
+       }, affectsConnection: false, connectionIntent: intent);
+       if (!success && connecting && intent == _connectionIntent) {
+         // The request may have reached the Engine even if its reply was lost.
+diff --git a/apps/usque_gui/lib/widgets/home/home_details.dart b/apps/usque_gui/lib/widgets/home/home_details.dart
+--- a/apps/usque_gui/lib/widgets/home/home_details.dart
++++ b/apps/usque_gui/lib/widgets/home/home_details.dart
+@@ -152,7 +152,9 @@
+               StandaloneOpenVpnFixtureEntry(
+                 fixtureId: standaloneFixtureId, enabled: view.canImportFixture,
+                 imported: view.importedFixture == standaloneFixtureId,
+-                onCommand: (action, confirmed) => controller.standalonePreviewCommand(standaloneFixtureId, action, confirmed: confirmed),
++                onCommand: (action, confirmed) => action == StandaloneOpenVpnPreviewAction.importProfile
++                    ? controller.standalonePreviewImportFile(standaloneFixtureId)
++                    : controller.standalonePreviewCommand(standaloneFixtureId, action, confirmed: confirmed),
+               ),
+             if (standaloneOpenVpnPreviewEnabled && theme.platform == TargetPlatform.macOS && view.standalone.ownsLifecycle)
+               StandaloneOpenVpnPreviewStatus(
+diff --git a/apps/usque_gui/test/native_standalone_openvpn_live_ipc_test.dart b/apps/usque_gui/test/native_standalone_openvpn_live_ipc_test.dart
+--- a/apps/usque_gui/test/native_standalone_openvpn_live_ipc_test.dart
++++ b/apps/usque_gui/test/native_standalone_openvpn_live_ipc_test.dart
+@@ -2,6 +2,7 @@
+ import 'dart:io';
+ 
+ import 'package:flutter/foundation.dart';
++import 'package:flutter/services.dart';
+ import 'package:flutter_test/flutter_test.dart';
+ import 'package:usque/models/app_models.dart';
+ import 'package:usque/services/desktop_engine_client.dart';
+@@ -44,17 +45,47 @@
+     final before = await client.snapshot();
+     expect(before.standaloneOpenVpnPhase, StandaloneOpenVpnPhase.absent);
+     expect(before.transport, isNull);
+-    const i = StandaloneOpenVpnPreviewAction.importProfile;
++    // The App's official native file-picker method is exercised against
++    // real local fixture file bytes. Only the OS picker event is simulated.
++    final fixture = File('$path/fixture.ovpn');
++    expect(fixture.existsSync(), isTrue);
++    final bytes = await fixture.readAsBytes();
++    final wrong = File('$path/wrong.ovpn');
++    await wrong.writeAsString('client\nremote invalid.test 1\n', flush: true);
++    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
++    const picker = MethodChannel('io.github.georgexie2333.usque/engine');
++    var selected = 0;
++    var pickerCalls = 0;
++    messenger.setMockMethodCallHandler(picker, (call) async {
++      expect(call.method, 'readChainConfigurations');
++      pickerCalls++;
++      return switch (selected) {
++        0 => <Object?>[],
++        1 => <Object?>[{'name': 'fixture.txt', 'bytes': bytes}],
++        2 => <Object?>[{'name': 'wrong.ovpn', 'bytes': await wrong.readAsBytes()}],
++        _ => <Object?>[{'name': 'fixture.ovpn', 'bytes': await fixture.readAsBytes()}],
++      };
++    });
++    addTearDown(() { messenger.setMockMethodCallHandler(picker, null); bytes.fillRange(0, bytes.length, 0); });
+     const c = StandaloneOpenVpnPreviewAction.connect;
+     const x = StandaloneOpenVpnPreviewAction.cancelImport;
+     expect(await app.standalonePreviewCommand(fixtureId, c, confirmed: true), isFalse);
+-    expect(await app.standalonePreviewCommand(fixtureId, i), isTrue);
++    expect(await app.standalonePreviewImportFile(fixtureId), isFalse); // picker cancelled
++    selected = 1;
++    expect(await app.standalonePreviewImportFile(fixtureId), isFalse); // wrong extension
++    selected = 2;
++    expect(await app.standalonePreviewImportFile(fixtureId), isFalse); // real mismatched file rejected by Engine
++    expect(app.standalonePreviewImportedId, isNull);
++    expect((await client.snapshot()).standaloneOpenVpnPhase, StandaloneOpenVpnPhase.absent);
++    selected = 3;
++    expect(await app.standalonePreviewImportFile(fixtureId), isTrue);
+     expect(app.standalonePreviewImportedId, fixtureId);
+     expect(await app.standalonePreviewCommand(fixtureId, c), isFalse);
+     expect(await app.standalonePreviewCommand(fixtureId, x), isTrue);
+     expect(app.standalonePreviewImportedId, isNull);
+     expect(await app.standalonePreviewCommand(fixtureId, c, confirmed: true), isFalse);
+-    expect(await app.standalonePreviewCommand(fixtureId, i), isTrue);
++    expect(await app.standalonePreviewImportFile(fixtureId), isTrue);
++    expect(pickerCalls, 5);
+     expect(await app.standalonePreviewCommand(fixtureId, c, confirmed: true), isTrue);
+     expect(app.snapshot.standaloneOpenVpnPhase, StandaloneOpenVpnPhase.connected);
+     expect(app.snapshot.transport, isNull);
+@@ -68,6 +99,7 @@
+     expect(clean.errorCode, isNull);
+     await File('$path/done').writeAsString('clean', flush: true);
+     // ignore: avoid_print
+-    print('Flutter App actual Unix IPC import/cancel/confirm/Connected/Stop/clean GetStatus verified');
+-  }, timeout: const Timeout(Duration(seconds: 90)));
++    print('real local ovpn through official picker event: cancelled/wrong extension/wrong content rejected, import/cancel/reimport/permission/connect/Stop verified');
++    print('Flutter App actual Unix IPC import/cancel/confirm/Connected/Stop/clean GetStatus verified');
++  }, timeout: const Timeout(Duration(seconds: 90)), skip: !standaloneOpenVpnPreviewEnabled || Platform.environment['USQUE_APP_ENGINE_IPC_DIR'] == null);
+ }
