@@ -1,0 +1,126 @@
+diff --git a/crates/usque-core/src/chain_exit/store.rs b/crates/usque-core/src/chain_exit/store.rs
+--- a/crates/usque-core/src/chain_exit/store.rs
++++ b/crates/usque-core/src/chain_exit/store.rs
+@@ -68,6 +68,24 @@
+     secrets: ImportSecrets,
+ }
+ 
++/// Non-cloneable, non-serializable credential owner. ImportSecrets zeroizes
++/// on drop. Consumption repeats the peer and operation checks.
++pub struct StandalonePasswordSnapshot {
++    peer: SocketAddr,
++    generation: u64,
++    secrets: ImportSecrets,
++}
++impl StandalonePasswordSnapshot {
++    pub fn into_secrets(
++        self, peer: SocketAddr, generation: u64, is_current: impl FnOnce(u64) -> bool,
++    ) -> Result<ImportSecrets, ImportError> {
++        if self.peer != peer || self.generation != generation || !is_current(generation) {
++            return Err(ImportError::new(0, "selection", "credential_binding_invalid"));
++        }
++        Ok(self.secrets)
++    }
++}
++
+ pub struct ChainProfileStore<'a> {
+     directory: PathBuf,
+     cipher: &'a dyn ProfileCipher,
+@@ -317,6 +317,45 @@
+         let parsed = ValidatedProfile::parse(settings.source, &record.secrets)?;
+         Ok((record.summary, parsed, record.secrets))
+     }
++    /// Resolve a password-required standalone UDP profile from the encrypted
++    /// store, with the selected immutable revision and credential edit revision
++    /// both checked. This is ordinary-engine data only, never an IPC payload.
++    pub fn standalone_password_snapshot(
++        &self,
++        settings: &ChainExitSettings,
++        expected_edit_revision: Uuid,
++        peer: SocketAddr,
++        generation: u64,
++        is_current: impl Fn(u64) -> bool,
++    ) -> Result<StandalonePasswordSnapshot, ImportError> {
++        let denied = || ImportError::new(0, "selection", "credential_binding_invalid");
++        if !settings.enabled || settings.source != ChainSource::OpenvpnCustom
++            || !is_current(generation)
++        {
++            return Err(denied());
++        }
++        let (summary, parsed, secrets) = {
++            let _guard = self.lock()?;
++            self.load(settings)?
++        };
++        let ValidatedProfile::OpenVpn(profile) = parsed else {
++            return Err(denied());
++        };
++        if summary.edit_revision != expected_edit_revision
++            || profile.protocol != ChainProtocol::OpenvpnUdp
++            || !profile.candidates.iter().any(|candidate| candidate.endpoint.address() == Some(peer))
++            || !profile.requires_auth
++            || profile.requires_key_password
++            || secrets.username.is_empty()
++            || secrets.password.is_empty()
++            || !secrets.private_key_password.is_empty()
++            || !is_current(generation)
++        {
++            return Err(denied());
++        }
++        Ok(StandalonePasswordSnapshot { peer, generation, secrets })
++    }
++
+     pub fn rename(
+         &self,
+         id: Uuid,
+diff --git a/crates/usque-core/src/chain_exit/tests.rs b/crates/usque-core/src/chain_exit/tests.rs
+--- a/crates/usque-core/src/chain_exit/tests.rs
++++ b/crates/usque-core/src/chain_exit/tests.rs
+@@ -418,6 +418,48 @@
+     }
+ }
+ 
++#[test]
++fn standalone_password_snapshot_binds_encrypted_record_and_operation() {
++    struct LockedCipher;
++    impl ProfileCipher for LockedCipher {
++        fn seal(&self, _: Uuid, _: &[u8]) -> Result<Vec<u8>, ImportError> {
++            Err(ImportError::new(0, "storage", "locked"))
++        }
++        fn open(&self, _: Uuid, _: &[u8]) -> Result<Zeroizing<Vec<u8>>, ImportError> {
++            Err(ImportError::new(0, "storage", "locked"))
++        }
++    }
++    let directory = tempfile::tempdir().unwrap();
++    let store = store::ChainProfileStore::new(directory.path(), &TestCipher);
++    let peer: SocketAddr = "192.0.2.42:443".parse().unwrap();
++    let mut secrets = ImportSecrets::new(
++        "client\ndev tun\nproto udp\nremote 192.0.2.42 443\n<ca>\nTEST\n</ca>\nauth-user-pass\n".into()
++    );
++    secrets.username = "fixture-user".into();
++    secrets.password = "fixture-password".into();
++    let imported = store.import(ChainSource::OpenvpnCustom, "Synthetic", secrets).unwrap();
++    let selected = imported.selection();
++    let current = |g| g == 23;
++    let get = || store.standalone_password_snapshot(&selected, imported.edit_revision, peer, 23, current);
++    let locked = store::ChainProfileStore::new(directory.path(), &LockedCipher);
++    assert!(locked.standalone_password_snapshot(&selected, imported.edit_revision, peer, 23, current).is_err());
++    assert!(store.standalone_password_snapshot(&selected, imported.edit_revision, peer, 24, current).is_err());
++    assert!(store.standalone_password_snapshot(&selected, imported.edit_revision, "192.0.2.43:443".parse().unwrap(), 23, current).is_err());
++    assert!(get().unwrap().into_secrets(peer, 23, |_| false).is_err());
++    assert!(get().unwrap().into_secrets(peer, 24, |_| true).is_err());
++    let consumed = get().unwrap().into_secrets(peer, 23, current).unwrap();
++    assert_eq!(consumed.username, "fixture-user");
++    assert_eq!(consumed.password, "fixture-password");
++    assert!(!format!("{consumed:?}").contains("fixture-password"));
++    let mut update = ImportSecrets::default();
++    update.username = "fixture-user".into();
++    update.password = "new-synthetic-password".into();
++    let updated = store.update_credentials(imported.id, imported.edit_revision, update).unwrap();
++    assert!(get().is_err());
++    let next = store.standalone_password_snapshot(&selected, updated.edit_revision, peer, 23, current).unwrap();
++    assert_eq!(next.into_secrets(peer, 23, current).unwrap().password, "new-synthetic-password");
++}
++
+ #[test]
+ fn encrypted_store_retains_selection_and_rejects_stale_mutations_and_tampering() {
+     let directory = tempfile::tempdir().unwrap();
