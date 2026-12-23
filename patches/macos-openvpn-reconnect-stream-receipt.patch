@@ -1,0 +1,17 @@
+diff --git a/crates/usque-agent/src/macos/server.rs b/crates/usque-agent/src/macos/server.rs
+--- a/crates/usque-agent/src/macos/server.rs
++++ b/crates/usque-agent/src/macos/server.rs
+@@ -1549,7 +1549,13 @@
+                 darwin_fd::send_frame(&stream, &encode_frame(&response).map_err(io::Error::other)?,
+                     descriptor.as_ref())?;
+             }
++            // Keep the Darwin peer alive until the client has authenticated
++            // its final clean Status response and explicitly abandoned it.
++            // Closing immediately after sendmsg races peer_identity on recv.
++            let mut trailing = [0u8; 1];
++            check(std::io::Read::read(&mut &stream, &mut trailing)? == 0,
++                "unexpected request after final clean receipt")?;
+             drop(stream);
+             // Every cycle must clean exact owner, route, DNS and PF state
+             // before the next independently audited session may enter.
+             {
