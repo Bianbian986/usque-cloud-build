@@ -1,0 +1,39 @@
+name: Native edition - standalone encrypted credential snapshot
+on:
+  push:
+    branches: [dev/usque-native-edition]
+    paths:
+      - '.github/workflows/usque-native-openvpn-vault-snapshot.yml'
+      - 'patches/standalone-openvpn-vault-snapshot.patch'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  vault-snapshot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GeorgeXie2333/usque-app
+          ref: f0358c5638929e7ad76565fcbdf3a38270498bda
+          path: upstream
+          persist-credentials: false
+      - name: Verify ordinary encrypted record owner and cancellation
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = f0358c5638929e7ad76565fcbdf3a38270498bda
+          git apply --check "$GITHUB_WORKSPACE/patches/standalone-openvpn-vault-snapshot.patch"
+          git apply "$GITHUB_WORKSPACE/patches/standalone-openvpn-vault-snapshot.patch"
+          git diff --check
+          rustup toolchain install 1.97.1 --profile minimal
+          cargo +1.97.1 test --locked -p usque-core --lib standalone_password_snapshot_binds_encrypted_record_and_operation -- --test-threads=1 | tee "$RUNNER_TEMP/vault-snapshot.txt"
+          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/vault-snapshot.txt"
