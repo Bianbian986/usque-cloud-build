@@ -352,7 +352,7 @@ diff --git a/crates/usque-agent/src/macos/server.rs b/crates/usque-agent/src/mac
 +                        (1 | 3, Some(Reply::Empty(_))) => {}
 +                        _ => return Err(io::Error::other("unexpected native SystemProxy response")),
 +                    }
-+                    darwin_fd::send_frame(&proxy_stream, &encode_frame(&response).map_err(io::Error::other)?, None)?;
++                    darwin_fd::send_frame(&proxy_stream, &encode_frame(&response).map_err(io::Error::other)?, descriptor.as_ref())?;
 +                }
 +                let mut trailing = [0u8; 1];
 +                check(std::io::Read::read(&mut &proxy_stream, &mut trailing)? == 0, "proxy stream not retired after receipt")?;
