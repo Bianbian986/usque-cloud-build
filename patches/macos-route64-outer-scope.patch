@@ -217,7 +217,7 @@ diff --git a/crates/usque-agent/src/macos/backend/tests.rs b/crates/usque-agent/
 diff --git a/crates/usque-agent/src/macos/backend/disposable.rs b/crates/usque-agent/src/macos/backend/disposable.rs
 --- a/crates/usque-agent/src/macos/backend/disposable.rs
 +++ b/crates/usque-agent/src/macos/backend/disposable.rs
-@@ -454,3 +454,140 @@
+@@ -454,3 +454,157 @@
      observer.probe("after");
      observer.finish()
  }
@@ -250,25 +250,35 @@ diff --git a/crates/usque-agent/src/macos/backend/disposable.rs b/crates/usque-a
 +        .ok_or_else(|| io::Error::other("missing ordinary invoking user"))?;
 +    let owner = Owner { uid, pid: std::process::id(), pid_version: 1 };
 +    let fence = Fence { session: Uuid::new_v4(), configuration: 1, network: 1 };
++    eprintln!("route64 fixture: service lock");
 +    let _single = journal::service_lock()?;
++    eprintln!("route64 fixture: journal open");
 +    let mut store = JournalStore::open()?;
 +    check(store.load()?.is_none(), "existing transaction requires recovery")?;
++    eprintln!("route64 fixture: resource store open");
 +    let mut backend = NativeBackend::open()?;
 +    check(backend.receipts().is_none(), "existing native resources require recovery")?;
++    eprintln!("route64 fixture: native preflight");
 +    let physical = backend.preflight()?;
 +    let path = physical.paths.iter().find(|p| p.address.is_ipv4())
 +        .ok_or_else(|| io::Error::other("missing physical IPv4 uplink"))?;
++    eprintln!("route64 fixture: bind local peer");
 +    let peer = UdpSocket::bind((path.address, 0))?;
 +    peer.set_read_timeout(Some(Duration::from_secs(2)))?;
 +    let remote = peer.local_addr()?;
++    eprintln!("route64 fixture: baseline route probes");
 +    let original_routes = route_probes()?;
++    eprintln!("route64 fixture: baseline DNS");
 +    let original_dns = effective_dns()?;
++    eprintln!("route64 fixture: coordinator construction");
 +    let mut coordinator = Coordinator::new(store, backend, None)?;
 +
 +    // No unwrap or assert after preparation: every ordinary test failure
 +    // still attempts the original administrator recovery path below.
 +    let run = (|| -> io::Result<()> {
++        eprintln!("route64 fixture: stage scope");
 +        coordinator.backend_mut().stage_route64_start(fence, remote)?;
++        eprintln!("route64 fixture: prepare PF protection");
 +        coordinator.prepare(owner, fence, false)?;
 +        check(coordinator.state().is_some_and(|t| t.phase == Phase::Preparing),
 +            "Route64 outer session is not preparing")?;
@@ -281,12 +291,14 @@ diff --git a/crates/usque-agent/src/macos/backend/disposable.rs b/crates/usque-a
 +        check(backend.authorize_destination(remote, 6, MacosSocketPurpose::Route64Outer).is_err(), "TCP accepted")?;
 +        let stale = Fence { configuration: fence.configuration + 1, ..fence };
 +        check(backend.create_socket(stale, remote, 17, MacosSocketPurpose::Route64Outer).is_err(), "stale fence accepted")?;
++        eprintln!("route64 fixture: exact scoped socket creation");
 +        let (lease, fd, permit) = backend.create_socket(
 +            fence, remote, 17, MacosSocketPurpose::Route64Outer)?;
 +        check(permit.remote == remote && permit.protocol == 17
 +            && permit.interface == path.name && permit.local.ip() == path.address,
 +            "wrong physical tuple")?;
 +        check(backend.leases.len() == 1, "socket lease not owned by Agent")?;
++        eprintln!("route64 fixture: verify PF");
 +        backend.verify_protection()?;
 +        let saved = backend.store.load()?.ok_or_else(|| io::Error::other("missing native receipt"))?;
 +        let rules = saved.pf.as_ref().ok_or_else(|| io::Error::other("missing PF receipt"))?;
@@ -295,6 +307,7 @@ diff --git a/crates/usque-agent/src/macos/backend/disposable.rs b/crates/usque-a
 +        check(rules.intended_rules == expected, "exact UDP permit was not persisted")?;
 +        // Send the descriptor with the actual Darwin framing mechanism used
 +        // by the service, rather than hand it to the UDP client directly.
++        eprintln!("route64 fixture: descriptor frame");
 +        let (sender, receiver) = UnixStream::pair()?;
 +        sender.set_write_timeout(Some(Duration::from_secs(2)))?;
 +        let wire = p::MacosDescriptor {
@@ -317,6 +330,7 @@ diff --git a/crates/usque-agent/src/macos/backend/disposable.rs b/crates/usque-a
 +        check(client.peer_addr()? == remote, "descriptor is not connected to authorized peer")?;
 +        const REQUEST: &[u8] = b"Route64 outer-request";
 +        const RESPONSE: &[u8] = b"Route64 outer-response";
++        eprintln!("route64 fixture: local roundtrip");
 +        check(client.send(REQUEST)? == REQUEST.len(), "short UDP request")?;
 +        let mut data = [0u8; 64];
 +        let (n, from) = peer.recv_from(&mut data)?;
@@ -326,6 +340,7 @@ diff --git a/crates/usque-agent/src/macos/backend/disposable.rs b/crates/usque-a
 +        check(&data[..n] == RESPONSE, "wrong UDP reply")?;
 +        // Revoke even while the returned descriptor is held. The exact
 +        // permit must disappear durably and the duplicate must stop sending.
++        eprintln!("route64 fixture: revoke descriptor");
 +        backend.release_socket(fence, lease)?;
 +        check(backend.leases.is_empty(), "Agent retained a completed lease")?;
 +        backend.verify_protection()?;
@@ -336,6 +351,7 @@ diff --git a/crates/usque-agent/src/macos/backend/disposable.rs b/crates/usque-a
 +        check(rules.intended_rules == expected, "exact UDP permit survived release")?;
 +        check(client.send(REQUEST).is_err(), "revoked descriptor can still send")?;
 +        drop(client);
++        eprintln!("route64 fixture: disconnect transaction");
 +        coordinator.disconnect(owner, fence)?;
 +        check(coordinator.state().is_none() && coordinator.backend().receipts().is_none(),
 +            "Route64 outer disconnect left recovery pending")?;
@@ -351,6 +367,7 @@ diff --git a/crates/usque-agent/src/macos/backend/disposable.rs b/crates/usque-a
 +        }
 +        return Err(error);
 +    }
++    eprintln!("route64 fixture: verify final DNS");
 +    await_dns(&original_dns)?;
 +    check(route_probes()? == original_routes, "Route64 outer guard changed baseline routes")?;
 +    check(coordinator.backend_mut().preflight()? == physical,
