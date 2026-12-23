@@ -132,7 +132,7 @@ diff --git a/crates/usque-agent/src/macos/backend.rs b/crates/usque-agent/src/ma
 diff --git a/crates/usque-engine/src/macos_agent/request_tests.rs b/crates/usque-engine/src/macos_agent/request_tests.rs
 --- a/crates/usque-engine/src/macos_agent/request_tests.rs
 +++ b/crates/usque-engine/src/macos_agent/request_tests.rs
-@@ -797,63 +797,99 @@
+@@ -797,63 +797,153 @@
      let stop = CancellationToken::new();
      let task = tokio::spawn(io.drive(session.input(), transport, generation, stop.clone()));
      let fixture = UdpFixture::new();
@@ -140,6 +140,8 @@ diff --git a/crates/usque-engine/src/macos_agent/request_tests.rs b/crates/usque
 +    use std::os::fd::AsRawFd;
 +    let mut expected = Vec::new();
 +    let mut tun: Option<std::os::fd::OwnedFd> = None;
++    let mut app_socket: Option<tokio::net::UdpSocket> = None;
++    let mut reverse = false;
      let mut wire = [0; 2048];
      let mut configured = false;
      let mut connected = false;
@@ -179,6 +181,7 @@ diff --git a/crates/usque-engine/src/macos_agent/request_tests.rs b/crates/usque
 +                }).await.unwrap();
 +                session.input().send_ip(generation, &expected).await.unwrap();
 +                tun = Some(fd);
++                app_socket = Some(app);
 +                submitted = true;
              }
              tokio::select! {
@@ -208,11 +211,59 @@ diff --git a/crates/usque-engine/src/macos_agent/request_tests.rs b/crates/usque
                          assert!(submitted);
 -                        assert_eq!(packet.as_ref(), expected.as_slice());
 -                        break;
-+                        assert_eq!(packet.as_ref(), expected.as_slice());
++                        if reverse {
++                            assert_eq!(&packet[12..16], &[10,8,0,1]);
++                            assert_eq!(&packet[16..20], &[10,8,0,2]);
++                            assert_eq!(&packet[20..22], &expected[22..24]);
++                            assert_eq!(&packet[22..24], &expected[20..22]);
++                            assert_eq!(&packet[28..], b"Rontrolled-openvpn-tun");
++                            assert_eq!(packet.len(), expected.len());
++                            fn checksum_valid(bytes: &[u8]) -> bool {
++                                let sum: u32 = bytes.chunks(2).map(|p| {
++                                    u32::from(u16::from_be_bytes([p[0], *p.get(1).unwrap_or(&0)]))
++                                }).sum();
++                                let mut folded = sum;
++                                while folded >> 16 != 0 { folded = (folded & 0xffff) + (folded >> 16); }
++                                folded == 0xffff
++                            }
++                            assert!(checksum_valid(&packet[..20]));
++                            let udp_len = (packet.len() as u16 - 20).to_be_bytes();
++                            let pseudo = [&packet[12..20], &[0,17], udp_len.as_slice(), &packet[20..]].concat();
++                            assert_ne!(&packet[26..28], &[0,0]);
++                            assert!(checksum_valid(&pseudo));
++                        } else {
++                            assert_eq!(packet.as_ref(), expected.as_slice());
++                        }
 +                        let frame = [2u32.to_be_bytes().as_slice(), packet.as_ref()].concat();
 +                        let n = unsafe { libc::write(tun.as_ref().unwrap().as_raw_fd(), frame.as_ptr().cast(), frame.len()) };
 +                        assert_eq!(n, frame.len() as isize, "returned decrypted packet was not injected into real utun");
-+                        break;
++                        let app = app_socket.as_ref().unwrap();
++                        if reverse {
++                            let mut reply = [0u8; 64];
++                            let (n, source) = timeout(Duration::from_secs(3), app.recv_from(&mut reply)).await.unwrap().unwrap();
++                            assert_eq!(source, "10.8.0.1:53535".parse().unwrap());
++                            assert_eq!(&reply[..n], b"Rontrolled-openvpn-tun");
++                            break;
++                        }
++                        // First retain the unchanged IP echo regression. Next the
++                        // service reverses a fresh genuine application datagram.
++                        fixture.enable_udp_reply();
++                        reverse = true;
++                        app.send_to(b"controlled-openvpn-tun", "10.8.0.1:53535").await.unwrap();
++                        let fd = tun.as_ref().unwrap();
++                        let mut frame = [0u8; 2048];
++                        timeout(Duration::from_secs(3), async {
++                            loop {
++                                let n = unsafe { libc::read(fd.as_raw_fd(), frame.as_mut_ptr().cast(), frame.len()) };
++                                if n > 32 && frame[4] == 0x45 && &frame[16..20] == &[10,8,0,2] && &frame[20..24] == &[10,8,0,1]
++                                    && frame[..n as usize].ends_with(b"controlled-openvpn-tun") {
++                                    expected = frame[4..n as usize].to_vec();
++                                    break;
++                                }
++                                tokio::time::sleep(Duration::from_millis(10)).await;
++                            }
++                        }).await.unwrap();
++                        session.input().send_ip(generation, &expected).await.unwrap();
                      }
                      Event::Stopped => panic!("stopped before returned IP packet"),
                      _ => {}
@@ -222,7 +273,9 @@ diff --git a/crates/usque-engine/src/macos_agent/request_tests.rs b/crates/usque
      }).await.unwrap();
 -    assert_eq!(fixture.received_ip_packets(), 1);
 -    stop.cancel();
-+    assert_eq!(fixture.received_ip_packets(), 1);
++    assert!(reverse, "application reply path was not exercised");
++    assert_eq!(fixture.received_ip_packets(), 2);
++    drop(app_socket.take());
 +    drop(tun.take());
 +    stop.cancel();
      timeout(Duration::from_secs(2), task).await.unwrap().unwrap().unwrap();
@@ -240,4 +293,108 @@ diff --git a/crates/usque-engine/src/macos_agent/request_tests.rs b/crates/usque
      client.abandon();
 -    eprintln!("ordinary Engine verified authenticated OpenVPN IP roundtrip and real Agent cleanup");
 +    eprintln!("ordinary Engine verified authenticated OpenVPN IP roundtrip through real utun and Agent cleanup");
++    eprintln!("ordinary application received reversed OpenVPN UDP service reply through kernel utun");
  }
+diff --git a/crates/usque-openvpn/native/test_peer.cpp b/crates/usque-openvpn/native/test_peer.cpp
+--- a/crates/usque-openvpn/native/test_peer.cpp
++++ b/crates/usque-openvpn/native/test_peer.cpp
+@@ -1,4 +1,5 @@
+ // Test-only memory peer. No sockets, operating-system TUN, routes, or files.
++#include <algorithm>
+ #include <cstring>
+ #include <deque>
+ #include <memory>
+@@ -27,9 +28,46 @@
+     bool udp_;
+     bool password_only_;
+     uint32_t pushed_mtu_;
++    bool reverse_udp_ = false;
+     uint32_t data_count_ = 0;
+     uint32_t handshakes_ = 0;
+     uint32_t data_keys_ = 0;
++    static uint32_t sum_words(const uint8_t* p, size_t n, uint32_t sum = 0) {
++        for (size_t i = 0; i + 1 < n; i += 2)
++            sum += (uint32_t(p[i]) << 8) | p[i + 1];
++        if (n & 1) sum += uint32_t(p[n - 1]) << 8;
++        return sum;
++    }
++    static uint16_t checksum(uint32_t sum) {
++        while (sum >> 16) sum = (sum & 0xffffu) + (sum >> 16);
++        return uint16_t(~sum);
++    }
++    static void write16(uint8_t* p, uint16_t value) {
++        p[0] = uint8_t(value >> 8); p[1] = uint8_t(value);
++    }
++    static void reply_udp(BufferAllocated& packet) {
++        auto* p = packet.data();
++        const size_t n = packet.size();
++        constexpr char request[] = "controlled-openvpn-tun";
++        const uint8_t addresses[] = {10,8,0,2,10,8,0,1};
++        if (n != 28 + sizeof(request) - 1 || p[0] != 0x45 || p[9] != 17
++            || (p[6] & 0x3f) || p[7] || ((size_t(p[2]) << 8) | p[3]) != n
++            || ((size_t(p[24]) << 8) | p[25]) != n-20
++            || std::memcmp(p+12, addresses, sizeof(addresses))
++            || ((uint16_t(p[22]) << 8) | p[23]) != 53535
++            || std::memcmp(p+28, request, sizeof(request)-1))
++            throw std::runtime_error("unexpected controlled IPv4 UDP request");
++        for (size_t i = 0; i < 4; ++i) std::swap(p[12+i], p[16+i]);
++        for (size_t i = 0; i < 2; ++i) std::swap(p[20+i], p[22+i]);
++        p[28] = 'R'; // service-generated payload, not an IP echo
++        p[8] = 64;
++        write16(p+10, 0);
++        write16(p+26, 0);
++        write16(p+10, checksum(sum_words(p, 20)));
++        const auto udp_length = uint16_t(n-20);
++        const auto udp_sum = checksum(sum_words(p+20, udp_length, sum_words(p+12, 8, 17 + udp_length)));
++        write16(p+26, udp_sum ? udp_sum : 0xffffu);
++    }
+     void control_net_send(const Buffer& packet) override {
+         if (output_.size() >= 256 || packet.size() > 65535) throw std::runtime_error("test peer queue limit");
+         output_.emplace_back(packet.c_data(), packet.c_data() + packet.size());
+@@ -117,6 +155,7 @@
+             if (packet->size()) {
+                 ++data_count_;
+                 data_keys_ |= 1u << (data[0] & 7u);
++                if (reverse_udp_) reply_udp(*packet);
+                 context_->data_encrypt(*packet);
+                 control_net_send(*packet);
+             }
+@@ -131,6 +170,7 @@
+         std::memcpy(out, packet.data(), packet.size());
+         return static_cast<int>(packet.size());
+     }
++    void enable_udp_reply() { reverse_udp_ = true; }
+     uint32_t data_count() const { return data_count_; }
+     uint32_t handshakes() const { return handshakes_; }
+     uint32_t data_keys() const { return data_keys_; }
+@@ -151,6 +191,7 @@
+     try { return static_cast<Peer*>(peer)->pop(packet, capacity); }
+     catch (const std::exception& e) { peer_error = e.what(); return -1; }
+ }
++void usque_test_peer_enable_udp_reply(void* peer) { static_cast<Peer*>(peer)->enable_udp_reply(); }
+ uint32_t usque_test_peer_data_count(void* peer) { return static_cast<Peer*>(peer)->data_count(); }
+ uint32_t usque_test_peer_handshakes(void* peer) { return static_cast<Peer*>(peer)->handshakes(); }
+ uint32_t usque_test_peer_data_keys(void* peer) { return static_cast<Peer*>(peer)->data_keys(); }
+diff --git a/crates/usque-openvpn/src/interop_tests.rs b/crates/usque-openvpn/src/interop_tests.rs
+--- a/crates/usque-openvpn/src/interop_tests.rs
++++ b/crates/usque-openvpn/src/interop_tests.rs
+@@ -29,6 +29,7 @@
+         tls_key: *const c_char,
+     ) -> *mut c_void;
+     fn usque_test_peer_destroy(peer: *mut c_void);
++    fn usque_test_peer_enable_udp_reply(peer: *mut c_void);
+     fn usque_test_peer_receive(peer: *mut c_void, data: *const u8, length: usize) -> i32;
+     fn usque_test_peer_pop(peer: *mut c_void, data: *mut u8, capacity: usize) -> i32;
+     fn usque_test_peer_data_count(peer: *mut c_void) -> u32;
+@@ -133,6 +134,11 @@
+         self.0.count()
+     }
+ 
++    pub fn enable_udp_reply(&self) {
++        // SAFETY: The owned fixture is still live and only used on this thread.
++        unsafe { usque_test_peer_enable_udp_reply(self.0.0.as_ptr()) };
++    }
++
+     pub fn ip_packet(sequence: u8) -> Vec<u8> {
+         udp_packet(sequence)
+     }
