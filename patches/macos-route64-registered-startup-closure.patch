@@ -1,0 +1,172 @@
+diff --git a/crates/usque-engine/src/route64_startup_selection.rs b/crates/usque-engine/src/route64_startup_selection.rs
+--- a/crates/usque-engine/src/route64_startup_selection.rs
++++ b/crates/usque-engine/src/route64_startup_selection.rs
+@@ -65,6 +65,20 @@
+             || profile.subscription_endpoint.is_some() {
+             return Err(invalid());
+         }
++        // For this staged team path, only registration-owned endpoints are
++        // recognized. An override or subscription is a distinct selection
++        // and cannot inherit the registration's approval.
++        if config.is_zero_trust_account(account) {
++            let account = config.account(account).ok_or_else(invalid)?;
++            let managed = account.managed_endpoint_ips.as_ref().ok_or_else(invalid)?;
++            if !managed.matches_zero_trust_contract()
++                || account.zero_trust_endpoint_override.is_some()
++                || account.zero_trust_subscription_id.is_some()
++                || managed.ipv4 != profile.endpoint.ipv4
++                || managed.ipv6 != profile.endpoint.ipv6 {
++                return Err(invalid());
++            }
++        }
+         Ok((provider, profile.endpoint))
+     }
+ 
+@@ -116,6 +130,81 @@
+     }
+ }
+ 
++// This adapter exists only inside a disposable hosted Engine test. Product
++// connect remains gated above, including when an exact selection passes.
++#[cfg(all(test, feature = "macos-test-tun"))]
++pub(crate) async fn fixture_prepare_registered_front(
++    raw: &str, outer: SocketAddr, inner: SocketAddrV6,
++) -> WireGuardIpv6Front {
++    use crate::tests::MemoryVault;
++    use std::sync::Arc;
++    use usque_core::{ManagedEndpointIps, storage::ConfigStore};
++    for (name, value) in [
++        ("USQUE_REAL_ENGINE_TEST", "1"),
++        ("USQUE_DISPOSABLE_MAC", "1"),
++        ("GITHUB_ACTIONS", "true"),
++        ("RUNNER_ENVIRONMENT", "github-hosted"),
++    ] {
++        assert_eq!(std::env::var(name).as_deref(), Ok(value));
++    }
++    let dir = tempfile::tempdir().unwrap();
++    let config_path = dir.path().join("config.json");
++    let store = ConfigStore::new(config_path.clone());
++    let mut config = AppConfig::default();
++    let id = config.active_profile_id.unwrap();
++    config.identity_bindings.insert(id, IdentityProvider::zero_trust("fixture-team").unwrap());
++    // Synthetic metadata only. The numeric inner address is used exclusively
++    // inside the authenticated local WireGuard peer, never a physical socket.
++    let registered = ManagedEndpointIps {
++        ipv4: "162.159.197.2".parse().unwrap(),
++        ipv6: *inner.ip(),
++    };
++    assert!(registered.matches_zero_trust_contract());
++    config.account_mut(id).unwrap().managed_endpoint_ips = Some(registered.clone());
++    config.network.endpoint.selection = EndpointSelection::Custom;
++    config.network.endpoint.port = inner.port();
++    config.network.endpoint.sni = "owned-path.test".into();
++    config.network.ip_policy = IpPolicy::Ipv6Only;
++    config.network.transport = TransportPolicy::Http3;
++    store.save(&config).unwrap();
++    let service = ControlService::open_with_vault(store, Arc::new(MemoryVault::default())).unwrap();
++    let saved = std::fs::read(&config_path).unwrap();
++    let snapshot = service.config_snapshot().await;
++    let selected = PreparedRoute64Selection::prepare(&config, id, raw, outer, inner).ok().unwrap();
++    let mut changed = config.clone();
++    changed.identity_bindings.insert(id, IdentityProvider::zero_trust("other-fixture-team").unwrap());
++    assert!(selected.revalidate(&changed, id, outer, inner).is_err());
++    changed = config.clone();
++    changed.account_mut(id).unwrap().managed_endpoint_ips.as_mut().unwrap().ipv4 =
++        "162.159.197.3".parse().unwrap();
++    assert!(selected.revalidate(&changed, id, outer, inner).is_err());
++    changed = config.clone();
++    changed.account_mut(id).unwrap().zero_trust_endpoint_override = Some(registered.clone());
++    assert!(PreparedRoute64Selection::prepare(&changed, id, raw, outer, inner).is_err());
++    changed = config.clone();
++    changed.account_mut(id).unwrap().zero_trust_subscription_id = Some(Uuid::new_v4());
++    assert!(PreparedRoute64Selection::prepare(&changed, id, raw, outer, inner).is_err());
++    changed = config.clone();
++    changed.account_mut(id).unwrap().managed_endpoint_ips.as_mut().unwrap().ipv4 =
++        "192.0.2.2".parse().unwrap();
++    assert!(PreparedRoute64Selection::prepare(&changed, id, raw, outer, inner).is_err());
++
++    let cancelled = CancellationToken::new();
++    cancelled.cancel();
++    assert!(service.connect_prepared_route64(&selected, id, outer, inner, cancelled).await.is_ok());
++    assert!(matches!(service.connect_prepared_route64(&selected, id, outer, inner,
++        CancellationToken::new()).await, Err(ControlServiceError::FeatureUnavailable(NOT_READY))));
++    assert_eq!(service.config_snapshot().await, snapshot);
++    assert_eq!(std::fs::read(config_path).unwrap(), saved);
++    assert!(service.data_plane.lock().await.is_none());
++    assert!(service.macos_reserved.lock().await.is_none());
++    selected.revalidate(&service.config.read().await, id, outer, inner).unwrap();
++    eprintln!("registered team import pinned exact endpoints; stale, override and cancellation rejected; product gate unchanged");
++    // Consume rather than reparse the very same imported front in the
++    // separately authorized root fixture. No production caller can do this.
++    selected.front
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/crates/usque-transport/src/route64_fixture.rs b/crates/usque-transport/src/route64_fixture.rs
+--- a/crates/usque-transport/src/route64_fixture.rs
++++ b/crates/usque-transport/src/route64_fixture.rs
+@@ -7,14 +7,14 @@
+ use std::{net::{SocketAddr,SocketAddrV6,Ipv4Addr},time::Duration};
+ use tokio::net::UdpSocket;
+ use tokio_util::sync::CancellationToken;
++use usque_core::MasqueKeyPair;
+-use usque_core::{MasqueKeyPair,chain_exit::WireGuardIpv6Front};
+ const MAX_PACKET: usize = 65535;
++pub fn prepare(endpoint: SocketAddr) -> (String, MasqueTlsIdentity, MasqueTlsIdentity,SocketAddrV6,SocketAddrV6) {
+-pub fn prepare(endpoint: SocketAddr) -> (WireGuardIpv6Front, MasqueTlsIdentity, MasqueTlsIdentity,SocketAddrV6,SocketAddrV6) {
+     assert_eq!(std::env::var("USQUE_DISPOSABLE_MAC").as_deref(),Ok("1"));
+     assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(),Ok("true"));
+     assert_eq!(std::env::var("RUNNER_ENVIRONMENT").as_deref(),Ok("github-hosted"));
+     let local: SocketAddrV6 = "[2001:db8::1]:40000".parse().unwrap();
++    let remote: SocketAddrV6 = "[2606:4700:102::2]:443".parse().unwrap();
+-    let remote: SocketAddrV6 = "[2001:db8::2]:443".parse().unwrap();
+     let client_key = MasqueKeyPair::generate();
+     let server_key = MasqueKeyPair::generate();
+     let client_identity = MasqueTlsIdentity::new(client_key.private_sec1_der().unwrap(), &server_key.public_spki_der().unwrap(),
+@@ -31,14 +31,13 @@
+     bytes[20..22].copy_from_slice(&1234u16.to_be_bytes());bytes[22..24].copy_from_slice(&5678u16.to_be_bytes());
+     bytes[24..26].copy_from_slice(&108u16.to_be_bytes());bytes
+ }
++fn profile(endpoint: SocketAddr, remote: SocketAddrV6) -> String {
+-fn profile(endpoint: SocketAddr, remote: SocketAddrV6) -> WireGuardIpv6Front {
+     let private = StaticSecret::from([1u8; 32]);
+     let peer_private = StaticSecret::from([2u8; 32]);
+     let enc = base64::engine::general_purpose::STANDARD;
++    format!(
++        "[Interface]\nPrivateKey = {}\nAddress = 2001:db8::1/128\nMTU = 1280\n\n[Peer]\nPublicKey = {}\nEndpoint = {}\nAllowedIPs = {}/128",
++        enc.encode(private.to_bytes()), enc.encode(PublicKey::from(&peer_private).to_bytes()), endpoint, remote.ip())
+-    let text = format!(
+-        "[Interface]\nPrivateKey = {}\nAddress = 2001:db8::1/128\nMTU = 1280\n\n[Peer]\nPublicKey = {}\nEndpoint = {}\nAllowedIPs = 2001:db8::2/128",
+-        enc.encode(private.to_bytes()), enc.encode(PublicKey::from(&peer_private).to_bytes()), endpoint);
+-    WireGuardIpv6Front::prepare(&text, remote).ok().unwrap()
+ }
+ 
+ // This actor is reachable solely through the two connected local sockets.
+diff --git a/crates/usque-engine/src/macos_agent/request_tests.rs b/crates/usque-engine/src/macos_agent/request_tests.rs
+--- a/crates/usque-engine/src/macos_agent/request_tests.rs
++++ b/crates/usque-engine/src/macos_agent/request_tests.rs
+@@ -894,6 +894,13 @@
+     assert_eq!(endpoint.ip().to_string(), std::env::var("USQUE_REAL_ENGINE_IP").unwrap());
+     peer.set_nonblocking(true).unwrap();
+     let peer = tokio::net::UdpSocket::from_std(peer).unwrap();
++    // Select and validate the exact registered synthetic account BEFORE the
++    // root fixture sees its first Status and stages any physical authorization.
++    let (raw, identity, server_identity, inner_local, inner_remote) =
++        usque_transport::route64_fixture::prepare(endpoint);
++    let profile = crate::route64_startup_selection::fixture_prepare_registered_front(
++        &raw, endpoint, inner_remote).await;
++    drop(raw);
+     // Use the actual Engine's socket checks and Darwin connection, not local_pair
+     // or a simulated descriptor reply.
+     let client = MacAgentClient::connect().await.expect("connect to scoped root-owned socket");
+@@ -921,8 +928,6 @@
+     let socket = tokio::net::UdpSocket::from_std(socket).unwrap();
+     let generation = fence.network;
+     let stop = CancellationToken::new();
+-    let (profile, identity, server_identity, inner_local, inner_remote) =
+-        usque_transport::route64_fixture::prepare(endpoint);
+     let halt_peer = CancellationToken::new();
+     let actor = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+         usque_transport::route64_fixture::controlled_peer(peer, inner_local,
