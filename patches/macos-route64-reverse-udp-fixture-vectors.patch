@@ -1,0 +1,84 @@
+diff --git a/crates/usque-transport/src/route64_fixture.rs b/crates/usque-transport/src/route64_fixture.rs
+--- a/crates/usque-transport/src/route64_fixture.rs
++++ b/crates/usque-transport/src/route64_fixture.rs
+@@ -145,5 +145,80 @@
+             }
+             _ = timer => server.on_timeout(),
+         }
+     }
+ }
++
++// Exact, independently checksum-constructed IPv4/UDP fixture vectors.
++// No generic packet rewrite or caller-controlled destination is supported.
++const REVERSE_REQUEST: [u8; 31] = [
++    69,0,0,31,0,0,0,0,64,17,34,169,172,16,0,2,172,16,0,3,
++    4,210,22,46,0,11,136,176,1,2,3,
++];
++const REVERSE_REPLY: [u8; 31] = [
++    69,0,0,31,0,0,0,0,64,17,34,169,172,16,0,3,172,16,0,2,
++    22,46,4,210,0,11,130,173,4,5,6,
++];
++
++pub fn reverse_udp_request() -> &'static [u8] { &REVERSE_REQUEST }
++pub fn reverse_udp_reply() -> &'static [u8] { &REVERSE_REPLY }
++
++/// Only the first CONNECT-IP request's quarter-stream 0 and context 0
++/// with precisely the authorized synthetic request may obtain a response.
++pub fn reverse_udp_fixture_datagram(datagram: &[u8]) -> Option<Vec<u8>> {
++    let (prefix, ip) = (datagram.get(..2)?, datagram.get(2..)?);
++    if prefix != [0, 0] || ip != REVERSE_REQUEST { return None; }
++    let mut reply = prefix.to_vec();
++    reply.extend_from_slice(&REVERSE_REPLY);
++    Some(reply)
++}
++
++#[cfg(test)]
++mod reverse_udp_fixture_tests {
++    use super::*;
++
++    fn checksum(bytes: &[u8]) -> u16 {
++        let mut sum = 0u32;
++        for word in bytes.chunks(2) {
++            sum += u32::from(u16::from_be_bytes([word[0], *word.get(1).unwrap_or(&0)]));
++        }
++        while sum > 0xffff { sum = (sum & 0xffff) + (sum >> 16); }
++        !(sum as u16)
++    }
++
++    fn assert_valid(packet: &[u8]) {
++        assert_eq!(packet.len(), usize::from(u16::from_be_bytes([packet[2], packet[3]])));
++        assert_eq!(packet[0], 0x45);
++        assert_eq!(packet[9], 17);
++        assert_eq!(checksum(&packet[..20]), 0);
++        assert_eq!(packet.len() - 20, usize::from(u16::from_be_bytes([packet[24], packet[25]])));
++        assert_ne!(&packet[26..28], &[0, 0]);
++        let mut pseudo = packet[12..20].to_vec();
++        pseudo.extend_from_slice(&[0, 17, packet[24], packet[25]]);
++        pseudo.extend_from_slice(&packet[20..]);
++        assert_eq!(checksum(&pseudo), 0);
++    }
++
++    #[test]
++    fn route64_reverse_peer_exact_reply_and_rejection() {
++        assert_valid(reverse_udp_request());
++        assert_valid(reverse_udp_reply());
++        let mut request = vec![0, 0];
++        request.extend_from_slice(reverse_udp_request());
++        let reply = reverse_udp_fixture_datagram(&request).unwrap();
++        assert_eq!(&reply[..2], &[0, 0]);
++        assert_eq!(&reply[2..], reverse_udp_reply());
++        assert_ne!(reply, request);
++        assert_eq!(&reply[14..18], &request[18..22]);
++        assert_eq!(&reply[18..22], &request[14..18]);
++        assert_eq!(&reply[22..24], &request[24..26]);
++        assert_eq!(&reply[24..26], &request[22..24]);
++        // Every one-byte mutation of the pinned request is denied.
++        for i in 0..request.len() {
++            let mut invalid = request.clone();
++            invalid[i] ^= 1;
++            assert!(reverse_udp_fixture_datagram(&invalid).is_none());
++        }
++        assert!(reverse_udp_fixture_datagram(&request[..request.len()-1]).is_none());
++        assert!(reverse_udp_fixture_datagram(&[]).is_none());
++    }
++}
