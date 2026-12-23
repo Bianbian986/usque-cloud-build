@@ -4,6 +4,7 @@ on:
     branches: [dev/usque-native-edition]
     paths:
       - 'patches/macos-openvpn-provider-auth-failclosed.patch'
+      - 'patches/macos-openvpn-synthetic-password-owner.patch'
       - '.github/workflows/usque-native-openvpn-provider-auth-boundary.yml'
   workflow_dispatch:
 permissions:
@@ -87,6 +88,7 @@ jobs:
           apply_patch macos-openvpn-owned-startup-cleanup.patch
           apply_patch macos-openvpn-retained-attempt-typed-cleanup.patch
           apply_patch macos-openvpn-provider-auth-failclosed.patch
+          apply_patch macos-openvpn-synthetic-password-owner.patch
           git diff --check
           python3 "$GITHUB_WORKSPACE/tools/prepare_macos_agent_namespace.py" .
           rustup toolchain install 1.97.1 --profile minimal
@@ -97,7 +99,7 @@ jobs:
           set -euo pipefail
           cargo +1.97.1 test --locked -p usque-openvpn --features interop-test password_only_and_split_outputs_preserve_mss_zero_and_reject_wrong_credentials -- --test-threads=1 | tee "$RUNNER_TEMP/native-password.txt"
           grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/native-password.txt"
-      - name: Standalone adapter refuses credentials without a vault owner
+      - name: Standalone adapter refuses credentials without a vault owner and verifies exact local password fixture
         working-directory: upstream
         shell: bash
         run: |
@@ -110,3 +112,5 @@ jobs:
           trap 'sudo -n /sbin/ifconfig lo0 -alias 192.0.2.42' EXIT
           cargo +1.97.1 test --locked -p usque-transport --features usque-openvpn/interop-test --lib standalone_password_required_refuses_before_native_dial -- --test-threads=1 | tee "$RUNNER_TEMP/adapter-password.txt"
           grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/adapter-password.txt"
+          cargo +1.97.1 test --locked -p usque-transport --features usque-openvpn/interop-test --lib standalone_fixture_password_session_auth_and_release -- --test-threads=1 | tee "$RUNNER_TEMP/adapter-owned-password.txt"
+          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/adapter-owned-password.txt"
