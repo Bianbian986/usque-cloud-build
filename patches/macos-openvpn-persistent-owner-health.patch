@@ -1,0 +1,345 @@
+diff --git a/crates/usque-engine/src/macos_agent/request_tests.rs b/crates/usque-engine/src/macos_agent/request_tests.rs
+--- a/crates/usque-engine/src/macos_agent/request_tests.rs
++++ b/crates/usque-engine/src/macos_agent/request_tests.rs
+@@ -1183,52 +1183,9 @@
+     pub(crate) prepared: Option<usque_core::chain_exit::StandaloneOpenVpnProfile>,
+ }
+ 
+-#[cfg(feature = "macos-test-tun")]
+-pub(crate) struct StandaloneFixtureOwner {
+-    pub(crate) profile_id: Uuid,
+-    cancel: tokio_util::sync::CancellationToken,
+-    worker: Option<tokio::task::JoinHandle<Result<(), String>>>,
+-    clean: bool,
+-    failure: Option<String>,
+-}
+-
+-#[cfg(feature = "macos-test-tun")]
+-impl StandaloneFixtureOwner {
+-    pub(crate) fn new(
+-        profile_id: Uuid,
+-        cancel: tokio_util::sync::CancellationToken,
+-        worker: tokio::task::JoinHandle<Result<(), String>>,
+-    ) -> Self {
+-        Self { profile_id, cancel, worker: Some(worker), clean: false, failure: None }
+-    }
+-
+-    pub(crate) fn cancel_immediately(&self) {
+-        self.cancel.cancel();
+-    }
+-
+-    pub(crate) async fn shutdown(&mut self) -> Result<(), crate::ControlServiceError> {
+-        self.cancel_immediately();
+-        if self.clean { return Ok(()); }
+-        if let Some(task) = self.worker.as_mut() {
+-            // Await by mutable reference; cancellation of the cleanup waiter
+-            // cannot drop the sole exact worker handle.
+-            let result = task.await;
+-            self.worker.take();
+-            match result {
+-                Ok(Ok(())) => {
+-                    self.clean = true;
+-                    return Ok(());
+-                }
+-                Ok(Err(error)) => self.failure = Some(error),
+-                Err(_) => self.failure = Some("standalone worker ended without clean proof".into()),
+-            }
+-        }
+-        Err(crate::ControlServiceError::DisconnectCleanup(
+-            self.failure.clone().unwrap_or_else(|| "standalone cleanup unconfirmed".into())
+-        ))
+-    }
+-}
+-
++#[cfg(feature = "macos-test-tun")]
++pub(crate) use crate::standalone_openvpn_owner::StandaloneOwner as StandaloneFixtureOwner;
++
+ #[cfg(feature = "macos-test-tun")]
+ #[tokio::test]
+ async fn standalone_preview_rpc_denied_without_host_fixture() {
+diff --git a/crates/usque-engine/src/lib.rs b/crates/usque-engine/src/lib.rs
+--- a/crates/usque-engine/src/lib.rs
++++ b/crates/usque-engine/src/lib.rs
+@@ -102,6 +102,9 @@
+ mod congestion;
+ mod data_plane;
+ mod disconnect_cleanup;
++#[cfg(target_os = "macos")]
++#[allow(dead_code)] // Runtime remains unexposed until production acceptance.
++mod standalone_openvpn_owner;
+ 
+ #[cfg(target_os = "macos")]
+ pub mod macos_agent;
+@@ -180,7 +183,7 @@
+     #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
+     standalone_fixture_owner: Mutex<Option<macos_agent::request_tests::StandaloneFixtureOwner>>,
+     #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
+-    standalone_fixture_phase: Arc<std::sync::atomic::AtomicI32>,
++    standalone_fixture_phase: standalone_openvpn_owner::StandaloneHealth,
+     #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
+     standalone_preview_fixture: Mutex<Option<macos_agent::request_tests::StandalonePreviewFixture>>,
+     disconnect_cleanup: Mutex<Option<tokio::task::JoinHandle<Result<(), ControlServiceError>>>>,
+@@ -700,7 +703,7 @@
+                 #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
+                 standalone_fixture_owner: Mutex::new(None),
+                 #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
+-                standalone_fixture_phase: Arc::default(),
++                standalone_fixture_phase: standalone_openvpn_owner::StandaloneHealth::default(),
+                 #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
+                 standalone_preview_fixture: Mutex::new(None),
+                 disconnect_cleanup: Mutex::new(None),
+@@ -916,7 +919,7 @@
+     ) -> v1::ConnectionSnapshot {
+         let mut proto = snapshot_to_proto(snapshot);
+         #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
+-        { proto.standalone_openvpn_phase = self.standalone_fixture_phase.load(Ordering::Acquire); }
++        { proto.standalone_openvpn_phase = self.standalone_fixture_phase.phase(); }
+         proto.network_quality = self.network_quality_payload().map(Box::new);
+         let chain_status = self.gate_status.borrow();
+         proto.vpn_gate = Some(vpngate::status_to_proto(&chain_status, None));
+@@ -2921,17 +2924,11 @@
+                 let driver_cancel = startup_cancel.clone();
+                 let (ready, readiness) = tokio::sync::oneshot::channel();
+                 let phase = self.standalone_fixture_phase.clone();
+-                phase.store(v1::StandaloneOpenVpnPhase::Starting as i32, Ordering::Release);
+-                let worker = tokio::task::spawn_blocking(move || {
+-                    // Any terminal exit before exact owner cleanup (including panic)
+-                    // must stop publishing Connected. Queue cleanup owns final clear.
+-                    struct WorkerExit(Arc<std::sync::atomic::AtomicI32>);
+-                    impl Drop for WorkerExit {
+-                        fn drop(&mut self) {
+-                            self.0.store(v1::StandaloneOpenVpnPhase::CleanupPending as i32, Ordering::Release);
+-                        }
+-                    }
+-                    let _exit = WorkerExit(phase);
++                if !phase.begin() {
++                    return Err(ControlServiceError::InvalidRequest("standalone health already owned".into()));
++                }
++                let worker = tokio::task::spawn_blocking(move || {
++                    let _exit = phase.worker_exit_guard();
+                     let runtime = tokio::runtime::Builder::new_current_thread()
+                         .enable_all().build().expect("fixture local runtime");
+                     runtime.block_on(async move {
+@@ -2957,11 +2954,7 @@
+                 // Worker exit can race the readiness receipt. Never overwrite
+                 // CleanupPending with Connected once the worker has ended.
+                 let ready = ready && !startup_cancel.is_cancelled()
+-                    && self.standalone_fixture_phase.compare_exchange(
+-                        v1::StandaloneOpenVpnPhase::Starting as i32,
+-                        v1::StandaloneOpenVpnPhase::Connected as i32,
+-                        Ordering::AcqRel, Ordering::Acquire,
+-                    ).is_ok();
++                    && self.standalone_fixture_phase.publish_ready();
+                 if !ready {
+                     if let Some(owner) = self.standalone_fixture_owner.lock().await.take() {
+                         self.queue_standalone_fixture_shutdown(owner).await;
+diff --git a/crates/usque-engine/src/disconnect_cleanup.rs b/crates/usque-engine/src/disconnect_cleanup.rs
+--- a/crates/usque-engine/src/disconnect_cleanup.rs
++++ b/crates/usque-engine/src/disconnect_cleanup.rs
+@@ -81,10 +81,7 @@
+     pub(crate) async fn queue_standalone_fixture_shutdown(
+         &self, owner: crate::macos_agent::request_tests::StandaloneFixtureOwner,
+     ) {
+-        self.standalone_fixture_phase.store(
+-            usque_ipc::v1::StandaloneOpenVpnPhase::CleanupPending as i32,
+-            std::sync::atomic::Ordering::Release,
+-        );
++        self.standalone_fixture_phase.cleanup_pending();
+         owner.cancel_immediately();
+         self.disconnect_owners.lock().await.push_back(ShutdownOwner {
+             runtime: ShutdownRuntime::Standalone(owner),
+@@ -187,10 +184,8 @@
+                 // owner just confirmed; a late task never clears a successor.
+                 #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
+                 if matches!(&owner.runtime, ShutdownRuntime::Standalone(_)) {
+-                    service.standalone_fixture_phase.store(
+-                        usque_ipc::v1::StandaloneOpenVpnPhase::Unspecified as i32,
+-                        std::sync::atomic::Ordering::Release,
+-                    );
++                    let cleared = service.standalone_fixture_phase.finish_clean();
++                    debug_assert!(cleared, "standalone cleanup receipt requires pending state");
+                 }
+                 owners.pop_front();
+                 if owners.is_empty() {
+diff --git a/crates/usque-engine/src/standalone_openvpn_owner.rs b/crates/usque-engine/src/standalone_openvpn_owner.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/usque-engine/src/standalone_openvpn_owner.rs
+@@ -0,0 +1,140 @@
++//! Standalone OpenVPN runtime ownership and truthful health projection.
++//! This module does not construct a transport, register an IPC command or
++//! change the release gate. A caller must retain the exact worker until its
++//! transport and platform cleanup have been independently confirmed.
++use std::sync::atomic::{AtomicI32, Ordering};
++use std::sync::Arc;
++use usque_ipc::v1::StandaloneOpenVpnPhase as Phase;
++use uuid::Uuid;
++
++#[derive(Clone, Default)]
++pub(crate) struct StandaloneHealth(Arc<AtomicI32>);
++
++impl StandaloneHealth {
++    pub(crate) fn phase(&self) -> i32 {
++        self.0.load(Ordering::Acquire)
++    }
++    pub(crate) fn begin(&self) -> bool {
++        self.transition(Phase::Unspecified, Phase::Starting)
++    }
++    pub(crate) fn publish_ready(&self) -> bool {
++        self.transition(Phase::Starting, Phase::Connected)
++    }
++    pub(crate) fn cleanup_pending(&self) {
++        self.0.store(Phase::CleanupPending as i32, Ordering::Release);
++    }
++    pub(crate) fn finish_clean(&self) -> bool {
++        self.transition(Phase::CleanupPending, Phase::Unspecified)
++    }
++    fn transition(&self, from: Phase, to: Phase) -> bool {
++        self.0.compare_exchange(from as i32, to as i32, Ordering::AcqRel, Ordering::Acquire).is_ok()
++    }
++
++    // Worker exit, including panic, retires readiness immediately. Only the
++    // retained, joined owner may acknowledge completion and clear the phase.
++    pub(crate) fn worker_exit_guard(&self) -> WorkerExit {
++        WorkerExit(self.clone())
++    }
++}
++
++pub(crate) struct WorkerExit(StandaloneHealth);
++impl Drop for WorkerExit {
++    fn drop(&mut self) { self.0.cleanup_pending(); }
++}
++
++pub(crate) struct StandaloneOwner {
++    pub(crate) profile_id: Uuid,
++    cancel: tokio_util::sync::CancellationToken,
++    worker: Option<tokio::task::JoinHandle<Result<(), String>>>,
++    clean: bool,
++    failure: Option<String>,
++}
++
++impl StandaloneOwner {
++    pub(crate) fn new(
++        profile_id: Uuid,
++        cancel: tokio_util::sync::CancellationToken,
++        worker: tokio::task::JoinHandle<Result<(), String>>,
++    ) -> Self {
++        Self { profile_id, cancel, worker: Some(worker), clean: false, failure: None }
++    }
++
++    pub(crate) fn cancel_immediately(&self) {
++        self.cancel.cancel();
++    }
++
++    pub(crate) async fn shutdown(&mut self) -> Result<(), crate::ControlServiceError> {
++        self.cancel_immediately();
++        if self.clean { return Ok(()); }
++        if let Some(task) = self.worker.as_mut() {
++            // Await by mutable reference; cancellation of the cleanup waiter
++            // cannot drop the sole exact worker handle.
++            let result = task.await;
++            self.worker.take();
++            match result {
++                Ok(Ok(())) => {
++                    self.clean = true;
++                    return Ok(());
++                }
++                Ok(Err(error)) => self.failure = Some(error),
++                Err(_) => self.failure = Some("standalone worker ended without clean proof".into()),
++            }
++        }
++        Err(crate::ControlServiceError::DisconnectCleanup(
++            self.failure.clone().unwrap_or_else(|| "standalone cleanup unconfirmed".into())
++        ))
++    }
++}
++
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use tokio_util::sync::CancellationToken;
++
++    #[test]
++    fn standalone_health_never_revives_after_terminal_worker_exit() {
++        let health = StandaloneHealth::default();
++        assert!(health.begin());
++        assert!(!health.begin());
++        let guard = health.worker_exit_guard();
++        assert!(health.publish_ready());
++        assert_eq!(health.phase(), Phase::Connected as i32);
++        drop(guard);
++        assert_eq!(health.phase(), Phase::CleanupPending as i32);
++        assert!(!health.publish_ready());
++        assert!(!health.begin());
++        assert!(health.finish_clean());
++        assert!(health.begin());
++        assert!(!health.finish_clean());
++        assert_eq!(health.phase(), Phase::Starting as i32);
++    }
++
++    #[tokio::test]
++    async fn standalone_owner_retains_worker_when_cleanup_waiter_cancelled() {
++        let cancel = CancellationToken::new();
++        let worker_cancel = cancel.clone();
++        let (tx, rx) = tokio::sync::oneshot::channel();
++        let worker = tokio::spawn(async move {
++            worker_cancel.cancelled().await;
++            rx.await.map_err(|_| "cleanup receipt missing".to_string())
++        });
++        let mut owner = StandaloneOwner::new(Uuid::nil(), cancel.clone(), worker);
++        assert!(tokio::time::timeout(std::time::Duration::from_millis(20), owner.shutdown()).await.is_err());
++        assert!(cancel.is_cancelled());
++        assert!(owner.worker.is_some());
++        tx.send(()).unwrap();
++        assert!(owner.shutdown().await.is_ok());
++        assert!(owner.shutdown().await.is_ok());
++        assert!(owner.worker.is_none());
++    }
++
++    #[tokio::test]
++    async fn standalone_owner_panicked_worker_cannot_claim_clean() {
++        let worker = tokio::spawn(async { panic!("synthetic worker failed") });
++        let mut owner = StandaloneOwner::new(Uuid::nil(), CancellationToken::new(), worker);
++        assert!(owner.shutdown().await.is_err());
++        assert!(owner.shutdown().await.is_err());
++        assert!(!owner.clean);
++    }
++}
+diff --git a/crates/usque-core/src/chain_exit/tests.rs b/crates/usque-core/src/chain_exit/tests.rs
+--- a/crates/usque-core/src/chain_exit/tests.rs
++++ b/crates/usque-core/src/chain_exit/tests.rs
+@@ -172,6 +172,33 @@
+     assert!(StandaloneOpenVpnProfile::prepare(&input, peer).is_err());
+ }
+ 
++#[test]
++fn standalone_openvpn_import_rejects_nonliteral_wrong_family_and_unsafe_file_options() {
++    let peer = "192.0.2.42:443".parse().unwrap();
++    let mut hostname = ovpn("");
++    hostname.configuration = hostname.configuration.replace("tcp-client", "udp");
++    assert!(StandaloneOpenVpnProfile::prepare(&hostname, peer).is_err());
++
++    let mut wrong_family = ovpn("");
++    wrong_family.configuration = wrong_family.configuration
++        .replace("tcp-client", "udp6")
++        .replace("vpn.example.org", "192.0.2.42");
++    assert!(StandaloneOpenVpnProfile::prepare(&wrong_family, peer).is_err());
++
++    for option in ["up synthetic-script", "plugin synthetic-plugin",
++        "ca synthetic-file.pem", "auth-user-pass synthetic-file.txt",
++        "compress lz4", "remote-cert-tls client", "tls-version-min 1.0"] {
++        let mut input = ovpn(option);
++        input.configuration = input.configuration
++            .replace("tcp-client", "udp")
++            .replace("vpn.example.org", "192.0.2.42");
++        match StandaloneOpenVpnProfile::prepare(&input, peer) {
++            Ok(_) => panic!("unsafe standalone profile accepted"),
++            Err(error) => assert!(!error.to_string().contains("synthetic")),
++        }
++    }
++}
++
+ fn wg(extra: &str) -> ImportSecrets {
+     ImportSecrets::new(format!(
+         "[Interface]\nPrivateKey = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\nAddress = 10.8.0.2/32, fd00::2/128\n[Peer]\nPublicKey = AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=\nEndpoint = vpn.example.org:51820\nAllowedIPs = 10.8.0.0/24, fd00::/64\n{extra}"
