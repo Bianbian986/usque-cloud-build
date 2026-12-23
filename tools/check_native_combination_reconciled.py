@@ -44,7 +44,13 @@ def exact_suffix(patches):
     return ("\n".join(line[1:] for line in lines) + "\n").encode()
 
 
-def run(upstream, compile_candidate=False):
+def run(upstream, compile_candidate=False, compile_linux_portable=False):
+    if compile_candidate and compile_linux_portable:
+        raise ValueError("choose exactly one compile platform")
+    if compile_linux_portable and (os.getenv("GITHUB_ACTIONS") != "true" or
+                                    os.getenv("RUNNER_ENVIRONMENT") != "github-hosted" or
+                                    platform.system() != "Linux" or os.getuid() == 0):
+        raise ValueError("portable compile is restricted to ordinary user on hosted Linux")
     if compile_candidate and (os.getenv("GITHUB_ACTIONS") != "true" or
                               os.getenv("RUNNER_ENVIRONMENT") != "github-hosted" or
                               platform.system() != "Darwin" or platform.machine() != "arm64" or
@@ -93,6 +99,10 @@ def run(upstream, compile_candidate=False):
             subprocess.run(["cargo", "+1.97.1", "check", "--locked",
                             "-p", "usque-engine", "-p", "usque-agent"], cwd=clone, check=True)
             print("Combined ordinary Rust check passed; no runtime, installation, package or release acceptance.", flush=True)
+        elif compile_linux_portable:
+            subprocess.run(["cargo", "+1.97.1", "check", "--locked",
+                            "-p", "usque-engine", "-p", "usque-agent"], cwd=clone, check=True)
+            print("Combined portable Linux ordinary Rust check passed; Mac-only code and runtime NOT verified.", flush=True)
         else:
             print("No combined compilation or runtime acceptance.", flush=True)
 
@@ -101,5 +111,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("upstream", type=Path)
     parser.add_argument("--compile", action="store_true", help="hosted Mac CI ordinary Rust check only")
+    parser.add_argument("--compile-linux-portable", action="store_true", help="hosted Linux CI ordinary Rust check only; no Mac acceptance")
     args = parser.parse_args()
-    run(args.upstream, compile_candidate=args.compile)
+    run(args.upstream, compile_candidate=args.compile, compile_linux_portable=args.compile_linux_portable)
