@@ -217,7 +217,7 @@ diff --git a/crates/usque-agent/src/macos/backend/tests.rs b/crates/usque-agent/
 diff --git a/crates/usque-agent/src/macos/backend/disposable.rs b/crates/usque-agent/src/macos/backend/disposable.rs
 --- a/crates/usque-agent/src/macos/backend/disposable.rs
 +++ b/crates/usque-agent/src/macos/backend/disposable.rs
-@@ -454,3 +454,157 @@
+@@ -454,3 +454,165 @@
      observer.probe("after");
      observer.finish()
  }
@@ -250,6 +250,14 @@ diff --git a/crates/usque-agent/src/macos/backend/disposable.rs b/crates/usque-a
 +        .ok_or_else(|| io::Error::other("missing ordinary invoking user"))?;
 +    let owner = Owner { uid, pid: std::process::id(), pid_version: 1 };
 +    let fence = Fence { session: Uuid::new_v4(), configuration: 1, network: 1 };
++    // The isolated hosted runner installed directories but no recovery records.
++    // Use the production initializer before taking the service lock, exactly
++    // as the root-Agent/ordinary-Engine fixture does. Never overwrite evidence.
++    check(!std::path::Path::new(crate::macos::JOURNAL_PATH).exists()
++        && !std::path::Path::new(crate::macos::RESOURCE_PATH).exists(),
++        "existing recovery records")?;
++    eprintln!("route64 fixture: initialize fresh recovery state");
++    crate::macos::server::initialize_state()?;
 +    eprintln!("route64 fixture: service lock");
 +    let _single = journal::service_lock()?;
 +    eprintln!("route64 fixture: journal open");
