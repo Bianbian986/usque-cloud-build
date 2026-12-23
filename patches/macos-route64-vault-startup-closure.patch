@@ -1,0 +1,155 @@
+diff --git a/crates/usque-engine/src/route64_startup_selection.rs b/crates/usque-engine/src/route64_startup_selection.rs
+--- a/crates/usque-engine/src/route64_startup_selection.rs
++++ b/crates/usque-engine/src/route64_startup_selection.rs
+@@ -135,8 +135,10 @@
+ #[cfg(all(test, feature = "macos-test-tun"))]
+ pub(crate) async fn fixture_prepare_registered_front(
+     raw: &str, outer: SocketAddr, inner: SocketAddrV6,
+-) -> WireGuardIpv6Front {
+-    use crate::tests::MemoryVault;
++    identity: &usque_core::WarpIdentity,
++) -> (WireGuardIpv6Front, usque_transport::MasqueTlsIdentity) {
++    use crate::tests::{MemoryVault, test_identity};
++    use crate::{SecretVault, SecretRecord};
+     use std::sync::Arc;
+     use usque_core::{ManagedEndpointIps, storage::ConfigStore};
+     for (name, value) in [
+@@ -167,7 +169,8 @@
+     config.network.ip_policy = IpPolicy::Ipv6Only;
+     config.network.transport = TransportPolicy::Http3;
+     store.save(&config).unwrap();
+-    let service = ControlService::open_with_vault(store, Arc::new(MemoryVault::default())).unwrap();
++    let vault = Arc::new(MemoryVault::default());
++    let service = ControlService::open_with_vault(store, vault.clone()).unwrap();
+     let saved = std::fs::read(&config_path).unwrap();
+     let snapshot = service.config_snapshot().await;
+     let selected = PreparedRoute64Selection::prepare(&config, id, raw, outer, inner).ok().unwrap();
+@@ -198,13 +201,63 @@
+     assert_eq!(std::fs::read(config_path).unwrap(), saved);
+     assert!(service.data_plane.lock().await.is_none());
+     assert!(service.macos_reserved.lock().await.is_none());
+-    selected.revalidate(&service.config.read().await, id, outer, inner).unwrap();
++    // No root Agent connection has happened yet. Bind the actual authenticated
++    // H3 identity to this imported selection using the production vault loader.
++    assert!(service.fixture_route64_identity(&selected, id, outer, inner, CancellationToken::new()).await.is_err());
++    let wrong = test_identity(IdentityProvider::zero_trust("wrong-fixture-team").unwrap(), None);
++    service.persist_identity(id, &wrong, None).await.unwrap();
++    assert!(service.fixture_route64_identity(&selected, id, outer, inner, CancellationToken::new()).await.is_err());
++    service.persist_identity(id, identity, None).await.unwrap();
++    vault.delete(id, SecretRecord::EndpointPin).await.unwrap();
++    assert!(service.fixture_route64_identity(&selected, id, outer, inner, CancellationToken::new()).await.is_err());
++    service.persist_identity(id, identity, None).await.unwrap();
++    let cancelled = CancellationToken::new();
++    cancelled.cancel();
++    assert!(service.fixture_route64_identity(&selected, id, outer, inner, cancelled).await.unwrap().is_none());
++
++    // Separate isolated store and deliberately locked MemoryVault. The loader
++    // must not authorize interaction, read a replacement key or acquire a lease.
++    let locked_store = ConfigStore::new(dir.path().join("locked.json"));
++    locked_store.save(&config).unwrap();
++    let locked = ControlService::open_with_vault(locked_store, Arc::new(vault.locked_route64_fixture().await)).unwrap();
++    assert!(locked.fixture_route64_identity(&selected, id, outer, inner, CancellationToken::new()).await.is_err());
++    assert!(locked.macos_reserved.lock().await.is_none());
++    assert!(locked.data_plane.lock().await.is_none());
++    let tls = service.fixture_route64_identity(&selected, id, outer, inner, CancellationToken::new()).await.unwrap().unwrap();
++    assert_eq!(service.config_snapshot().await, snapshot);
++    assert_eq!(std::fs::read(dir.path().join("config.json")).unwrap(), saved);
++    assert!(service.macos_reserved.lock().await.is_none());
++    assert!(service.data_plane.lock().await.is_none());
++    eprintln!("actual selected identity loaded from vault; wrong team, missing pin, locked and cancelled denied before root grant");
+     eprintln!("registered team import pinned exact endpoints; stale, override and cancellation rejected; product gate unchanged");
+     // Consume rather than reparse the very same imported front in the
+     // separately authorized root fixture. No production caller can do this.
+-    selected.front
++    (selected.front, tls)
+ }
+ 
++#[cfg(all(test, feature = "macos-test-tun"))]
++impl ControlService {
++    async fn fixture_route64_identity(&self, selected: &PreparedRoute64Selection,
++        id: Uuid, outer: SocketAddr, inner: SocketAddrV6, cancel: CancellationToken,
++    ) -> Result<Option<usque_transport::MasqueTlsIdentity>, ControlServiceError> {
++        let _mutation = tokio::select! {
++            biased;
++            _ = cancel.cancelled() => return Ok(None),
++            guard = self.mutation_lock.lock() => guard,
++        };
++        selected.revalidate(&self.config.read().await, id, outer, inner)?;
++        let identity = tokio::select! {
++            biased;
++            _ = cancel.cancelled() => return Ok(None),
++            result = self.load_warp_identity(id) => result?,
++        };
++        if cancel.is_cancelled() { return Ok(None); }
++        selected.revalidate(&self.config.read().await, id, outer, inner)?;
++        if identity.provider() != &selected.provider { return Err(invalid()); }
++        Ok(Some(usque_transport::MasqueTlsIdentity::from_warp_identity(&identity).map_err(ControlServiceError::Transport)?))
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/crates/usque-transport/src/route64_fixture.rs b/crates/usque-transport/src/route64_fixture.rs
+--- a/crates/usque-transport/src/route64_fixture.rs
++++ b/crates/usque-transport/src/route64_fixture.rs
+@@ -7,9 +7,9 @@
+ use std::{net::{SocketAddr,SocketAddrV6,Ipv4Addr},time::Duration};
+ use tokio::net::UdpSocket;
+ use tokio_util::sync::CancellationToken;
+-use usque_core::MasqueKeyPair;
++use usque_core::{MasqueKeyPair, WarpIdentity, EndpointPin, IdentityProvider};
+ const MAX_PACKET: usize = 65535;
+-pub fn prepare(endpoint: SocketAddr) -> (String, MasqueTlsIdentity, MasqueTlsIdentity,SocketAddrV6,SocketAddrV6) {
++pub fn prepare(endpoint: SocketAddr) -> (String, WarpIdentity, MasqueTlsIdentity,SocketAddrV6,SocketAddrV6) {
+     assert_eq!(std::env::var("USQUE_DISPOSABLE_MAC").as_deref(),Ok("1"));
+     assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(),Ok("true"));
+     assert_eq!(std::env::var("RUNNER_ENVIRONMENT").as_deref(),Ok("github-hosted"));
+@@ -17,7 +17,11 @@
+     let remote: SocketAddrV6 = "[2606:4700:102::2]:443".parse().unwrap();
+     let client_key = MasqueKeyPair::generate();
+     let server_key = MasqueKeyPair::generate();
+-    let client_identity = MasqueTlsIdentity::new(client_key.private_sec1_der().unwrap(), &server_key.public_spki_der().unwrap(),
++    let client_identity = WarpIdentity::from_secure_records(
++        client_key.clone(),
++        EndpointPin::from_spki_der(&server_key.public_spki_der().unwrap()).unwrap(),
++        "fixture-only-device".into(), "fixture-only-token".into(), None,
++        IdentityProvider::zero_trust("fixture-team").unwrap(), None,
+         Ipv4Addr::new(172,16,0,2), "2001:db8:1::2".parse().unwrap()).unwrap();
+     let server_identity = MasqueTlsIdentity::new(server_key.private_sec1_der().unwrap(), &client_key.public_spki_der().unwrap(),
+         Ipv4Addr::new(172,16,0,3), "2001:db8:1::3".parse().unwrap()).unwrap();
+diff --git a/crates/usque-engine/src/macos_agent/request_tests.rs b/crates/usque-engine/src/macos_agent/request_tests.rs
+--- a/crates/usque-engine/src/macos_agent/request_tests.rs
++++ b/crates/usque-engine/src/macos_agent/request_tests.rs
+@@ -896,10 +896,11 @@
+     let peer = tokio::net::UdpSocket::from_std(peer).unwrap();
+     // Select and validate the exact registered synthetic account BEFORE the
+     // root fixture sees its first Status and stages any physical authorization.
+-    let (raw, identity, server_identity, inner_local, inner_remote) =
++    let (raw, registered_identity, server_identity, inner_local, inner_remote) =
+         usque_transport::route64_fixture::prepare(endpoint);
+-    let profile = crate::route64_startup_selection::fixture_prepare_registered_front(
+-        &raw, endpoint, inner_remote).await;
++    let (profile, identity) = crate::route64_startup_selection::fixture_prepare_registered_front(
++        &raw, endpoint, inner_remote, &registered_identity).await;
++    drop(registered_identity);
+     drop(raw);
+     // Use the actual Engine's socket checks and Darwin connection, not local_pair
+     // or a simulated descriptor reply.
+diff --git a/crates/usque-engine/src/lib.rs b/crates/usque-engine/src/lib.rs
+--- a/crates/usque-engine/src/lib.rs
++++ b/crates/usque-engine/src/lib.rs
+@@ -8141,6 +8141,13 @@
+         requires_approval: bool,
+     }
+ 
++    #[cfg(all(target_os = "macos", feature = "macos-test-tun"))]
++    impl MemoryVault {
++        pub(crate) async fn locked_route64_fixture(&self) -> Self {
++            Self { records: Mutex::new(self.records.lock().await.clone()), requires_approval: true }
++        }
++    }
++
+     #[async_trait]
+     impl SecretVault for MemoryVault {
+         async fn put(
