@@ -76,6 +76,7 @@ jobs:
           apply_patch macos-openvpn-live-app-engine-ipc.patch
           apply_patch macos-openvpn-local-ovpn-picker.patch
           apply_patch macos-openvpn-two-profile-reconnect.patch
+          apply_patch macos-openvpn-reconnect-stream-receipt.patch
           git diff --check
           python3 "$GITHUB_WORKSPACE/tools/prepare_macos_agent_namespace.py" .
           rustup toolchain install 1.97.1 --profile minimal
