@@ -1,0 +1,39 @@
+name: Native edition - exact combination patch preflight (Linux)
+on:
+  push:
+    branches: [dev/usque-native-edition]
+    paths:
+      - '.github/workflows/usque-native-combination-preflight-linux.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-exact-combination-linux-preflight
+  cancel-in-progress: false
+jobs:
+  patch-preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GeorgeXie2333/usque-app
+          ref: f0358c5638929e7ad76565fcbdf3a38270498bda
+          path: upstream
+          persist-credentials: false
+      - name: Verify exact manifest and apply in disposable checkout (no compile)
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_ACTIONS" = true
+          test "$(uname -s)" = Linux
+          test "$(id -u)" != 0
+          python3 tools/check_native_combination_plan.py --validate-only
+          python3 tools/check_native_combination_plan.py --upstream upstream
+          echo "Linux patch / namespace preflight only; Mac compile and runtime not tested."
