@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Check the staged TEST-ONLY combination plan in a disposable local clone.
 
-No network, build, app launch, installation, test feature switch, or publication.
+Default checks use no network or build. Explicit --compile runs an ordinary\nlocked Rust check only on a hosted Mac CI runner; never launches or installs.
 With --validate-only, only checks the manifest order and exact local Git blob hashes.
 """
 import argparse
 import hashlib
 import json
+import os
+import platform
 from pathlib import Path
 import re
 import subprocess
@@ -83,7 +85,12 @@ def validate(root, manifest):
     return patches, prepare
 
 
-def verify_disposable(upstream, patches, prepare):
+def verify_disposable(upstream, patches, prepare, compile_candidate=False):
+    if compile_candidate and (os.getenv("GITHUB_ACTIONS") != "true" or
+                              os.getenv("RUNNER_ENVIRONMENT") != "github-hosted" or
+                              platform.system() != "Darwin" or platform.machine() != "arm64" or
+                              os.getuid() == 0):
+        raise ValueError("compile is restricted to ordinary user on hosted Apple Silicon Mac")
     source = upstream.resolve(strict=True)
     if git("rev-parse", "HEAD", cwd=source, capture=True) != PINNED:
         raise ValueError("local upstream checkout is not the pinned revision")
@@ -105,7 +112,14 @@ def verify_disposable(upstream, patches, prepare):
         # Intent-to-add covers new patch and generated text files as well.
         git("add", "-N", ".", cwd=clone)
         git("diff", "--check", cwd=clone)
-        print("Disposable exact patch/namespace checks passed; no combined compilation or runtime acceptance.")
+        print("Disposable exact patch/namespace checks passed.", flush=True)
+        if compile_candidate:
+            # No macos-test-tun or preview flag, no root/helper install, no package.
+            subprocess.run(["cargo", "+1.97.1", "check", "--locked",
+                            "-p", "usque-engine", "-p", "usque-agent"], cwd=clone, check=True)
+            print("Combined ordinary Rust check passed; no runtime, installation, package or release acceptance.", flush=True)
+        else:
+            print("No combined compilation or runtime acceptance.")
 
 
 def main():
@@ -113,13 +127,16 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--validate-only", action="store_true")
     mode.add_argument("--upstream", type=Path, help="already-local clean checkout at exact pinned upstream")
+    parser.add_argument("--compile", action="store_true", help="hosted Mac CI ordinary Rust check only")
     args = parser.parse_args()
+    if args.compile and args.upstream is None:
+        parser.error("--compile requires --upstream")
     try:
         manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
         patches, prepare = validate(ROOT, manifest)
         print(f"TEST ONLY: {len(patches)} exact patch blobs and {len(prepare)} namespace script blobs verified.")
         if args.upstream is not None:
-            verify_disposable(args.upstream, patches, prepare)
+            verify_disposable(args.upstream, patches, prepare, compile_candidate=args.compile)
     except (ValueError, OSError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
         print(f"Combination preflight failed: {exc}", file=sys.stderr)
         return 1
