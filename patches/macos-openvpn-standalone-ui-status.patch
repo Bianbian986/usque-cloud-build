@@ -1,0 +1,399 @@
+diff --git a/apps/usque_gui/lib/models/app_models.dart b/apps/usque_gui/lib/models/app_models.dart
+--- a/apps/usque_gui/lib/models/app_models.dart
++++ b/apps/usque_gui/lib/models/app_models.dart
+@@ -2691,6 +2691,30 @@
+   ]);
+ }
+ 
++/// Additive standalone IPC status. It is deliberately not a WARP phase.
++enum StandaloneOpenVpnPhase {
++  absent,
++  starting,
++  connected,
++  cleanupPending,
++  unknown;
++
++  bool get ownsLifecycle => this != absent;
++  bool get needsCleanup => this == cleanupPending || this == unknown;
++  static StandaloneOpenVpnPhase fromWire(Object? value) => switch (value) {
++    null || 0 => absent,
++    1 => starting,
++    2 => connected,
++    3 => cleanupPending,
++    _ => unknown,
++  };
++}
++
++// Only disposable preview builds surface the standalone status control. The
++// production Engine still rejects standalone selection before mutation.
++const standaloneOpenVpnPreviewEnabled =
++    bool.fromEnvironment('USQUE_STANDALONE_OPENVPN_PREVIEW');
++
+ class EngineSnapshot {
+   const EngineSnapshot({
+     this.adsRuleRevision = '',
+@@ -2701,6 +2725,7 @@
+     this.dataPlane,
+     this.l4,
+     this.phase = ConnectionPhase.disconnected,
++    this.standaloneOpenVpnPhase = StandaloneOpenVpnPhase.absent,
+     this.transport,
+     this.addressFamily,
+     this.connectedAt,
+@@ -2726,6 +2751,7 @@
+   final String adsRuleRevision;
+   final String? endpointSource;
+   final ConnectionPhase phase;
++  final StandaloneOpenVpnPhase standaloneOpenVpnPhase;
+   final VpnGateStatus vpnGate;
+   final ChainExitStatus chainExit;
+   final CongestionControlAlgorithm? sessionCongestionControl;
+@@ -2764,6 +2790,7 @@
+   }
+ 
+   bool get needsDisconnectCleanup =>
++      standaloneOpenVpnPhase.needsCleanup ||
+       phase == ConnectionPhase.error && isDisconnectCleanupError(errorCode);
+ 
+   static bool isDisconnectCleanupError(String? code) =>
+@@ -2791,6 +2818,7 @@
+       adsRuleRevision: map['ads_rule_revision'] as String? ?? '',
+       endpointSource: map['endpoint_source'] as String?,
+       phase: parsePhase(map['phase'] as String?),
++      standaloneOpenVpnPhase: StandaloneOpenVpnPhase.fromWire(map['standalone_openvpn_phase']),
+       dataPlane: DataPlaneMode.fromWire(map['data_plane']),
+       l4: map['l4'] is Map ? L4Snapshot.fromMap(map['l4'] as Map) : null,
+       chainExit: ChainExitStatus.fromMap(
+diff --git a/apps/usque_gui/lib/services/control_codec.dart b/apps/usque_gui/lib/services/control_codec.dart
+--- a/apps/usque_gui/lib/services/control_codec.dart
++++ b/apps/usque_gui/lib/services/control_codec.dart
+@@ -3041,6 +3041,7 @@
+   var adsRuleRevision = '';
+   String? endpointSource;
+   var phase = ConnectionPhase.error;
++  var standalone = StandaloneOpenVpnPhase.absent;
+   String? transport;
+   String? family;
+   var connectedSeconds = 0;
+@@ -3062,6 +3063,8 @@
+   while (!reader.isDone) {
+     final field = reader.field();
+     switch (field.number) {
++      case 25:
++        standalone = StandaloneOpenVpnPhase.fromWire(reader.varint(field));
+       case 24:
+         endpointSource = _emptyToNull(reader.string(field));
+       case 23:
+@@ -3145,6 +3148,7 @@
+   return EngineSnapshot(
+     adsRuleRevision: adsRuleRevision,
+     endpointSource: endpointSource,
++    standaloneOpenVpnPhase: standalone,
+     phase: phase,
+     sessionCongestionControl: sessionCongestionControl,
+     dataPlane: dataPlane,
+diff --git a/apps/usque_gui/lib/state/app_controller.dart b/apps/usque_gui/lib/state/app_controller.dart
+--- a/apps/usque_gui/lib/state/app_controller.dart
++++ b/apps/usque_gui/lib/state/app_controller.dart
+@@ -681,7 +681,8 @@
+     if (_macosServiceBusy ||
+         _exitCleanup != null ||
+         snapshot.isConnected ||
+-        snapshot.isTransitional) {
++        snapshot.isTransitional ||
++        snapshot.standaloneOpenVpnPhase.ownsLifecycle) {
+       throw const EngineException(
+         'MACOS_AGENT_BUSY',
+         'Disconnect before service maintenance.',
+@@ -1312,6 +1313,7 @@
+   bool _shouldAutoConnectOnStart() {
+     return onboardingComplete &&
+         !_userDisconnectedThisSession &&
++        !snapshot.standaloneOpenVpnPhase.ownsLifecycle &&
+         activeProfile.autoConnect &&
+         identityState(activeProfile.id) == ProfileIdentityState.ready &&
+         !snapshot.isConnected &&
+@@ -1993,6 +1995,7 @@
+           needsDisconnectCleanup);
+ 
+   bool get connectionActionDisconnects =>
++      snapshot.standaloneOpenVpnPhase.ownsLifecycle ||
+       snapshot.isConnected ||
+       snapshot.isTransitional ||
+       hasPendingConnectionStart ||
+@@ -2003,7 +2006,8 @@
+         snapshot.phase == ConnectionPhase.disconnecting) {
+       return;
+     }
+-    if (!snapshot.isConnected &&
++    if (!snapshot.standaloneOpenVpnPhase.ownsLifecycle &&
++        !snapshot.isConnected &&
+         !snapshot.isTransitional &&
+         !hasPendingConnectionStart &&
+         !canDisconnectProtectedError) {
+@@ -2022,6 +2026,9 @@
+     _dismissedConnectionErrorKey = null;
+     snapshot = EngineSnapshot(
+       phase: ConnectionPhase.disconnecting,
++      standaloneOpenVpnPhase: snapshot.standaloneOpenVpnPhase.ownsLifecycle
++          ? StandaloneOpenVpnPhase.cleanupPending
++          : StandaloneOpenVpnPhase.absent,
+       vpnGate: snapshot.vpnGate,
+       chainExit: snapshot.chainExit,
+       killSwitchState: snapshot.killSwitchState,
+@@ -2036,6 +2043,7 @@
+         await _acceptConnectionReply(stop, await _engine.disconnect());
+         if (stop.intent != _connectionIntent) return;
+         if (snapshot.phase == ConnectionPhase.disconnected &&
++            !snapshot.standaloneOpenVpnPhase.ownsLifecycle &&
+             !snapshotStreamDegraded) {
+           _stopPolling();
+         } else if (!_engine.supportsSnapshotEvents || snapshotStreamDegraded) {
+@@ -2049,7 +2057,8 @@
+ 
+   Future<void> connectOrDisconnect({bool background = false}) async {
+     if (!connectionActionEnabled) return;
+-    if (snapshot.isConnected ||
++    if (snapshot.standaloneOpenVpnPhase.ownsLifecycle ||
++        snapshot.isConnected ||
+         snapshot.isTransitional ||
+         hasPendingConnectionStart ||
+         needsDisconnectCleanup) {
+@@ -2066,7 +2075,8 @@
+     required bool retry,
+     bool background = false,
+   }) async {
+-    if (_disposed || _clearing || _exitCleanup != null) return;
++    if (_disposed || _clearing || _exitCleanup != null ||
++        snapshot.standaloneOpenVpnPhase.ownsLifecycle) return;
+     final start = _ConnectionCommand(
+       ++_connectionIntent,
+       _pendingConnection?.latest ?? snapshot,
+@@ -2209,6 +2219,7 @@
+         _notifyListeners();
+         if (requiresCleanupConfirmation &&
+             (snapshot.phase != ConnectionPhase.disconnected ||
++                snapshot.standaloneOpenVpnPhase.ownsLifecycle ||
+                 snapshot.errorCode != null)) {
+           throw const EngineException(
+             'DISCONNECT_CLEANUP_FAILED',
+@@ -2273,13 +2284,14 @@
+         next,
+         observeQuality: uiObservation == _uiObservationGeneration,
+       );
+-      if (!snapshot.isConnected && !snapshotStreamDegraded) {
++      if (!snapshot.isConnected && !snapshot.standaloneOpenVpnPhase.ownsLifecycle && !snapshotStreamDegraded) {
+         _stopPolling();
+       }
+       // Ordinary bootstrap keeps its existing polling policy. A visibility
+       // resume must also recover engines whose authority changed while hidden.
+       if (_observationGeneration != 0 &&
+           (snapshot.isConnected ||
++              snapshot.standaloneOpenVpnPhase.ownsLifecycle ||
+               snapshot.isTransitional ||
+               snapshotStreamDegraded)) {
+         _startPolling(force: snapshotStreamDegraded);
+@@ -3293,6 +3305,7 @@
+           (snapshot.phase != ConnectionPhase.disconnected || cleanupRejected)) {
+         snapshot = EngineSnapshot(
+           phase: ConnectionPhase.error,
++          standaloneOpenVpnPhase: snapshot.standaloneOpenVpnPhase,
+           sessionCongestionControl: snapshot.sessionCongestionControl,
+           dataPlane: snapshot.dataPlane,
+           l4: snapshot.l4,
+@@ -4323,6 +4336,7 @@
+ 
+   static bool sameState(EngineSnapshot a, EngineSnapshot b) =>
+       a.phase == b.phase &&
++      a.standaloneOpenVpnPhase == b.standaloneOpenVpnPhase &&
+       a.transport == b.transport &&
+       a.addressFamily == b.addressFamily &&
+       a.dataPlane == b.dataPlane &&
+diff --git a/apps/usque_gui/lib/widgets/home/home_details.dart b/apps/usque_gui/lib/widgets/home/home_details.dart
+--- a/apps/usque_gui/lib/widgets/home/home_details.dart
++++ b/apps/usque_gui/lib/widgets/home/home_details.dart
+@@ -96,6 +96,8 @@
+   bool systemProxy,
+   bool http,
+   bool socks5,
++  StandaloneOpenVpnPhase standalone,
++  bool canStop,
+ });
+ 
+ class _ConnectionDetailsReadout extends StatelessWidget {
+@@ -113,6 +115,8 @@
+       systemProxy: app.activeProfile.proxy.systemProxy,
+       http: app.activeProfile.frontends.http,
+       socks5: app.activeProfile.frontends.socks5,
++      standalone: app.snapshot.standaloneOpenVpnPhase,
++      canStop: app.connectionActionEnabled,
+     ),
+     builder: (context, view) {
+       final strings = controller.strings;
+@@ -139,6 +143,12 @@
+         child: Column(
+           crossAxisAlignment: CrossAxisAlignment.stretch,
+           children: [
++            if (standaloneOpenVpnPreviewEnabled && theme.platform == TargetPlatform.macOS && view.standalone.ownsLifecycle)
++              StandaloneOpenVpnPreviewStatus(
++                phase: view.standalone,
++                canStop: view.canStop,
++                onStop: controller.disconnect,
++              ),
+             Wrap(
+               key: const ValueKey('home-exit-ip'),
+               spacing: UsqueSpace.xs,
+@@ -175,3 +185,36 @@
+     },
+   );
+ }
++
++/// A separate preview readout avoids labeling standalone OpenVPN as WARP.
++class StandaloneOpenVpnPreviewStatus extends StatelessWidget {
++  const StandaloneOpenVpnPreviewStatus({required this.phase, required this.canStop, required this.onStop, super.key});
++  final StandaloneOpenVpnPhase phase;
++  final bool canStop;
++  final VoidCallback onStop;
++  @override
++  Widget build(BuildContext context) {
++    if (!standaloneOpenVpnPreviewEnabled || !phase.ownsLifecycle || Theme.of(context).platform != TargetPlatform.macOS) {
++      return const SizedBox.shrink();
++    }
++    final zh = Localizations.localeOf(context).languageCode == 'zh';
++    final status = switch (phase) {
++      StandaloneOpenVpnPhase.starting => zh ? '正在验证连接' : 'Verifying connection',
++      StandaloneOpenVpnPhase.connected => zh ? '已验证连接' : 'Verified connection',
++      StandaloneOpenVpnPhase.cleanupPending => zh ? '等待确认清理' : 'Cleanup pending',
++      _ => zh ? '状态未确认' : 'Status unconfirmed',
++    };
++    return Column(
++      key: const ValueKey('standalone-openvpn-preview-status'),
++      crossAxisAlignment: CrossAxisAlignment.start,
++      children: [
++        Text('OpenVPN · $status'),
++        TextButton(
++          key: const ValueKey('standalone-openvpn-preview-stop'),
++          onPressed: canStop ? onStop : null,
++          child: Text(zh ? '断开并清理' : 'Disconnect and clean up'),
++        ),
++      ],
++    );
++  }
++}
+diff --git a/apps/usque_gui/test/native_standalone_openvpn_status_test.dart b/apps/usque_gui/test/native_standalone_openvpn_status_test.dart
+new file mode 100644
+--- /dev/null
++++ b/apps/usque_gui/test/native_standalone_openvpn_status_test.dart
+@@ -0,0 +1,112 @@
++import 'dart:typed_data';
++
++import 'package:flutter/foundation.dart';
++import 'package:flutter/material.dart';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:usque/models/app_models.dart';
++import 'package:usque/services/control_codec.dart';
++import 'package:usque/services/engine_client.dart';
++import 'package:usque/state/app_controller.dart';
++import 'package:usque/widgets/home/home_details.dart';
++
++import 'app_test.dart' show FakeEngineClient;
++
++const codec = ControlCodec();
++
++EngineSnapshot status(int? standalone, {bool warp = false}) {
++  final body = ControlPayloadWriter()..unsigned(1, warp ? 5 : 1);
++  if (warp) body.string(2, 'h3');
++  if (standalone != null) body.unsigned(25, standalone);
++  final message = ControlPayloadWriter()
++    ..string(1, 'status')
++    ..message(11, body.takeBytes());
++  return debugDecodeStatusFrame(codec.frame(message.takeBytes()), 'status');
++}
++
++class _FixtureEngine extends FakeEngineClient {
++  bool clean = false;
++  int stops = 0;
++  @override
++  Future<EngineSnapshot> disconnect() async {
++    stops++;
++    if (!clean) {
++      throw const EngineException('DISCONNECT_CLEANUP_FAILED', 'No clean proof');
++    }
++    return current = status(null);
++  }
++}
++
++void main() {
++  test('Rust field 25: old WARP stays WARP, standalone status is independent', () {
++    final legacy = status(null, warp: true);
++    expect(legacy.standaloneOpenVpnPhase, StandaloneOpenVpnPhase.absent);
++    expect(legacy.isConnected, isTrue);
++    expect(legacy.transport, 'h3');
++    for (final (number, phase) in [
++      (1, StandaloneOpenVpnPhase.starting),
++      (2, StandaloneOpenVpnPhase.connected),
++      (3, StandaloneOpenVpnPhase.cleanupPending),
++      (99, StandaloneOpenVpnPhase.unknown),
++    ]) {
++      final value = status(number);
++      expect(value.standaloneOpenVpnPhase, phase);
++      expect(value.standaloneOpenVpnPhase.ownsLifecycle, isTrue);
++      expect(value.transport, isNull);
++      expect(value.isConnected, isFalse);
++    }
++    expect(status(3).needsDisconnectCleanup, isTrue);
++    expect(status(99).needsDisconnectCleanup, isTrue);
++    // The exact Rust wire fixture uses field 25 key 0xc8 0x01.
++    final stateChanged = ControlPayloadWriter()
++      ..message(1, Uint8List.fromList([8, 1, 0xc8, 0x01, 2]));
++    final event = ControlPayloadWriter()..message(10, stateChanged.takeBytes());
++    expect(codec.decodeEventSnapshot(codec.frame(event.takeBytes()))!
++        .standaloneOpenVpnPhase, StandaloneOpenVpnPhase.connected);
++  });
++
++  test('shared Stop retains pending on failure and clears only on Engine proof', () async {
++    final engine = _FixtureEngine();
++    final controller = AppController(engine);
++    addTearDown(controller.dispose);
++    controller.snapshot = status(2);
++    expect(controller.connectionActionDisconnects, isTrue);
++    // Retry cannot start WARP over an existing owner.
++    await controller.retry();
++    expect(engine.stops, 0);
++    await controller.disconnect();
++    expect(engine.stops, 1);
++    expect(controller.snapshot.standaloneOpenVpnPhase, StandaloneOpenVpnPhase.cleanupPending);
++    expect(controller.needsDisconnectCleanup, isTrue);
++    engine.clean = true;
++    await controller.retry();
++    expect(engine.stops, 2);
++    expect(controller.snapshot.standaloneOpenVpnPhase, StandaloneOpenVpnPhase.absent);
++    expect(controller.needsDisconnectCleanup, isFalse);
++  });
++
++  testWidgets('separate preview readout and Stop action, not shipping UI', (tester) async {
++    var stops = 0;
++    await tester.pumpWidget(MaterialApp(
++      theme: ThemeData(platform: TargetPlatform.macOS),
++      home: Scaffold(body: StandaloneOpenVpnPreviewStatus(
++        phase: status(2).standaloneOpenVpnPhase,
++        canStop: true,
++        onStop: () => stops++,
++      )),
++    ));
++    final readout = find.byKey(const ValueKey('standalone-openvpn-preview-status'));
++    final button = find.byKey(const ValueKey('standalone-openvpn-preview-stop'));
++    if (standaloneOpenVpnPreviewEnabled) {
++      expect(readout, findsOneWidget);
++      expect(find.text('OpenVPN · Verified connection'), findsOneWidget);
++      await tester.tap(button);
++      await tester.pump();
++      expect(stops, 1);
++    } else {
++      expect(readout, findsNothing);
++      expect(button, findsNothing);
++      expect(stops, 0);
++    }
++    await tester.pumpWidget(const SizedBox.shrink());
++  }, variant: TargetPlatformVariant({TargetPlatform.macOS}));
++}
