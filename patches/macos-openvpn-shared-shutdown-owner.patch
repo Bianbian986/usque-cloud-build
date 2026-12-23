@@ -1,0 +1,319 @@
+diff --git a/crates/usque-engine/src/lib.rs b/crates/usque-engine/src/lib.rs
+--- a/crates/usque-engine/src/lib.rs
++++ b/crates/usque-engine/src/lib.rs
+@@ -177,6 +177,8 @@
+     macos_probe_cache: macos_agent::ProbeCache,
+     #[cfg(target_os = "macos")]
+     macos_detaching: Arc<std::sync::atomic::AtomicBool>,
++    #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
++    standalone_fixture_owner: Mutex<Option<macos_agent::request_tests::StandaloneFixtureOwner>>,
+     disconnect_cleanup: Mutex<Option<tokio::task::JoinHandle<Result<(), ControlServiceError>>>>,
+     disconnect_owners: Arc<Mutex<std::collections::VecDeque<disconnect_cleanup::ShutdownOwner>>>,
+     disconnect_cleanup_failed: std::sync::atomic::AtomicBool,
+@@ -691,6 +693,8 @@
+                 ),
+                 #[cfg(target_os = "macos")]
+                 macos_detaching: Arc::new(std::sync::atomic::AtomicBool::new(false)),
++                #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
++                standalone_fixture_owner: Mutex::new(None),
+                 disconnect_cleanup: Mutex::new(None),
+                 disconnect_owners: Arc::default(),
+                 disconnect_cleanup_failed: std::sync::atomic::AtomicBool::new(false),
+@@ -2639,6 +2643,10 @@
+         let connection_started = tokio::time::Instant::now();
+         #[cfg(target_os = "macos")]
+         let standalone = standalone_profile.is_some();
++        #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
++        if let Some(owner) = self.standalone_fixture_owner.lock().await.as_ref() {
++            return Err(ControlServiceError::AlreadyConnected(owner.profile_id));
++        }
+         #[cfg(not(target_os = "macos"))]
+         let standalone = false;
+         if !standalone {
+@@ -2745,22 +2753,43 @@
+                     "controlled standalone socket conversion failed".into(),
+                 ))?;
+                 let driver_cancel = startup_cancel.clone();
+-                tokio::task::spawn_blocking(move || {
++                let (ready, readiness) = tokio::sync::oneshot::channel();
++                let worker = tokio::task::spawn_blocking(move || {
+                     let runtime = tokio::runtime::Builder::new_current_thread()
+                         .enable_all().build().expect("fixture local runtime");
+                     runtime.block_on(async move {
+                         let peer = tokio::net::UdpSocket::from_std(peer).unwrap();
+                         macos_agent::request_tests::run_controlled_standalone_fixture(
+-                            profile_id, prepared, peer, driver_cancel,
++                            profile_id, prepared, peer, driver_cancel, ready,
+                         ).await;
+                     });
+-                }).await.map_err(|_| ControlServiceError::InvalidRequest(
+-                    "controlled standalone lifecycle did not complete".into(),
+-                ))?;
+-                // No ActiveRuntime is published from this test-only route. A
+-                // completed controlled lifecycle must leave no fake connected
+-                // state or retained data-plane owner.
+-                debug_assert!(startup_cancel.is_cancelled());
++                    Ok::<(), String>(())
++                });
++                // Register the only exact owner before awaiting readiness;
++                // a cancelled startup waiter cannot drop or replace it.
++                *self.standalone_fixture_owner.lock().await = Some(
++                    macos_agent::request_tests::StandaloneFixtureOwner::new(
++                        profile_id, startup_cancel.clone(), worker,
++                    )
++                );
++                let ready = tokio::select! {
++                    biased;
++                    _ = startup_cancel.cancelled() => false,
++                    result = readiness => result.is_ok(),
++                };
++                if !ready {
++                    if let Some(owner) = self.standalone_fixture_owner.lock().await.take() {
++                        self.queue_standalone_fixture_shutdown(owner).await;
++                    }
++                    self.start_queued_shutdown().await;
++                    self.await_disconnect_cleanup().await?;
++                    return Err(ControlServiceError::InvalidRequest(
++                        "controlled standalone startup ended before readiness".into(),
++                    ));
++                }
++                // Existing status transport only supports WARP HTTP2/HTTP3.
++                // Preserve a real live owner but don't invent an HTTP transport,
++                // Connected status, or ActiveDataPlane until the schema evolves.
+                 debug_assert!(self.data_plane.lock().await.is_none());
+                 return Ok(self.state.lock().await.snapshot().clone());
+             }
+@@ -3682,6 +3711,10 @@
+         self.gate_status.send_replace(Default::default());
+         self.abort_exit_probe().await;
+         self.clear_network_quality_source().await;
++        #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
++        if let Some(owner) = self.standalone_fixture_owner.lock().await.take() {
++            self.queue_standalone_fixture_shutdown(owner).await;
++        }
+         let mut data_plane = self.data_plane.lock().await;
+         let phase = self.state.lock().await.snapshot().phase;
+         if data_plane.is_none() && self.disconnect_cleanup_failed.load(Ordering::Acquire) {
+diff --git a/crates/usque-engine/src/macos_agent/request_tests.rs b/crates/usque-engine/src/macos_agent/request_tests.rs
+--- a/crates/usque-engine/src/macos_agent/request_tests.rs
++++ b/crates/usque-engine/src/macos_agent/request_tests.rs
+@@ -787,9 +787,24 @@
+         profile_id, cancel.clone(), false, Some(service.mutation_lock.clone().lock_owned().await),
+         None, Some(profile()), Some(peer),
+     ).await.unwrap();
+-    assert!(cancel.is_cancelled());
++    assert!(!cancel.is_cancelled());
+     assert_eq!(result.phase, phase);
++    assert_eq!(service.standalone_fixture_owner.lock().await.as_ref().unwrap().profile_id, profile_id);
+     assert!(service.data_plane.lock().await.is_none());
++    let conflicting = service.connect_selected_with_startup_lock(
++        profile_id, CancellationToken::new(), false,
++        Some(service.mutation_lock.clone().lock_owned().await), None, Some(profile()), None,
++    ).await;
++    assert!(matches!(conflicting, Err(crate::ControlServiceError::AlreadyConnected(id)) if id == profile_id));
++    // Exercise the actual shared Stop and retained-owner cleanup queue, not a
++    // fixture-side direct teardown call after returning from startup.
++    let stopped = service.disconnect_confirmed().await.unwrap();
++    assert!(cancel.is_cancelled());
++    assert_eq!(stopped.phase, crate::ConnectionPhase::Disconnected);
++    assert!(service.standalone_fixture_owner.lock().await.is_none());
++    assert!(service.disconnect_owners.lock().await.is_empty());
++    assert!(service.data_plane.lock().await.is_none());
++    eprintln!("ControlService shared Disconnect confirmed exact standalone worker and Agent cleanup");
+     assert_eq!(service.config_snapshot().await, config);
+     assert_eq!(service.session_generation.load(Ordering::SeqCst), generation);
+     eprintln!("ControlService standalone selection executed real scoped Agent/TUN lifecycle without WARP identity");
+@@ -801,6 +816,7 @@
+     profile: usque_core::chain_exit::StandaloneOpenVpnProfile,
+     peer: tokio::net::UdpSocket,
+     startup_cancel: tokio_util::sync::CancellationToken,
++    ready: tokio::sync::oneshot::Sender<()>,
+ ) {
+     use std::net::SocketAddr;
+     use usque_openvpn::{Event, interop_tests::UdpFixture};
+@@ -979,9 +995,12 @@
+     }).await.unwrap();
+     assert!(reverse, "application reply path was not exercised");
+     assert_eq!(fixture.received_ip_packets(), 2);
++    // Signal only after authenticated traffic, actual kernel UDP reply and
++    // verified Agent TUN setup; keep all resources alive until shared Stop.
++    ready.send(()).expect("startup owner waiting for readiness");
++    startup_cancel.cancelled().await;
+     drop(app_socket.take());
+     drop(tun.take());
+-    startup_cancel.cancel();
+     assert!(stop.is_cancelled());
+     timeout(Duration::from_secs(2), task).await.unwrap().unwrap().unwrap();
+     timeout(Duration::from_secs(5), async {
+@@ -999,3 +1018,71 @@
+     eprintln!("ordinary Engine verified authenticated OpenVPN IP roundtrip through real utun and Agent cleanup");
+     eprintln!("ordinary application received reversed OpenVPN UDP service reply through kernel utun");
+ }
++
++#[cfg(feature = "macos-test-tun")]
++pub(crate) struct StandaloneFixtureOwner {
++    pub(crate) profile_id: Uuid,
++    cancel: tokio_util::sync::CancellationToken,
++    worker: Option<tokio::task::JoinHandle<Result<(), String>>>,
++    clean: bool,
++    failure: Option<String>,
++}
++
++#[cfg(feature = "macos-test-tun")]
++impl StandaloneFixtureOwner {
++    pub(crate) fn new(
++        profile_id: Uuid,
++        cancel: tokio_util::sync::CancellationToken,
++        worker: tokio::task::JoinHandle<Result<(), String>>,
++    ) -> Self {
++        Self { profile_id, cancel, worker: Some(worker), clean: false, failure: None }
++    }
++
++    pub(crate) fn cancel_immediately(&self) {
++        self.cancel.cancel();
++    }
++
++    pub(crate) async fn shutdown(&mut self) -> Result<(), crate::ControlServiceError> {
++        self.cancel_immediately();
++        if self.clean { return Ok(()); }
++        if let Some(task) = self.worker.as_mut() {
++            // Await by mutable reference; cancellation of the cleanup waiter
++            // cannot drop the sole exact worker handle.
++            let result = task.await;
++            self.worker.take();
++            match result {
++                Ok(Ok(())) => {
++                    self.clean = true;
++                    return Ok(());
++                }
++                Ok(Err(error)) => self.failure = Some(error),
++                Err(_) => self.failure = Some("standalone worker ended without clean proof".into()),
++            }
++        }
++        Err(crate::ControlServiceError::DisconnectCleanup(
++            self.failure.clone().unwrap_or_else(|| "standalone cleanup unconfirmed".into())
++        ))
++    }
++}
++
++#[cfg(feature = "macos-test-tun")]
++#[tokio::test]
++async fn standalone_shared_cleanup_retains_owner_without_clean_proof() {
++    let d = tempfile::tempdir().unwrap();
++    let service = crate::ControlService::open_with_vault(
++        crate::ConfigStore::new(d.path().join("config.json")),
++        std::sync::Arc::new(crate::tests::MemoryVault::default()),
++    ).unwrap();
++    let cancel = tokio_util::sync::CancellationToken::new();
++    let worker = tokio::spawn(async { Err("fixture lacks clean proof".to_owned()) });
++    service.queue_standalone_fixture_shutdown(
++        StandaloneFixtureOwner::new(Uuid::from_u128(9), cancel.clone(), worker),
++    ).await;
++    service.start_queued_shutdown().await;
++    assert!(service.await_disconnect_cleanup().await.is_err());
++    assert!(cancel.is_cancelled());
++    assert_eq!(service.disconnect_owners.lock().await.len(), 1);
++    assert!(service.retry_disconnect_cleanup().await);
++    assert!(service.await_disconnect_cleanup().await.is_err());
++    assert_eq!(service.disconnect_owners.lock().await.len(), 1);
++}
+diff --git a/crates/usque-engine/src/disconnect_cleanup.rs b/crates/usque-engine/src/disconnect_cleanup.rs
+--- a/crates/usque-engine/src/disconnect_cleanup.rs
++++ b/crates/usque-engine/src/disconnect_cleanup.rs
+@@ -3,8 +3,42 @@
+ use crate::{ActiveRuntime, ControlService, ControlServiceError, connection_error_for};
+ use usque_core::{ConnectionPhase, KillSwitchState, LockdownState};
+ 
++enum ShutdownRuntime {
++    Active(ActiveRuntime),
++    #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
++    Standalone(crate::macos_agent::request_tests::StandaloneFixtureOwner),
++}
++
++impl ShutdownRuntime {
++    fn is_vpn(&self) -> bool {
++        match self {
++            Self::Active(runtime) => runtime.is_vpn(),
++            #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
++            Self::Standalone(_) => true,
++        }
++    }
++
++    fn connection_timeline(&self) -> Option<usque_transport::ConnectionTimelineSnapshot> {
++        match self {
++            Self::Active(runtime) => Some(runtime.connection_timeline()),
++            #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
++            Self::Standalone(_) => None,
++        }
++    }
++
++    async fn shutdown_with_authorization(
++        &mut self, interactive: bool,
++    ) -> Result<(), ControlServiceError> {
++        match self {
++            Self::Active(runtime) => runtime.shutdown_with_authorization(interactive).await,
++            #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
++            Self::Standalone(owner) => owner.shutdown().await,
++        }
++    }
++}
++
+ pub(crate) struct ShutdownOwner {
+-    runtime: ActiveRuntime,
++    runtime: ShutdownRuntime,
+     evidence_generation: Option<u64>,
+     last_error: Option<String>,
+ }
+@@ -22,7 +56,7 @@
+         // startup-cleanup path from overwriting the first exact transaction.
+         let mut owners = self.disconnect_owners.lock().await;
+         owners.push_back(ShutdownOwner {
+-            runtime,
++            runtime: ShutdownRuntime::Active(runtime),
+             evidence_generation: generation,
+             last_error: None,
+         });
+@@ -30,6 +64,18 @@
+         self.linux_platform.lock().await.begin_cleanup(operations);
+     }
+ 
++    #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
++    pub(crate) async fn queue_standalone_fixture_shutdown(
++        &self, owner: crate::macos_agent::request_tests::StandaloneFixtureOwner,
++    ) {
++        owner.cancel_immediately();
++        self.disconnect_owners.lock().await.push_back(ShutdownOwner {
++            runtime: ShutdownRuntime::Standalone(owner),
++            evidence_generation: None,
++            last_error: None,
++        });
++    }
++
+     pub(crate) async fn start_queued_shutdown(&self) {
+         let mut pending = self.disconnect_cleanup.lock().await;
+         if pending.is_some() {
+@@ -71,7 +117,9 @@
+             let mut owners = service.disconnect_owners.lock().await;
+             while let Some(owner) = owners.front_mut() {
+                 #[cfg(target_os = "linux")]
+-                let cleaning = owner.runtime.linux_cleanup_operations();
++                let cleaning = match &owner.runtime {
++                    ShutdownRuntime::Active(runtime) => runtime.linux_cleanup_operations(),
++                };
+                 // Borrow the retained runtime across the await. Cancellation
+                 // or panic cannot drop its transaction identity with the task.
+                 let result = Box::pin(owner.runtime.shutdown_with_authorization(interactive)).await;
+@@ -80,11 +128,12 @@
+                     service.linux_platform.lock().await.retire(cleaning);
+                 }
+                 if let Some(generation) = owner.evidence_generation
++                    && let Some(timeline) = owner.runtime.connection_timeline()
+                     && let Some(evidence) =
+                         service.retained_connection_evidence.lock().await.as_mut()
+                     && evidence.session_generation == generation
+                 {
+-                    evidence.timeline = owner.runtime.connection_timeline();
++                    evidence.timeline = timeline;
+                     evidence.cleanup_status = if result.is_ok() {
+                         "shutdown_returned"
+                     } else {
