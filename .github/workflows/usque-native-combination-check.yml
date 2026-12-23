@@ -40,10 +40,10 @@ jobs:
           python3 tools/check_native_combination_plan.py --validate-only
       - name: Install pinned Rust toolchain for compile only
         run: rustup toolchain install 1.97.1 --profile minimal
-      - name: Apply exact ordered blobs and compile ordinary Engine and Agent
+      - name: Reconcile exact ordered blobs and compile ordinary Engine and Agent
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         shell: bash
         run: |
           set -euo pipefail
-          python3 tools/check_native_combination_plan.py --upstream upstream --compile
+          python3 tools/check_native_combination_reconciled.py upstream --compile
