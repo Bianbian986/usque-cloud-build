@@ -1,0 +1,256 @@
+diff --git a/proto/usque/v1/control.proto b/proto/usque/v1/control.proto
+--- a/proto/usque/v1/control.proto
++++ b/proto/usque/v1/control.proto
+@@ -613,6 +613,15 @@
+   StructuredError error = 4;
+ }
+ 
++// Standalone transport has its own additive lifecycle. Legacy WARP fields
++// are never repurposed to identify OpenVPN or its address family.
++enum StandaloneOpenVpnPhase {
++  STANDALONE_OPEN_VPN_PHASE_UNSPECIFIED = 0;
++  STANDALONE_OPEN_VPN_PHASE_STARTING = 1;
++  STANDALONE_OPEN_VPN_PHASE_CONNECTED = 2;
++  STANDALONE_OPEN_VPN_PHASE_CLEANUP_PENDING = 3;
++}
++
+ message ConnectionSnapshot {
+   ConnectionPhase phase = 1;
+   string transport = 2;
+@@ -639,6 +648,7 @@
+   ChainExitStatus chain_exit = 22;
+   string ads_rule_revision = 23;
+   string endpoint_source = 24;
++  StandaloneOpenVpnPhase standalone_openvpn_phase = 25;
+ }
+ 
+ // No destinations, DNS content, connection IDs, or credential material.
+diff --git a/crates/usque-ipc/build.rs b/crates/usque-ipc/build.rs
+--- a/crates/usque-ipc/build.rs
++++ b/crates/usque-ipc/build.rs
+@@ -15,6 +15,7 @@
+ 
+     let mut config = prost_build::Config::new();
+     config.type_attribute(".", "#[derive(serde::Serialize, serde::Deserialize)]");
++    config.field_attribute(".usque.v1.ConnectionSnapshot.standalone_openvpn_phase", "#[serde(default)]");
+     // Clipboard credentials travel only in the authenticated protobuf reply.
+     // Logging/diagnostic JSON and Debug must never expose their bytes.
+     config.field_attribute(".usque.v1.SensitiveClipboardValue.utf8", "#[serde(skip)]");
+diff --git a/crates/usque-ipc/src/lib.rs b/crates/usque-ipc/src/lib.rs
+--- a/crates/usque-ipc/src/lib.rs
++++ b/crates/usque-ipc/src/lib.rs
+@@ -132,6 +132,31 @@
+     use super::*;
+ 
+     #[test]
++    fn standalone_openvpn_status_is_append_only() {
++        #[derive(Clone, PartialEq, prost::Message)]
++        struct Legacy {
++            #[prost(enumeration = "v1::ConnectionPhase", tag = "1")]
++            phase: i32,
++            #[prost(string, tag = "2")]
++            transport: String,
++        }
++        let legacy = Legacy { phase: v1::ConnectionPhase::Connected as i32, transport: "h3".into() };
++        let old = v1::ConnectionSnapshot::decode(legacy.encode_to_vec().as_slice()).unwrap();
++        assert_eq!(old.standalone_openvpn_phase, 0);
++        assert_eq!(Legacy::decode(old.encode_to_vec().as_slice()).unwrap(), legacy);
++        for phase in [1, 2, 3] {
++            let standalone = v1::ConnectionSnapshot {
++                standalone_openvpn_phase: phase,
++                ..Default::default()
++            };
++            let bytes = standalone.encode_to_vec();
++            assert_eq!(bytes, [0xc8, 0x01, phase as u8]);
++            assert_eq!(Legacy::decode(bytes.as_slice()).unwrap(), Legacy::default());
++            assert_eq!(v1::ConnectionSnapshot::decode(bytes.as_slice()).unwrap().standalone_openvpn_phase, phase);
++        }
++    }
++
++    #[test]
+     fn gui_startup_and_dns_operation_extensions_are_optional_and_append_only() {
+         #[derive(Clone, PartialEq, prost::Message)]
+         struct OldExport {
+diff --git a/crates/usque-engine/src/lib.rs b/crates/usque-engine/src/lib.rs
+--- a/crates/usque-engine/src/lib.rs
++++ b/crates/usque-engine/src/lib.rs
+@@ -179,6 +179,8 @@
+     macos_detaching: Arc<std::sync::atomic::AtomicBool>,
+     #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
+     standalone_fixture_owner: Mutex<Option<macos_agent::request_tests::StandaloneFixtureOwner>>,
++    #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
++    standalone_fixture_phase: Arc<std::sync::atomic::AtomicI32>,
+     disconnect_cleanup: Mutex<Option<tokio::task::JoinHandle<Result<(), ControlServiceError>>>>,
+     disconnect_owners: Arc<Mutex<std::collections::VecDeque<disconnect_cleanup::ShutdownOwner>>>,
+     disconnect_cleanup_failed: std::sync::atomic::AtomicBool,
+@@ -695,6 +697,8 @@
+                 macos_detaching: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                 #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
+                 standalone_fixture_owner: Mutex::new(None),
++                #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
++                standalone_fixture_phase: Arc::default(),
+                 disconnect_cleanup: Mutex::new(None),
+                 disconnect_owners: Arc::default(),
+                 disconnect_cleanup_failed: std::sync::atomic::AtomicBool::new(false),
+@@ -907,6 +911,8 @@
+         snapshot: &ConnectionSnapshot,
+     ) -> v1::ConnectionSnapshot {
+         let mut proto = snapshot_to_proto(snapshot);
++        #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
++        { proto.standalone_openvpn_phase = self.standalone_fixture_phase.load(Ordering::Acquire); }
+         proto.network_quality = self.network_quality_payload().map(Box::new);
+         let chain_status = self.gate_status.borrow();
+         proto.vpn_gate = Some(vpngate::status_to_proto(&chain_status, None));
+@@ -2754,7 +2760,18 @@
+                 ))?;
+                 let driver_cancel = startup_cancel.clone();
+                 let (ready, readiness) = tokio::sync::oneshot::channel();
+-                let worker = tokio::task::spawn_blocking(move || {
++                let phase = self.standalone_fixture_phase.clone();
++                phase.store(v1::StandaloneOpenVpnPhase::Starting as i32, Ordering::Release);
++                let worker = tokio::task::spawn_blocking(move || {
++                    // Any terminal exit before exact owner cleanup (including panic)
++                    // must stop publishing Connected. Queue cleanup owns final clear.
++                    struct WorkerExit(Arc<std::sync::atomic::AtomicI32>);
++                    impl Drop for WorkerExit {
++                        fn drop(&mut self) {
++                            self.0.store(v1::StandaloneOpenVpnPhase::CleanupPending as i32, Ordering::Release);
++                        }
++                    }
++                    let _exit = WorkerExit(phase);
+                     let runtime = tokio::runtime::Builder::new_current_thread()
+                         .enable_all().build().expect("fixture local runtime");
+                     runtime.block_on(async move {
+@@ -2777,6 +2794,14 @@
+                     _ = startup_cancel.cancelled() => false,
+                     result = readiness => result.is_ok(),
+                 };
++                // Worker exit can race the readiness receipt. Never overwrite
++                // CleanupPending with Connected once the worker has ended.
++                let ready = ready && !startup_cancel.is_cancelled()
++                    && self.standalone_fixture_phase.compare_exchange(
++                        v1::StandaloneOpenVpnPhase::Starting as i32,
++                        v1::StandaloneOpenVpnPhase::Connected as i32,
++                        Ordering::AcqRel, Ordering::Acquire,
++                    ).is_ok();
+                 if !ready {
+                     if let Some(owner) = self.standalone_fixture_owner.lock().await.take() {
+                         self.queue_standalone_fixture_shutdown(owner).await;
+@@ -2787,9 +2812,8 @@
+                         "controlled standalone startup ended before readiness".into(),
+                     ));
+                 }
+-                // Existing status transport only supports WARP HTTP2/HTTP3.
+-                // Preserve a real live owner but don't invent an HTTP transport,
+-                // Connected status, or ActiveDataPlane until the schema evolves.
++                // Actual verified readiness is published separately via the
++                // standalone IPC field; legacy WARP phase/transport remain unchanged.
+                 debug_assert!(self.data_plane.lock().await.is_none());
+                 return Ok(self.state.lock().await.snapshot().clone());
+             }
+@@ -7111,6 +7135,7 @@
+ 
+ pub(crate) fn snapshot_to_proto(snapshot: &ConnectionSnapshot) -> v1::ConnectionSnapshot {
+     v1::ConnectionSnapshot {
++        standalone_openvpn_phase: 0,
+         endpoint_source: snapshot
+             .endpoint_source
+             .map(|source| source.as_str().to_owned())
+diff --git a/crates/usque-engine/src/disconnect_cleanup.rs b/crates/usque-engine/src/disconnect_cleanup.rs
+--- a/crates/usque-engine/src/disconnect_cleanup.rs
++++ b/crates/usque-engine/src/disconnect_cleanup.rs
+@@ -68,6 +68,10 @@
+     pub(crate) async fn queue_standalone_fixture_shutdown(
+         &self, owner: crate::macos_agent::request_tests::StandaloneFixtureOwner,
+     ) {
++        self.standalone_fixture_phase.store(
++            usque_ipc::v1::StandaloneOpenVpnPhase::CleanupPending as i32,
++            std::sync::atomic::Ordering::Release,
++        );
+         owner.cancel_immediately();
+         self.disconnect_owners.lock().await.push_back(ShutdownOwner {
+             runtime: ShutdownRuntime::Standalone(owner),
+@@ -159,6 +163,13 @@
+                 let previous_error = owner.last_error.take();
+                 // Holding the same queue lock means this removes only the
+                 // owner just confirmed; a late task never clears a successor.
++                #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
++                if matches!(&owner.runtime, ShutdownRuntime::Standalone(_)) {
++                    service.standalone_fixture_phase.store(
++                        usque_ipc::v1::StandaloneOpenVpnPhase::Unspecified as i32,
++                        std::sync::atomic::Ordering::Release,
++                    );
++                }
+                 owners.pop_front();
+                 if owners.is_empty() {
+                     service
+diff --git a/crates/usque-engine/src/macos_agent/request_tests.rs b/crates/usque-engine/src/macos_agent/request_tests.rs
+--- a/crates/usque-engine/src/macos_agent/request_tests.rs
++++ b/crates/usque-engine/src/macos_agent/request_tests.rs
+@@ -765,6 +765,23 @@
+         Arc::new(crate::tests::MemoryVault::default()),
+     ).unwrap();
+     let phase = service.state.lock().await.snapshot().phase;
++    async fn observed(service: &crate::ControlService) -> usque_ipc::v1::ConnectionSnapshot {
++        use usque_ipc::v1::{self, control_request, control_response};
++        let reply = service.handle(v1::ControlRequest {
++            request_id: "controlled-status".into(),
++            payload: Some(control_request::Payload::GetStatus(Default::default())),
++        }).await;
++        let reply: v1::ControlResponse =
++            usque_ipc::decode_frame(usque_ipc::encode_frame(&reply).unwrap()).unwrap();
++        assert_eq!(reply.request_id, "controlled-status");
++        assert!(reply.error.is_none());
++        match reply.payload {
++            Some(control_response::Payload::Status(status)) => *status,
++            _ => panic!("GetStatus did not return a snapshot"),
++        }
++    }
++    use usque_ipc::v1::StandaloneOpenVpnPhase;
++    assert_eq!(observed(&service).await.standalone_openvpn_phase, 0);
+     let config = service.config_snapshot().await;
+     let generation = service.session_generation.load(Ordering::SeqCst);
+     let cancelled = CancellationToken::new();
+@@ -774,12 +791,14 @@
+         None, Some(profile()), None,
+     ).await.unwrap();
+     assert_eq!(already_cancelled.phase, phase);
++    assert_eq!(observed(&service).await.standalone_openvpn_phase, 0);
+     let wrong_peer = tokio::net::UdpSocket::bind((local_ip, 0)).await.unwrap();
+     let wrong = service.connect_selected_with_startup_lock(
+         profile_id, CancellationToken::new(), false,
+         Some(service.mutation_lock.clone().lock_owned().await), None, Some(profile()), Some(wrong_peer),
+     ).await;
+     assert!(matches!(wrong, Err(crate::ControlServiceError::InvalidRequest(_))));
++    assert_eq!(observed(&service).await.standalone_openvpn_phase, 0);
+     // The scoped root fixture will accept exactly one audited ordinary Engine
+     // connection. Both negative preflights above must stay before Agent I/O.
+     let cancel = CancellationToken::new();
+@@ -789,6 +808,11 @@
+     ).await.unwrap();
+     assert!(!cancel.is_cancelled());
+     assert_eq!(result.phase, phase);
++    let status = observed(&service).await;
++    assert_eq!(status.standalone_openvpn_phase, StandaloneOpenVpnPhase::Connected as i32);
++    assert!(status.transport.is_empty());
++    assert_eq!(service.event_snapshot().await.standalone_openvpn_phase, status.standalone_openvpn_phase);
++    eprintln!("GetStatus IPC observed distinct authenticated standalone OpenVPN Connected");
+     assert_eq!(service.standalone_fixture_owner.lock().await.as_ref().unwrap().profile_id, profile_id);
+     assert!(service.data_plane.lock().await.is_none());
+     let conflicting = service.connect_selected_with_startup_lock(
+@@ -801,6 +825,7 @@
+     let stopped = service.disconnect_confirmed().await.unwrap();
+     assert!(cancel.is_cancelled());
+     assert_eq!(stopped.phase, crate::ConnectionPhase::Disconnected);
++    assert_eq!(observed(&service).await.standalone_openvpn_phase, 0);
+     assert!(service.standalone_fixture_owner.lock().await.is_none());
+     assert!(service.disconnect_owners.lock().await.is_empty());
+     assert!(service.data_plane.lock().await.is_none());
+@@ -1082,6 +1107,7 @@
+     assert!(service.await_disconnect_cleanup().await.is_err());
+     assert!(cancel.is_cancelled());
+     assert_eq!(service.disconnect_owners.lock().await.len(), 1);
++    assert_eq!(service.event_snapshot().await.standalone_openvpn_phase, usque_ipc::v1::StandaloneOpenVpnPhase::CleanupPending as i32);
+     assert!(service.retry_disconnect_cleanup().await);
+     assert!(service.await_disconnect_cleanup().await.is_err());
+     assert_eq!(service.disconnect_owners.lock().await.len(), 1);
