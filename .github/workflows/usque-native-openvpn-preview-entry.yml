@@ -1,0 +1,164 @@
+name: Native edition - standalone OpenVPN fixture IPC entry
+on:
+  push:
+    branches: [dev/usque-native-edition]
+    paths:
+      - '.github/workflows/usque-native-openvpn-preview-entry.yml'
+      - 'tools/prepare_macos_agent_namespace.py'
+      - 'patches/usque-dns-recovery.patch'
+      - 'patches/macos-repeat-clean-disconnect.patch'
+      - 'patches/macos-openvpn-purpose-deny.patch'
+      - 'patches/macos-openvpn-dial-scope.patch'
+      - 'patches/macos-openvpn-prepare-dispatch.patch'
+      - 'patches/macos-startup-protection.patch'
+      - 'patches/macos-standalone-guard-regression.patch'
+      - 'patches/native-switch-pending-handoff.patch'
+      - 'patches/native-switch-rejected-suspend.patch'
+      - 'patches/macos-openvpn-stage-coordinator.patch'
+      - 'patches/macos-openvpn-agent-prepare-bridge.patch'
+      - 'patches/macos-openvpn-authenticated-wire-dispatch.patch'
+      - 'patches/macos-openvpn-wire-positive.patch'
+      - 'patches/macos-openvpn-profile-prepare.patch'
+      - 'patches/macos-openvpn-staged-socket-authorization.patch'
+      - 'patches/openvpn-loopback-udp-interop.patch'
+      - 'patches/openvpn-endpoint-socket.patch'
+      - 'patches/macos-openvpn-import-to-dial.patch'
+      - 'patches/macos-openvpn-import-auth-roundtrip.patch'
+      - 'patches/macos-openvpn-engine-import-scope.patch'
+      - 'patches/macos-openvpn-engine-owner-cleanup.patch'
+      - 'patches/macos-openvpn-engine-authenticated-agent-fd.patch'
+      - 'patches/macos-openvpn-real-root-engine-dispatch.patch'
+      - 'patches/macos-openvpn-real-utun-closure.patch'
+      - 'patches/macos-openvpn-runtime-selection.patch'
+      - 'patches/macos-openvpn-control-service-fixture.patch'
+      - 'patches/macos-openvpn-shared-shutdown-owner.patch'
+      - 'patches/macos-openvpn-standalone-status-ipc.patch'
+      - 'patches/macos-openvpn-standalone-preview-entry.patch'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  real-agent-engine:
+    name: ${{ matrix.os }} real Agent dispatcher and ordinary Engine
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26]
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      USQUE_DISPOSABLE_MAC: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GeorgeXie2333/usque-app
+          ref: f0358c5638929e7ad76565fcbdf3a38270498bda
+          path: upstream
+          persist-credentials: false
+      - name: Apply pinned standalone and authenticated transport fixtures
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_ACTIONS" = true
+          test "$(uname -m)" = arm64
+          test "$(git rev-parse HEAD)" = f0358c5638929e7ad76565fcbdf3a38270498bda
+          apply_patch() {
+            git apply --check "$GITHUB_WORKSPACE/patches/$1"
+            git apply "$GITHUB_WORKSPACE/patches/$1"
+          }
+          apply_patch usque-dns-recovery.patch
+          apply_patch macos-repeat-clean-disconnect.patch
+          apply_patch macos-openvpn-purpose-deny.patch
+          apply_patch macos-openvpn-dial-scope.patch
+          apply_patch macos-openvpn-prepare-dispatch.patch
+          apply_patch macos-startup-protection.patch
+          apply_patch macos-standalone-guard-regression.patch
+          apply_patch native-switch-pending-handoff.patch
+          apply_patch native-switch-rejected-suspend.patch
+          apply_patch macos-openvpn-stage-coordinator.patch
+          apply_patch macos-openvpn-agent-prepare-bridge.patch
+          apply_patch macos-openvpn-authenticated-wire-dispatch.patch
+          apply_patch macos-openvpn-wire-positive.patch
+          apply_patch macos-openvpn-profile-prepare.patch
+          apply_patch macos-openvpn-staged-socket-authorization.patch
+          apply_patch openvpn-loopback-udp-interop.patch
+          apply_patch openvpn-endpoint-socket.patch
+          apply_patch macos-openvpn-import-to-dial.patch
+          apply_patch macos-openvpn-import-auth-roundtrip.patch
+          apply_patch macos-openvpn-engine-import-scope.patch
+          apply_patch macos-openvpn-engine-owner-cleanup.patch
+          apply_patch macos-openvpn-engine-authenticated-agent-fd.patch
+          apply_patch macos-openvpn-real-root-engine-dispatch.patch
+          apply_patch macos-openvpn-real-utun-closure.patch
+          apply_patch macos-openvpn-runtime-selection.patch
+          apply_patch macos-openvpn-control-service-fixture.patch
+          apply_patch macos-openvpn-shared-shutdown-owner.patch
+          apply_patch macos-openvpn-standalone-status-ipc.patch
+          apply_patch macos-openvpn-standalone-preview-entry.patch
+          git diff --check
+          python3 "$GITHUB_WORKSPACE/tools/prepare_macos_agent_namespace.py" .
+          rustup toolchain install 1.97.1 --profile minimal
+      - name: Build test-only root dispatcher, ordinary Engine and recovery binary
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.97.1 test --locked -p usque-ipc standalone_openvpn_status_is_append_only --lib
+          cargo +1.97.1 test --locked -p usque-ipc standalone_preview_command_uses_append_only_tag_55 --lib
+          cargo +1.97.1 test --locked -p usque-engine --features macos-test-tun --lib --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/real-engine-build.jsonl"
+          cargo +1.97.1 test --locked -p usque-agent --features macos-test-tun --lib --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/real-agent-build.jsonl"
+          cargo +1.97.1 build --locked -p usque-agent --features macos-test-tun --bin usque-agent
+      - name: Real root Agent dispatch, ordinary Engine certificate auth, packets and cleanup
+        working-directory: upstream
+        shell: bash
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$USQUE_DISPOSABLE_MAC" = 1
+          test "$GITHUB_ACTIONS" = true
+          test "$(id -u)" != 0
+          test "$(uname -s)" = Darwin
+          engine=$(jq -ers 'map(select(.reason == "compiler-artifact" and (.target.kind | index("lib")) and (.target.name == "usque_engine" or .target.name == "usque-engine") and .profile.test and .executable != null)) | if length == 1 then .[0].executable else error("expected one Engine test binary") end' "$RUNNER_TEMP/real-engine-build.jsonl")
+          agent=$(jq -ers 'map(select(.reason == "compiler-artifact" and (.target.kind | index("lib")) and (.target.name == "usque_agent" or .target.name == "usque-agent") and .profile.test and .executable != null)) | if length == 1 then .[0].executable else error("expected one Agent test binary") end' "$RUNNER_TEMP/real-agent-build.jsonl")
+          test -x "$engine"
+          test -x "$agent"
+          "$engine" --exact tests::standalone_selection_reaches_release_gate_without_warp_identity --test-threads=1 --nocapture --color=never | tee "$RUNNER_TEMP/standalone-release-gate.txt"
+          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/standalone-release-gate.txt"
+          "$engine" --exact macos_agent::request_tests::standalone_preview_rpc_denied_without_host_fixture --test-threads=1 --nocapture --color=never | tee "$RUNNER_TEMP/preview-denied.txt"
+          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/preview-denied.txt"
+          "$engine" --exact macos_agent::request_tests::standalone_shared_cleanup_retains_owner_without_clean_proof --test-threads=1 --nocapture --color=never | tee "$RUNNER_TEMP/standalone-owner.txt"
+          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/standalone-owner.txt"
+          # Only a fresh, dedicated namespace on a hosted runner may be used.
+          sudo -n test ! -e '/Library/PrivilegedHelperTools/com.usque.agent'
+          sudo -n test ! -e '/Library/Application Support/Usque/Agent'
+          helper='/Library/PrivilegedHelperTools/com.aetherlink.native.agent'
+          data='/Library/Application Support/AetherLinkNative'
+          sudo -n test ! -e "$helper"
+          sudo -n test ! -e "$data"
+          sudo -n /usr/bin/install -d -o root -g wheel -m 0755 "$helper"
+          sudo -n /usr/bin/install -d -o root -g wheel -m 0755 "$data"
+          sudo -n /usr/bin/install -d -o root -g wheel -m 0700 "$data/Agent"
+          # The deadline supervisor uses this isolated binary for emergency
+          # administrator recovery if an ordinary failure cannot restore state.
+          sudo -n /usr/bin/install -o root -g wheel -m 0755 target/debug/usque-agent "$helper/usque-agent"
+          name=macos::server::tests::standalone_openvpn_real_root_agent_engine_dispatch
+          python3 tool/macos_tun_deadline.py sudo -n env USQUE_DISPOSABLE_MAC=1 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted USQUE_REAL_ENGINE_TEST_BINARY="$engine" "$agent" --ignored --exact "$name" --test-threads=1 --nocapture --color=never 2>&1 | tee "$RUNNER_TEMP/root-agent-engine.txt"
+          grep -F 'ordinary Engine verified authenticated OpenVPN IP roundtrip through real utun and Agent cleanup' "$RUNNER_TEMP/root-agent-engine.txt"
+          grep -F 'ordinary application received reversed OpenVPN UDP service reply through kernel utun' "$RUNNER_TEMP/root-agent-engine.txt"
+          grep -F 'framed standalone preview import, cancel, confirmation and explicit IPC Connect verified' "$RUNNER_TEMP/root-agent-engine.txt"
+          grep -F 'GetStatus IPC observed distinct authenticated standalone OpenVPN Connected' "$RUNNER_TEMP/root-agent-engine.txt"
+          grep -F 'ControlService shared Disconnect confirmed exact standalone worker and Agent cleanup' "$RUNNER_TEMP/root-agent-engine.txt"
+          grep -F 'ControlService standalone selection executed real scoped Agent/TUN lifecycle without WARP identity' "$RUNNER_TEMP/root-agent-engine.txt"
+          grep -F 'root Agent actual dispatcher and Engine authenticated packet closure verified' "$RUNNER_TEMP/root-agent-engine.txt"
+          test "$(grep -Fc 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/root-agent-engine.txt")" -eq 2
+          sudo -n test ! -e "$helper/control.sock"
+          sudo -n test ! -e '/Library/PrivilegedHelperTools/com.usque.agent'
+          sudo -n test ! -e '/Library/Application Support/Usque/Agent'
