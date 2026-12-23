@@ -16,8 +16,6 @@ jobs:
   combination:
     runs-on: macos-26
     timeout-minutes: 40
-    env:
-      RUNNER_ENVIRONMENT: ${{ runner.environment }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -28,7 +26,9 @@ jobs:
           ref: f0358c5638929e7ad76565fcbdf3a38270498bda
           path: upstream
           persist-credentials: false
-      - name: Verify manifest only; refuse non-hosted or privileged runners
+      - name: Verify manifest only and refuse non-hosted or privileged runners
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
         shell: bash
         run: |
           set -euo pipefail
@@ -41,6 +41,8 @@ jobs:
       - name: Install pinned Rust toolchain for compile only
         run: rustup toolchain install 1.97.1 --profile minimal
       - name: Apply exact ordered blobs and compile ordinary Engine and Agent
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
         shell: bash
         run: |
           set -euo pipefail
