@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/usque-native-integrated-build.yml'
       - 'tools/prepare_macos_bundle_namespace.py'
+      - 'tools/prepare_macos_native_brand.py'
       - 'tools/prepare_macos_agent_namespace.py'
       - 'tools/prepare_macos_user_namespace.py'
       - 'patches/usque-dns-recovery.patch'
@@ -140,6 +141,7 @@ jobs:
           apply_patch macos-native-ui-app-proxy-compatibility.patch
           apply_patch macos-native-home-dashboard-layout.patch
           apply_patch macos-native-settings-layout.patch
+          python3 tools/prepare_macos_native_brand.py upstream
           git -C upstream diff --check
       - name: Install pinned build toolchains and fetch locked dependencies
         shell: bash
@@ -164,6 +166,7 @@ jobs:
           app="$RUNNER_TEMP/native-build/AetherLinkNative.app"
           python3 "$GITHUB_WORKSPACE/tools/check_macos_app_artifact.py" "$app" --bundle-id org.aetherlink.native
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")" = AetherLinkNative
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$app/Contents/Info.plist")" = "AetherLink Native"
           test -x "$app/Contents/MacOS/AetherLinkNative"
           /usr/bin/codesign --verify --deep --strict "$app"
           test -x "$app/Contents/MacOS/usque-engine"
