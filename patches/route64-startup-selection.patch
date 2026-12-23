@@ -1,0 +1,227 @@
+diff --git a/crates/usque-engine/src/route64_startup_selection.rs b/crates/usque-engine/src/route64_startup_selection.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/usque-engine/src/route64_startup_selection.rs
+@@ -0,0 +1,210 @@
++//! Release-gated Route64 selection. A selected outer peer is separate from
++//! the selected account's existing inner WARP endpoint; neither is rewritten.
++#![allow(dead_code, reason = "product startup remains release-gated")]
++
++use std::net::{SocketAddr, SocketAddrV6};
++use tokio_util::sync::CancellationToken;
++use usque_core::{AppConfig, ConnectionSnapshot, EndpointSettings, EndpointSelection, IdentityProvider, IpPolicy, TransportPolicy};
++use usque_core::chain_exit::WireGuardIpv6Front;
++use uuid::Uuid;
++
++use crate::{ControlService, ControlServiceError};
++
++const NOT_READY: &str = "Route64 front runtime is not ready in this build";
++
++/// A validated, in-memory selection, not a saved account/credential record.
++/// Import material is held only by WireGuardIpv6Front and is never serialized.
++pub(crate) struct PreparedRoute64Selection {
++    account: Uuid,
++    provider: IdentityProvider,
++    endpoint: EndpointSettings,
++    front: WireGuardIpv6Front,
++}
++
++fn invalid() -> ControlServiceError {
++    ControlServiceError::InvalidRequest("Route64 selection no longer matches the exact account or endpoints".into())
++}
++
++impl PreparedRoute64Selection {
++    /// The initial staged path supports only an existing explicitly selected
++    /// numeric IPv6 H3 endpoint, with no automatic, preset or subscription
++    /// fallback. Dynamic selections need their own authorized snapshot.
++    pub(crate) fn prepare(config: &AppConfig, account: Uuid, raw: &str,
++        approved_outer_peer: SocketAddr, approved_inner_peer: SocketAddrV6) -> Result<Self, ControlServiceError> {
++        let (provider, endpoint) = Self::current(config, account)?;
++        let inner = SocketAddrV6::new(endpoint.ipv6, endpoint.port, 0, 0);
++        if inner != approved_inner_peer || approved_outer_peer.port() == 0
++            || approved_outer_peer.ip().is_unspecified() || approved_outer_peer.ip().is_loopback()
++            || approved_outer_peer.ip().is_multicast() {
++            return Err(invalid());
++        }
++        // Underlying parser errors are not forwarded; import text can contain
++        // private keys. Never report raw config or input contents to the UI.
++        let front = WireGuardIpv6Front::prepare(raw, inner).map_err(|_| invalid())?;
++        if front.endpoints() != (approved_outer_peer, inner) {
++            return Err(invalid());
++        }
++        Ok(Self { account, provider, endpoint, front })
++    }
++
++    fn current(config: &AppConfig, account: Uuid) -> Result<(IdentityProvider, EndpointSettings), ControlServiceError> {
++        if config.active_profile_id != Some(account)
++            || config.initial_identity_operation.is_some()
++            || config.pending_identity_replacements.contains_key(&account)
++            || config.pending_identity_creations.contains(&account)
++            || config.pending_identity_deletions.contains(&account)
++            || config.pending_identity_local_deletions.contains(&account)
++            || config.zero_trust_endpoint_needs_reauthentication(account) {
++            return Err(invalid());
++        }
++        let profile = config.runtime_profile(account).ok_or_else(invalid)?;
++        let provider = config.identity_bindings.get(&account).cloned().ok_or_else(invalid)?;
++        if profile.transport != TransportPolicy::Http3 || profile.ip_policy != IpPolicy::Ipv6Only
++            || profile.endpoint.selection != EndpointSelection::Custom
++            || profile.endpoint.preset_region.is_some() || profile.endpoint.subscription_id.is_some()
++            || profile.subscription_endpoint.is_some() {
++            return Err(invalid());
++        }
++        Ok((provider, profile.endpoint))
++    }
++
++    fn revalidate(&self, config: &AppConfig, requested_account: Uuid,
++        approved_outer_peer: SocketAddr, approved_inner_peer: SocketAddrV6) -> Result<(), ControlServiceError> {
++        let (provider, endpoint) = Self::current(config, requested_account)?;
++        if requested_account != self.account || provider != self.provider || endpoint != self.endpoint
++            || self.front.endpoints() != (approved_outer_peer, approved_inner_peer)
++            || approved_inner_peer != SocketAddrV6::new(endpoint.ipv6, endpoint.port, 0, 0) {
++            return Err(invalid());
++        }
++        Ok(())
++    }
++}
++
++impl ControlService {
++    /// A distinct staged startup entry. Never falls through to ordinary WARP
++    /// startup, changes the selected account, reads vault identity, or acquires
++    /// a physical Agent descriptor until the complete product path is released.
++    pub(crate) async fn connect_prepared_route64(&self, selection: &PreparedRoute64Selection,
++        requested_account: Uuid, approved_outer_peer: SocketAddr, approved_inner_peer: SocketAddrV6,
++        cancel: CancellationToken) -> Result<ConnectionSnapshot, ControlServiceError> {
++        if cancel.is_cancelled() {
++            return Ok(self.state.lock().await.snapshot().clone());
++        }
++        let _mutation = tokio::select! {
++            biased;
++            _ = cancel.cancelled() => return Ok(self.state.lock().await.snapshot().clone()),
++            lock = self.mutation_lock.lock() => lock,
++        };
++        if cancel.is_cancelled() {
++            return Ok(self.state.lock().await.snapshot().clone());
++        }
++        let config = tokio::select! {
++            biased;
++            _ = cancel.cancelled() => return Ok(self.state.lock().await.snapshot().clone()),
++            cfg = self.config.read() => cfg,
++        };
++        if cancel.is_cancelled() {
++            return Ok(self.state.lock().await.snapshot().clone());
++        }
++        selection.revalidate(&config, requested_account, approved_outer_peer, approved_inner_peer)?;
++        if cancel.is_cancelled() {
++            return Ok(self.state.lock().await.snapshot().clone());
++        }
++        // Even valid topology is not permission to use the account. The
++        // release-gated path acquires neither vault access nor an Agent lease.
++        Err(ControlServiceError::FeatureUnavailable(NOT_READY))
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::tests::MemoryVault;
++    use std::sync::{Arc, atomic::Ordering};
++    use usque_core::storage::ConfigStore;
++    use base64::Engine as _;
++
++    fn fixture() -> (tempfile::TempDir, ControlService, AppConfig, Uuid, String, SocketAddr, SocketAddrV6) {
++        let dir = tempfile::tempdir().unwrap();
++        let store = ConfigStore::new(dir.path().join("config.json"));
++        let mut config = AppConfig::default();
++        let id = config.active_profile_id.unwrap();
++        config.identity_bindings.insert(id, IdentityProvider::Consumer);
++        config.network.endpoint.selection = EndpointSelection::Custom;
++        config.network.endpoint.ipv6 = "2001:db8:2::3".parse().unwrap();
++        config.network.endpoint.port = 443;
++        config.network.endpoint.sni = "fixture.invalid".into();
++        config.network.ip_policy = IpPolicy::Ipv6Only;
++        config.network.transport = TransportPolicy::Http3;
++        store.save(&config).unwrap();
++        let service = ControlService::open_with_vault(store, Arc::new(MemoryVault::default())).unwrap();
++        // Public synthetic fixture only; not production credentials.
++        let private = base64::engine::general_purpose::STANDARD.encode([1u8;32]);
++        let public = base64::engine::general_purpose::STANDARD.encode([2u8;32]);
++        let text = format!("[Interface]\nPrivateKey = {private}\nAddress = 2001:db8:1::2/128\nMTU = 1280\n[Peer]\nPublicKey = {public}\nAllowedIPs = 2001:db8:2::/64\nEndpoint = 192.0.2.9:51820\n\nping 2001:db8:1::1\n");
++        (dir, service, config, id, text, "192.0.2.9:51820".parse().unwrap(), "[2001:db8:2::3]:443".parse().unwrap())
++    }
++
++    #[tokio::test]
++    async fn route64_exact_selection_rejects_wrong_account_peer_provider_and_endpoint() {
++        let (_dir, service, config, id, text, outer, inner) = fixture();
++        assert!(PreparedRoute64Selection::prepare(&config, id, &text, "192.0.2.9:51821".parse().unwrap(), inner).is_err());
++        assert!(PreparedRoute64Selection::prepare(&config, id, &text, outer, "[2001:db8:2::3]:444".parse().unwrap()).is_err());
++        assert!(PreparedRoute64Selection::prepare(&config, Uuid::new_v4(), &text, outer, inner).is_err());
++        let selected = PreparedRoute64Selection::prepare(&config, id, &text, outer, inner).ok().unwrap();
++        let cancel = CancellationToken::new();
++        let result = service.connect_prepared_route64(&selected, id, outer, inner, cancel.clone()).await;
++        assert!(matches!(result, Err(ControlServiceError::FeatureUnavailable(NOT_READY))));
++        assert!(matches!(service.connect_prepared_route64(&selected, id, "192.0.2.9:51821".parse().unwrap(), inner, cancel.clone()).await,
++            Err(ControlServiceError::InvalidRequest(_))));
++        // Revalidation protects against stale UI selection and provider change.
++        let mut changed = config.clone();
++        changed.network.endpoint.sni = "other.invalid".into();
++        assert!(selected.revalidate(&changed, id, outer, inner).is_err());
++        let mut changed = config.clone();
++        changed.identity_bindings.insert(id, IdentityProvider::zero_trust("fixture-team").unwrap());
++        assert!(selected.revalidate(&changed, id, outer, inner).is_err());
++        changed = config.clone();
++        changed.network.endpoint.selection = EndpointSelection::Automatic;
++        assert!(PreparedRoute64Selection::prepare(&changed, id, &text, outer, inner).is_err());
++        changed = config.clone();
++        changed.pending_identity_deletions.push(id);
++        assert!(selected.revalidate(&changed, id, outer, inner).is_err());
++        changed = config.clone();
++        changed.network.transport = TransportPolicy::Auto;
++        assert!(PreparedRoute64Selection::prepare(&changed, id, &text, outer, inner).is_err());
++    }
++
++    #[tokio::test]
++    async fn route64_release_gate_and_cancel_leave_startup_state_unchanged() {
++        use std::{future::Future, task::Poll};
++        let (dir, service, config, id, text, outer, inner) = fixture();
++        let selected = PreparedRoute64Selection::prepare(&config, id, &text, outer, inner).ok().unwrap();
++        let before = service.config_snapshot().await;
++        let persisted = std::fs::read(dir.path().join("config.json")).unwrap();
++        let phase = service.state.lock().await.snapshot().phase;
++        let generation = service.session_generation.load(Ordering::SeqCst);
++        assert!(service.data_plane.lock().await.is_none());
++        assert!(service.macos_reserved.lock().await.is_none());
++        let cancel = CancellationToken::new();
++        assert!(matches!(service.connect_prepared_route64(&selected, id, outer, inner, cancel.clone()).await,
++            Err(ControlServiceError::FeatureUnavailable(NOT_READY))));
++        let guard = service.mutation_lock.lock().await;
++        let mut future = Box::pin(service.connect_prepared_route64(&selected, id, outer, inner, cancel.clone()));
++        // Explicitly poll once under a held startup lock to prove real waiting.
++        std::future::poll_fn(|cx| {
++            assert!(future.as_mut().poll(cx).is_pending());
++            Poll::Ready(())
++        }).await;
++        cancel.cancel();
++        assert!(tokio::time::timeout(std::time::Duration::from_secs(1), future).await.unwrap().is_ok());
++        drop(guard);
++        assert!(service.connect_prepared_route64(&selected, id, outer, inner, cancel).await.is_ok());
++        assert_eq!(service.state.lock().await.snapshot().phase, phase);
++        assert_eq!(service.session_generation.load(Ordering::SeqCst), generation);
++        assert_eq!(service.config_snapshot().await, before);
++        assert_eq!(std::fs::read(dir.path().join("config.json")).unwrap(), persisted);
++        assert!(service.data_plane.lock().await.is_none());
++        assert!(service.macos_reserved.lock().await.is_none());
++    }
++}
+diff --git a/crates/usque-engine/src/lib.rs b/crates/usque-engine/src/lib.rs
+--- a/crates/usque-engine/src/lib.rs
++++ b/crates/usque-engine/src/lib.rs
+@@ -81,6 +81,8 @@
+ mod proton_vpn;
+ mod proxy_network;
+ mod routing;
++#[cfg(all(target_os = "macos", feature = "wireguard"))]
++mod route64_startup_selection;
+ mod scenarios;
+ mod sensitive_output;
+ mod vpngate;
