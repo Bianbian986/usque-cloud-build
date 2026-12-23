@@ -74,14 +74,14 @@ diff --git a/crates/usque-engine/src/route64_startup_selection.rs b/crates/usque
 +            _ = cancel.cancelled() => return Ok(None),
 +            guard = self.mutation_lock.lock() => guard,
 +        };
-+        selected.revalidate(&self.config.read().await, id, outer, inner)?;
++        selected.revalidate(&*self.config.read().await, id, outer, inner)?;
 +        let identity = tokio::select! {
 +            biased;
 +            _ = cancel.cancelled() => return Ok(None),
 +            result = self.load_warp_identity(id) => result?,
 +        };
 +        if cancel.is_cancelled() { return Ok(None); }
-+        selected.revalidate(&self.config.read().await, id, outer, inner)?;
++        selected.revalidate(&*self.config.read().await, id, outer, inner)?;
 +        if identity.provider() != &selected.provider { return Err(invalid()); }
 +        Ok(Some(usque_transport::MasqueTlsIdentity::from_warp_identity(&identity).map_err(ControlServiceError::Transport)?))
 +    }
