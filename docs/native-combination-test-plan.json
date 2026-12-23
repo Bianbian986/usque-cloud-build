@@ -1,0 +1,493 @@
+{
+  "schema": 1,
+  "title": "Native combined patch plan — TEST ONLY",
+  "upstream_repo": "GeorgeXie2333/usque-app",
+  "upstream_commit": "f0358c5638929e7ad76565fcbdf3a38270498bda",
+  "candidate_status": "staged static plan only; no combined compile, install, launch, real provider or release",
+  "evidence": {
+    "baseline": {
+      "repo_commit": "940f2569d8f182a4dda1fb1d09d43fac2c52b642",
+      "run_id": 51229779028,
+      "job_id": 158239967585,
+      "result": "combined arm64 app build and metadata/signature integrity only; no DMG or runtime acceptance",
+      "patches": [
+        "usque-dns-recovery.patch",
+        "macos-repeat-clean-disconnect.patch",
+        "macos-openvpn-purpose-deny.patch",
+        "macos-openvpn-dial-scope.patch",
+        "macos-openvpn-prepare-dispatch.patch",
+        "macos-startup-protection.patch",
+        "macos-standalone-guard-regression.patch",
+        "native-switch-pending-handoff.patch",
+        "native-switch-rejected-suspend.patch",
+        "native-split-conflicting-aliases.patch",
+        "native-split-answer-ttl.patch",
+        "native-split-question-family.patch",
+        "native-split-l4-route-regression.patch",
+        "native-split-route-trace.patch",
+        "macos-openvpn-stage-coordinator.patch",
+        "macos-openvpn-agent-prepare-bridge.patch",
+        "macos-openvpn-authenticated-wire-dispatch.patch",
+        "macos-openvpn-wire-positive.patch",
+        "macos-openvpn-profile-prepare.patch",
+        "openvpn-loopback-udp-interop.patch",
+        "openvpn-endpoint-socket.patch",
+        "macos-openvpn-import-to-dial.patch",
+        "macos-openvpn-import-auth-roundtrip.patch",
+        "route64-front-preflight.patch",
+        "native-switch-resume-dns-recovery.patch",
+        "native-switch-disconnect-retry-e2e.patch",
+        "route64-datagram-boundary.patch",
+        "route64-ipv6-udp-codec-roundtrip.patch",
+        "route64-wireguard-ipv6-datagram-roundtrip.patch",
+        "route64-local-outer-udp-roundtrip.patch",
+        "route64-masque-path-datagram-seam.patch",
+        "route64-wireguard-path-datagram-adapter.patch",
+        "route64-selected-owned-h3-connect-ip.patch",
+        "route64-owned-loopback-coordinator.patch",
+        "route64-staged-front-owner.patch",
+        "macos-openvpn-staged-socket-authorization.patch",
+        "macos-openvpn-engine-import-scope.patch",
+        "macos-openvpn-engine-owner-cleanup.patch",
+        "native-disable-upstream-update.patch",
+        "stale-settings-reconnect.patch",
+        "native-switch-report-cancelled-cleanup.patch",
+        "macos-native-ui-appearance.patch",
+        "macos-native-ui-controls.patch",
+        "macos-native-ui-home-diagnostics-test.patch",
+        "macos-native-ui-cleanup-status.patch",
+        "macos-native-ui-cleanup-diagnostics-action.patch",
+        "macos-native-ui-app-proxy-compatibility.patch",
+        "macos-native-home-dashboard-layout.patch",
+        "macos-native-settings-layout.patch"
+      ]
+    },
+    "openvpn": {
+      "repo_commit": "b897f51d4512ddbb0b4ed58e59be4b3cc7e8b6de",
+      "run_id": 51333389401,
+      "job_id": 158586061085,
+      "result": "two controlled actual Mac26 Agent+Engine fixture tests passed with shared Darwin pump; test features only",
+      "patches": [
+        "usque-dns-recovery.patch",
+        "macos-repeat-clean-disconnect.patch",
+        "macos-openvpn-purpose-deny.patch",
+        "macos-openvpn-dial-scope.patch",
+        "macos-openvpn-prepare-dispatch.patch",
+        "macos-startup-protection.patch",
+        "macos-standalone-guard-regression.patch",
+        "native-switch-pending-handoff.patch",
+        "native-switch-rejected-suspend.patch",
+        "macos-openvpn-stage-coordinator.patch",
+        "macos-openvpn-agent-prepare-bridge.patch",
+        "macos-openvpn-authenticated-wire-dispatch.patch",
+        "macos-openvpn-wire-positive.patch",
+        "macos-openvpn-profile-prepare.patch",
+        "macos-openvpn-staged-socket-authorization.patch",
+        "openvpn-loopback-udp-interop.patch",
+        "openvpn-endpoint-socket.patch",
+        "macos-openvpn-import-to-dial.patch",
+        "macos-openvpn-import-auth-roundtrip.patch",
+        "macos-openvpn-engine-import-scope.patch",
+        "macos-openvpn-engine-owner-cleanup.patch",
+        "macos-openvpn-engine-authenticated-agent-fd.patch",
+        "macos-openvpn-real-root-engine-dispatch.patch",
+        "macos-openvpn-real-utun-closure.patch",
+        "macos-openvpn-runtime-selection.patch",
+        "macos-openvpn-control-service-fixture.patch",
+        "macos-openvpn-shared-shutdown-owner.patch",
+        "macos-openvpn-standalone-status-ipc.patch",
+        "macos-openvpn-standalone-preview-entry.patch",
+        "macos-openvpn-standalone-ui-status.patch",
+        "macos-openvpn-standalone-preview-ui-entry.patch",
+        "macos-openvpn-live-app-engine-ipc.patch",
+        "macos-openvpn-local-ovpn-picker.patch",
+        "macos-openvpn-two-profile-reconnect.patch",
+        "macos-openvpn-reconnect-stream-receipt.patch",
+        "macos-openvpn-systemproxy-mixed-transition.patch",
+        "macos-openvpn-persistent-owner-health.patch",
+        "macos-openvpn-constrained-selection-lifecycle.patch",
+        "macos-openvpn-post-connected-runtime.patch",
+        "macos-openvpn-shared-darwin-pump.patch"
+      ]
+    },
+    "route64": {
+      "repo_commit": "d27bd197a07f6b5b180bdf2977b344d38eee3365",
+      "run_id": 51247588227,
+      "job_id": 158429712633,
+      "result": "controlled actual Agent+Engine WireGuard/H3 fixture passed, two tests; not real provider",
+      "patches": [
+        "usque-dns-recovery.patch",
+        "macos-repeat-clean-disconnect.patch",
+        "macos-openvpn-purpose-deny.patch",
+        "macos-openvpn-dial-scope.patch",
+        "macos-openvpn-prepare-dispatch.patch",
+        "macos-startup-protection.patch",
+        "macos-standalone-guard-regression.patch",
+        "native-switch-pending-handoff.patch",
+        "native-switch-rejected-suspend.patch",
+        "macos-openvpn-stage-coordinator.patch",
+        "macos-openvpn-agent-prepare-bridge.patch",
+        "macos-openvpn-authenticated-wire-dispatch.patch",
+        "macos-openvpn-wire-positive.patch",
+        "macos-openvpn-profile-prepare.patch",
+        "macos-openvpn-staged-socket-authorization.patch",
+        "openvpn-loopback-udp-interop.patch",
+        "openvpn-endpoint-socket.patch",
+        "macos-openvpn-import-to-dial.patch",
+        "macos-openvpn-import-auth-roundtrip.patch",
+        "macos-openvpn-engine-import-scope.patch",
+        "macos-openvpn-engine-owner-cleanup.patch",
+        "macos-openvpn-engine-authenticated-agent-fd.patch",
+        "macos-openvpn-real-root-engine-dispatch.patch",
+        "macos-route64-outer-scope.patch",
+        "route64-front-preflight.patch",
+        "route64-datagram-boundary.patch",
+        "route64-ipv6-udp-codec-roundtrip.patch",
+        "route64-wireguard-ipv6-datagram-roundtrip.patch",
+        "route64-local-outer-udp-roundtrip.patch",
+        "route64-masque-path-datagram-seam.patch",
+        "route64-wireguard-path-datagram-adapter.patch",
+        "route64-selected-owned-h3-connect-ip.patch",
+        "route64-owned-loopback-coordinator.patch",
+        "route64-staged-front-owner.patch",
+        "route64-staged-engine-owner.patch",
+        "macos-route64-root-engine.patch"
+      ]
+    },
+    "route64_selection": {
+      "repo_commit": "866815e08eadbaf254a47862fd1815d78fda21a5",
+      "run_id": 51309773727,
+      "job_id": 158505666276,
+      "result": "two staged selection tests passed; not registered startup or real provider",
+      "patches": [
+        "route64-front-preflight.patch",
+        "route64-startup-selection.patch"
+      ]
+    }
+  },
+  "order_strategy": "Apply Route64 real root stack, then staged selector, then OpenVPN stack remainder in original order, then baseline-only patches in original order. Keep per-patch exact blob and apply guards.",
+  "candidate_patches": [
+    {
+      "name": "usque-dns-recovery.patch",
+      "git_blob_sha1": "2eb1cb0befd5c046ff873dff51d6bfa8f40db339"
+    },
+    {
+      "name": "macos-repeat-clean-disconnect.patch",
+      "git_blob_sha1": "bb5a18ba78bb9e6f5816197804966709b71d338c"
+    },
+    {
+      "name": "macos-openvpn-purpose-deny.patch",
+      "git_blob_sha1": "1fa44f19cc98d670ae1391c3546be773976c6f76"
+    },
+    {
+      "name": "macos-openvpn-dial-scope.patch",
+      "git_blob_sha1": "308f6b72c33679dde2bf0ce72e4673e80488f828"
+    },
+    {
+      "name": "macos-openvpn-prepare-dispatch.patch",
+      "git_blob_sha1": "bf88401bdeda85ca87dbb5692f766cda777910fc"
+    },
+    {
+      "name": "macos-startup-protection.patch",
+      "git_blob_sha1": "8e6317c4d69db099541891968a392ce767cc601c"
+    },
+    {
+      "name": "macos-standalone-guard-regression.patch",
+      "git_blob_sha1": "a570395cf4e64fdd0a91783e50d114ee64424da4"
+    },
+    {
+      "name": "native-switch-pending-handoff.patch",
+      "git_blob_sha1": "ce0d0a0646bc751eaa96053c8ef10d73d9296359"
+    },
+    {
+      "name": "native-switch-rejected-suspend.patch",
+      "git_blob_sha1": "23e7939beb0fb386797e9d3f38394668ccf06755"
+    },
+    {
+      "name": "macos-openvpn-stage-coordinator.patch",
+      "git_blob_sha1": "264dd59953d3869d819ac8ad0cda102165fade94"
+    },
+    {
+      "name": "macos-openvpn-agent-prepare-bridge.patch",
+      "git_blob_sha1": "da397d763cf9d873373a27c6da93e61b6548e328"
+    },
+    {
+      "name": "macos-openvpn-authenticated-wire-dispatch.patch",
+      "git_blob_sha1": "1484fdc36ea2a00c356911877024fedb6ca7314a"
+    },
+    {
+      "name": "macos-openvpn-wire-positive.patch",
+      "git_blob_sha1": "5732df61d80da3af98147ced3c7dcb9ce4bbe0d1"
+    },
+    {
+      "name": "macos-openvpn-profile-prepare.patch",
+      "git_blob_sha1": "b95945d6f71f738cd0a4af02dabee5d6d97e7ba9"
+    },
+    {
+      "name": "macos-openvpn-staged-socket-authorization.patch",
+      "git_blob_sha1": "abf301175db183144b378af2f28d72acd7e7bf67"
+    },
+    {
+      "name": "openvpn-loopback-udp-interop.patch",
+      "git_blob_sha1": "909b74de016b2ff946bf1d63c37d1283afb4e0ce"
+    },
+    {
+      "name": "openvpn-endpoint-socket.patch",
+      "git_blob_sha1": "06d5268dd9725e4320a5835ccd3e939fc97c2acd"
+    },
+    {
+      "name": "macos-openvpn-import-to-dial.patch",
+      "git_blob_sha1": "75556ac7280f7b45108b2a07cdd922836e446828"
+    },
+    {
+      "name": "macos-openvpn-import-auth-roundtrip.patch",
+      "git_blob_sha1": "7cb1fc2f4df6d6dc41655ef57b3131f742c6137c"
+    },
+    {
+      "name": "macos-openvpn-engine-import-scope.patch",
+      "git_blob_sha1": "3bb6b52141b94306cb93d1e00f61a5e0ed2a534e"
+    },
+    {
+      "name": "macos-openvpn-engine-owner-cleanup.patch",
+      "git_blob_sha1": "a761044999b9774be147c2a069b5b1d2a3ec01a1"
+    },
+    {
+      "name": "macos-openvpn-engine-authenticated-agent-fd.patch",
+      "git_blob_sha1": "7cce9e623fa39cb6ebd59cd8440e9895d1353c0b"
+    },
+    {
+      "name": "macos-openvpn-real-root-engine-dispatch.patch",
+      "git_blob_sha1": "6d394d8e34d7a6be8f3e41850685cf426f6ceb99"
+    },
+    {
+      "name": "macos-route64-outer-scope.patch",
+      "git_blob_sha1": "b24ed412cd0d65d0e8e55f631b973528e9890bd7"
+    },
+    {
+      "name": "route64-front-preflight.patch",
+      "git_blob_sha1": "adc97fcc678568b4587a4202bbbcf29599b0e5f0"
+    },
+    {
+      "name": "route64-datagram-boundary.patch",
+      "git_blob_sha1": "21d2de9dfaf9b2f1f5114362baa874b342c1bb34"
+    },
+    {
+      "name": "route64-ipv6-udp-codec-roundtrip.patch",
+      "git_blob_sha1": "922c10dbab96147985dbbe4d1ed2dbda3208c5a5"
+    },
+    {
+      "name": "route64-wireguard-ipv6-datagram-roundtrip.patch",
+      "git_blob_sha1": "35302b0eef6d17a560934caf425057b8922a3c22"
+    },
+    {
+      "name": "route64-local-outer-udp-roundtrip.patch",
+      "git_blob_sha1": "72422188363d4916a2ebc31c1a6baa9a4fcd85e6"
+    },
+    {
+      "name": "route64-masque-path-datagram-seam.patch",
+      "git_blob_sha1": "c4f9470f3d525d89f1791e489a71fea9abf3a895"
+    },
+    {
+      "name": "route64-wireguard-path-datagram-adapter.patch",
+      "git_blob_sha1": "f861aada6b3d3d401f2e0e12439a2d3b1406f729"
+    },
+    {
+      "name": "route64-selected-owned-h3-connect-ip.patch",
+      "git_blob_sha1": "7c68159ff937cc5ba9123e34a32dcbce9918cd02"
+    },
+    {
+      "name": "route64-owned-loopback-coordinator.patch",
+      "git_blob_sha1": "54ac1794a70e1e309c0b1eb57640c538840d7dd5"
+    },
+    {
+      "name": "route64-staged-front-owner.patch",
+      "git_blob_sha1": "685814bdf3198fe53676a7f74db29fb19297ad15"
+    },
+    {
+      "name": "route64-staged-engine-owner.patch",
+      "git_blob_sha1": "36634936ca85149890895033c6f2db4f58e0f4c6"
+    },
+    {
+      "name": "macos-route64-root-engine.patch",
+      "git_blob_sha1": "1c52899a66a91bd0b95a14098496eae3b1e9adab"
+    },
+    {
+      "name": "route64-startup-selection.patch",
+      "git_blob_sha1": "daab9420af2b90e5213729de17cd6a2b94cc76e1"
+    },
+    {
+      "name": "macos-openvpn-real-utun-closure.patch",
+      "git_blob_sha1": "abbcea3dfdf1ddc04898c67675c127fb8b6ae90d"
+    },
+    {
+      "name": "macos-openvpn-runtime-selection.patch",
+      "git_blob_sha1": "1d28afc47e9d5ddcca9e9460203b028769938e55"
+    },
+    {
+      "name": "macos-openvpn-control-service-fixture.patch",
+      "git_blob_sha1": "d933a58ec55a4795a0d85baaedfd3a727daef047"
+    },
+    {
+      "name": "macos-openvpn-shared-shutdown-owner.patch",
+      "git_blob_sha1": "0d21a2881a7c7fd32bfeebd8a86e6ba47d7acdfe"
+    },
+    {
+      "name": "macos-openvpn-standalone-status-ipc.patch",
+      "git_blob_sha1": "89f04ccd1e93c8a04def43cbaa456b8d22086a19"
+    },
+    {
+      "name": "macos-openvpn-standalone-preview-entry.patch",
+      "git_blob_sha1": "024580b0035ecf166b0ad991b8c6e619fd2d192d"
+    },
+    {
+      "name": "macos-openvpn-standalone-ui-status.patch",
+      "git_blob_sha1": "55580c03e007be2553c042ca8952d477cb98d330"
+    },
+    {
+      "name": "macos-openvpn-standalone-preview-ui-entry.patch",
+      "git_blob_sha1": "6154233248bb3174a3ffb9e9956de48f33a340ae"
+    },
+    {
+      "name": "macos-openvpn-live-app-engine-ipc.patch",
+      "git_blob_sha1": "6cf112408481cf70be44a35140af6bd3a72a284f"
+    },
+    {
+      "name": "macos-openvpn-local-ovpn-picker.patch",
+      "git_blob_sha1": "6ed60a683a85135220fea02683b384a6aa51af5a"
+    },
+    {
+      "name": "macos-openvpn-two-profile-reconnect.patch",
+      "git_blob_sha1": "8b3fa8ad1df348c83e210707b5feece1a02b3c67"
+    },
+    {
+      "name": "macos-openvpn-reconnect-stream-receipt.patch",
+      "git_blob_sha1": "080a38f2b38c1e4fc4237dc1ad8c5344ba8d1797"
+    },
+    {
+      "name": "macos-openvpn-systemproxy-mixed-transition.patch",
+      "git_blob_sha1": "f56ea725ce54cc347a7e53bf8c1ea6bac94c21e1"
+    },
+    {
+      "name": "macos-openvpn-persistent-owner-health.patch",
+      "git_blob_sha1": "ebd67cb257f9758fee8650173e11a534e896e370"
+    },
+    {
+      "name": "macos-openvpn-constrained-selection-lifecycle.patch",
+      "git_blob_sha1": "0de3056e03273975cc944ebd31b6d7c7f3334abd"
+    },
+    {
+      "name": "macos-openvpn-post-connected-runtime.patch",
+      "git_blob_sha1": "472cf55a7842240ff8994e40dd9a60aa2a68f8a6"
+    },
+    {
+      "name": "macos-openvpn-shared-darwin-pump.patch",
+      "git_blob_sha1": "7e79a11caa6db80c3c93e12688bcbf97bd15182f"
+    },
+    {
+      "name": "native-split-conflicting-aliases.patch",
+      "git_blob_sha1": "a7172d7fe5f0e94e9334d4a65c3fe91b62112b43"
+    },
+    {
+      "name": "native-split-answer-ttl.patch",
+      "git_blob_sha1": "91f93851710a5dfd96c7be10a227423d56c33eda"
+    },
+    {
+      "name": "native-split-question-family.patch",
+      "git_blob_sha1": "90d93a1623eb913b50f8a0441d5c2e9c5d0d24ba"
+    },
+    {
+      "name": "native-split-l4-route-regression.patch",
+      "git_blob_sha1": "666c06de20b0ecce12198c2f22b3f3a7b1f5ce5a"
+    },
+    {
+      "name": "native-split-route-trace.patch",
+      "git_blob_sha1": "111f6872365920e21510f6e55ac57e9d7dc31fcf"
+    },
+    {
+      "name": "native-switch-resume-dns-recovery.patch",
+      "git_blob_sha1": "81d3f63df30755c770a116118b01dbbd8023b78d"
+    },
+    {
+      "name": "native-switch-disconnect-retry-e2e.patch",
+      "git_blob_sha1": "0171b262e37efcd1a6c1cfa7f678317cbb88b7ac"
+    },
+    {
+      "name": "native-disable-upstream-update.patch",
+      "git_blob_sha1": "c46d1f0b24ff311ad687ef8c9186d1352fa647bb"
+    },
+    {
+      "name": "stale-settings-reconnect.patch",
+      "git_blob_sha1": "491a8f3b36afdd78b655968e2782d60c0005e745"
+    },
+    {
+      "name": "native-switch-report-cancelled-cleanup.patch",
+      "git_blob_sha1": "d02aa9ded20cdee3c24ad9545a9ec6a91db08be7"
+    },
+    {
+      "name": "macos-native-ui-appearance.patch",
+      "git_blob_sha1": "415979a6d07803c6361ae0cc52d62e212d2fb648"
+    },
+    {
+      "name": "macos-native-ui-controls.patch",
+      "git_blob_sha1": "bb0c479e57b2b461906911ccc287854f90aa4346"
+    },
+    {
+      "name": "macos-native-ui-home-diagnostics-test.patch",
+      "git_blob_sha1": "f3ebd764e44bf772e43ceb1efecd2ef52edc0172"
+    },
+    {
+      "name": "macos-native-ui-cleanup-status.patch",
+      "git_blob_sha1": "469513f933f43c1ab9d4bb3785555a43419fe458"
+    },
+    {
+      "name": "macos-native-ui-cleanup-diagnostics-action.patch",
+      "git_blob_sha1": "cf6998b4cef99f385d1bbe04355df738c4d13ff9"
+    },
+    {
+      "name": "macos-native-ui-app-proxy-compatibility.patch",
+      "git_blob_sha1": "aea6fc0a868a5f810265a1482e24380dfd58666e"
+    },
+    {
+      "name": "macos-native-home-dashboard-layout.patch",
+      "git_blob_sha1": "bd829b6320dcfd4adeace71d076f37ca62bfe637"
+    },
+    {
+      "name": "macos-native-settings-layout.patch",
+      "git_blob_sha1": "eddcfb238ca0dee0a6c58e7e6dc4a677329d666c"
+    }
+  ],
+  "namespace_scripts": [
+    {
+      "path": "tools/prepare_macos_agent_namespace.py",
+      "git_blob_sha1": "9dc3ba4b8cf95354da7673f864b27051f81ebd3f"
+    },
+    {
+      "path": "tools/prepare_macos_user_namespace.py",
+      "git_blob_sha1": "9bfb28e03745bd7a3c69ccfc725021cff60cc824"
+    },
+    {
+      "path": "tools/prepare_macos_bundle_namespace.py",
+      "git_blob_sha1": "02f1cf808e82178f8968b01cf6a0291b8a0db03b"
+    },
+    {
+      "path": "tools/prepare_macos_native_brand.py",
+      "git_blob_sha1": "2a9114c6de9e73d9c45d10441ea3282b4db24076"
+    }
+  ],
+  "excluded_pending": [
+    "macos-route64-registered-startup-closure.patch",
+    "macos-route64-vault-startup-closure.patch",
+    "macos-openvpn-owned-endpoint-receipt.patch"
+  ],
+  "release_gates": [
+    "Baseline DMG independent successful checksum, read-only mounted manifest/actual signature and SPDX integrity verification first.",
+    "Then actual combined git apply --check and namespace guard checks in disposable pinned checkout.",
+    "Compile without macos-test-tun or other test bypass features; verify development flags never advertise production or automatic installation.",
+    "Run independent controlled combined mode-switch, routing, DNS, TUN and shutdown acceptance; actual authorized provider, app and installation/rollback acceptance remain separate.",
+    "Do not publish, install, or enable any unverified production mode."
+  ],
+  "limitations": [
+    "Nearest-offset exact-context simulation on 70 touched paths passed for this ordered source plan; that simulation is not git apply, not compilation, and not acceptance.",
+    "OpenVPN and Route64 isolated tests do not establish combined feature behavior."
+  ]
+}
