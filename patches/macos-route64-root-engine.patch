@@ -1,0 +1,602 @@
+diff --git a/crates/usque-transport/src/route64_fixture.rs b/crates/usque-transport/src/route64_fixture.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/usque-transport/src/route64_fixture.rs
+@@ -0,0 +1,149 @@
++//! Controlled local peer for the explicitly enabled hosted-root fixture only.
++use crate::chain_udp::{Reassembler, fragments};
++use crate::h2::MasqueTlsIdentity;
++use crate::h3_buffer::H3BufferFactory;
++use base64::Engine as _;
++use boringtun::{noise::{Tunn,TunnResult},x25519::{StaticSecret,PublicKey}};
++use std::{net::{SocketAddr,SocketAddrV6,Ipv4Addr},time::Duration};
++use tokio::net::UdpSocket;
++use tokio_util::sync::CancellationToken;
++use usque_core::{MasqueKeyPair,chain_exit::WireGuardIpv6Front};
++const MAX_PACKET: usize = 65535;
++pub fn prepare(endpoint: SocketAddr) -> (WireGuardIpv6Front, MasqueTlsIdentity, MasqueTlsIdentity,SocketAddrV6,SocketAddrV6) {
++    assert_eq!(std::env::var("USQUE_DISPOSABLE_MAC").as_deref(),Ok("1"));
++    assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(),Ok("true"));
++    assert_eq!(std::env::var("RUNNER_ENVIRONMENT").as_deref(),Ok("github-hosted"));
++    let local: SocketAddrV6 = "[2001:db8::1]:40000".parse().unwrap();
++    let remote: SocketAddrV6 = "[2001:db8::2]:443".parse().unwrap();
++    let client_key = MasqueKeyPair::generate();
++    let server_key = MasqueKeyPair::generate();
++    let client_identity = MasqueTlsIdentity::new(client_key.private_sec1_der().unwrap(), &server_key.public_spki_der().unwrap(),
++        Ipv4Addr::new(172,16,0,2), "2001:db8:1::2".parse().unwrap()).unwrap();
++    let server_identity = MasqueTlsIdentity::new(server_key.private_sec1_der().unwrap(), &client_key.public_spki_der().unwrap(),
++        Ipv4Addr::new(172,16,0,3), "2001:db8:1::3".parse().unwrap()).unwrap();
++    (profile(endpoint,remote),client_identity,server_identity,local,remote)
++}
++pub fn sample_packet() -> Vec<u8> {
++    let mut bytes=vec![0;128];
++    bytes[0]=0x45; bytes[2..4].copy_from_slice(&128u16.to_be_bytes());
++    bytes[8]=64;bytes[9]=17;
++    bytes[12..16].copy_from_slice(&[172,16,0,2]);bytes[16..20].copy_from_slice(&[172,16,0,3]);
++    bytes[20..22].copy_from_slice(&1234u16.to_be_bytes());bytes[22..24].copy_from_slice(&5678u16.to_be_bytes());
++    bytes[24..26].copy_from_slice(&108u16.to_be_bytes());bytes
++}
++fn profile(endpoint: SocketAddr, remote: SocketAddrV6) -> WireGuardIpv6Front {
++    let private = StaticSecret::from([1u8; 32]);
++    let peer_private = StaticSecret::from([2u8; 32]);
++    let enc = base64::engine::general_purpose::STANDARD;
++    let text = format!(
++        "[Interface]\nPrivateKey = {}\nAddress = 2001:db8::1/128\nMTU = 1280\n\n[Peer]\nPublicKey = {}\nEndpoint = {}\nAllowedIPs = 2001:db8::2/128",
++        enc.encode(private.to_bytes()), enc.encode(PublicKey::from(&peer_private).to_bytes()), endpoint);
++    WireGuardIpv6Front::prepare(&text, remote).ok().unwrap()
++}
++
++// This actor is reachable solely through the two connected local sockets.
++// It independently decrypts outer WireGuard packets, reassembles inner
++// IPv6 UDP, performs pinned QUIC CONNECT-IP, and returns authenticated IP.
++pub async fn controlled_peer(
++    socket: UdpSocket, local: SocketAddrV6, remote: SocketAddrV6,
++    identity: MasqueTlsIdentity, stop: CancellationToken,
++) -> usize {
++    let mut peer = Tunn::new(StaticSecret::from([2u8; 32]),
++        PublicKey::from(&StaticSecret::from([1u8; 32])), None, None, 2, None);
++    let (mut config, _) = crate::h3::quic_config(
++        &identity, crate::pmtu::family_udp_payload_ceiling(remote.into())).unwrap();
++    config.enable_pacing(false);
++    config.set_max_ack_delay(0);
++    let mut server = quiche::accept_with_buf_factory::<H3BufferFactory>(
++        &quiche::ConnectionId::from_ref(&[0x61; 20]), None,
++        remote.into(), local.into(), &mut config).unwrap();
++    let mut h3_config = quiche::h3::Config::new().unwrap();
++    h3_config.enable_extended_connect(true);
++    let mut http3 = None;
++    let mut received_initial = false;
++    let mut reassembler = Reassembler::default();
++    let mut datagrams = 0usize;
++    let mut fragment_id = 1u32;
++    let mut wire = vec![0u8; MAX_PACKET];
++    let mut outer = vec![0u8; MAX_PACKET + 256];
++    let mut encrypted = vec![0u8; MAX_PACKET + 256];
++    let mut plaintext = vec![0u8; MAX_PACKET + 256];
++    loop {
++        if server.is_established() && http3.is_none() {
++            http3 = Some(quiche::h3::Connection::with_transport(&mut server, &h3_config).unwrap());
++        }
++        if let Some(http3) = http3.as_mut() {
++            loop {
++                match http3.poll(&mut server) {
++                    Ok((stream, quiche::h3::Event::Headers { .. })) => {
++                        http3.send_response(&mut server, stream, &[
++                            quiche::h3::Header::new(b":status", b"200"),
++                            quiche::h3::Header::new(b"capsule-protocol", b"?1"),
++                        ], false).unwrap();
++                    }
++                    Ok(_) => {}
++                    Err(quiche::h3::Error::Done) => break,
++                    Err(error) => panic!("controlled H3 peer: {error:?}"),
++                }
++            }
++            loop {
++                match server.dgram_recv_buf() {
++                    Ok(datagram) => {
++                        server.dgram_send(datagram.as_ref()).unwrap();
++                        datagrams += 1;
++                    }
++                    Err(quiche::Error::Done) => break,
++                    Err(error) => panic!("controlled datagram receive: {error:?}"),
++                }
++            }
++        }
++        while received_initial {
++            match server.send(&mut wire) {
++                Ok((length, info)) => {
++                    assert_eq!(info.from, SocketAddr::V6(remote));
++                    assert_eq!(info.to, SocketAddr::V6(local));
++                    for fragment in fragments(remote, local, &wire[..length], fragment_id).unwrap() {
++                        let TunnResult::WriteToNetwork(bytes) = peer.encapsulate(&fragment, &mut encrypted) else {
++                            panic!("missing encrypted H3 reply");
++                        };
++                        assert_eq!(socket.send(bytes).await.unwrap(), bytes.len());
++                    }
++                    fragment_id += 1;
++                }
++                Err(quiche::Error::Done) => break,
++                Err(error) => panic!("controlled QUIC send: {error:?}"),
++            }
++        }
++        let timer = tokio::time::sleep(server.timeout().unwrap_or(Duration::from_secs(60)));
++        tokio::select! {
++            biased;
++            _ = stop.cancelled() => return datagrams,
++            n = socket.recv(&mut outer) => {
++                let n = n.unwrap();
++                let mut result = peer.decapsulate(None, &outer[..n], &mut plaintext);
++                loop {
++                    match result {
++                        TunnResult::WriteToNetwork(bytes) => {
++                            assert_eq!(socket.send(bytes).await.unwrap(), bytes.len());
++                        }
++                        TunnResult::WriteToTunnelV6(bytes, _) => {
++                            if let Some(body) = reassembler.receive(bytes, remote, local) {
++                                let mut udp = body.to_vec();
++                                received_initial = true;
++                                server.recv(&mut udp, quiche::RecvInfo {
++                                    from: local.into(), to: remote.into(),
++                                }).unwrap();
++                            }
++                            break;
++                        }
++                        TunnResult::WriteToTunnelV4(_, _) => panic!("unexpected inner IPv4 outer packet"),
++                        TunnResult::Done => break,
++                        TunnResult::Err(error) => panic!("controlled WireGuard peer: {error:?}"),
++                    }
++                    result = peer.decapsulate(None, &[], &mut plaintext);
++                }
++            }
++            _ = timer => server.on_timeout(),
++        }
++    }
++}
+diff --git a/crates/usque-transport/Cargo.toml b/crates/usque-transport/Cargo.toml
+--- a/crates/usque-transport/Cargo.toml
++++ b/crates/usque-transport/Cargo.toml
+@@ -10,7 +10,8 @@
+ [features]
+ default = []
+ fault-injection = []
+-wireguard = ["dep:boringtun", "dep:reqwest"]
++wireguard = ["dep:boringtun", "dep:reqwest"]
++route64-fixture = ["wireguard"]
+ 
+ [dependencies]
+ boring-sys = "=4.22.0"
+diff --git a/crates/usque-engine/Cargo.toml b/crates/usque-engine/Cargo.toml
+--- a/crates/usque-engine/Cargo.toml
++++ b/crates/usque-engine/Cargo.toml
+@@ -8,7 +8,7 @@
+ repository.workspace = true
+ 
+ [features]
+-macos-test-tun = []
++macos-test-tun = ["usque-transport/route64-fixture"]
+ default = ["wireguard"]
+ wireguard = ["usque-transport/wireguard"]
+ 
+diff --git a/crates/usque-transport/src/lib.rs b/crates/usque-transport/src/lib.rs
+--- a/crates/usque-transport/src/lib.rs
++++ b/crates/usque-transport/src/lib.rs
+@@ -76,7 +76,9 @@
+ #[cfg(feature = "wireguard")]
+ mod route64_front_session;
+ #[cfg(feature = "wireguard")]
+-pub use route64_front_session::Route64FrontSession;
++pub use route64_front_session::Route64FrontSession;
++#[cfg(all(target_os = "macos", feature = "route64-fixture"))]
++pub mod route64_fixture;
+ pub use system_proxy::{
+     SystemFlowAuthorizer, SystemFlowIntent, SystemFlowProtocol, SystemProxyRuntime,
+ };
+diff --git a/crates/usque-agent/src/macos/backend.rs b/crates/usque-agent/src/macos/backend.rs
+--- a/crates/usque-agent/src/macos/backend.rs
++++ b/crates/usque-agent/src/macos/backend.rs
+@@ -227,8 +227,8 @@
+         };
+         (retained, network.ok())
+     }
+-    #[cfg(test)]
+-    fn stage_route64_start(&mut self, fence: Fence, peer: SocketAddr) -> io::Result<()> {
++    #[cfg(test)]
++    pub(super) fn stage_route64_start(&mut self, fence: Fence, peer: SocketAddr) -> io::Result<()> {
+         self.require_certain()?;
+         if self.plan.is_some() || self.receipts.is_some() || self.standalone_stage.is_some()
+             || self.route64_stage.is_some() || fence.session.is_nil() || fence.configuration == 0
+diff --git a/crates/usque-engine/src/macos_socket.rs b/crates/usque-engine/src/macos_socket.rs
+--- a/crates/usque-engine/src/macos_socket.rs
++++ b/crates/usque-engine/src/macos_socket.rs
+@@ -200,9 +200,9 @@
+         }
+         let agent = self.agent.clone();
+         let fence = self.fence.clone();
+-        #[cfg(test)]
+-        let completion = if purpose == p::MacosSocketPurpose::OpenVpnEndpoint {
+-            self.standalone_release_observer.lock().map_err(|_| "release observer poisoned")?.take()
++        #[cfg(test)]
++        let completion = if matches!(purpose, p::MacosSocketPurpose::OpenVpnEndpoint | p::MacosSocketPurpose::Route64Outer) {
++            self.standalone_release_observer.lock().map_err(|_| "release observer poisoned")?.take()
+         } else {
+             None
+         };
+diff --git a/crates/usque-agent/src/macos/server.rs b/crates/usque-agent/src/macos/server.rs
+--- a/crates/usque-agent/src/macos/server.rs
++++ b/crates/usque-agent/src/macos/server.rs
+@@ -1546,7 +1546,262 @@
+             return Err(error);
+         }
+         check(state.backend_mut().preflight()? == physical, "network snapshot differs after disconnect")?;
+-        eprintln!("root Agent actual dispatcher and Engine authenticated packet closure verified");
+-        Ok(())
+-    }
+-}
++        eprintln!("root Agent actual dispatcher and Engine authenticated packet closure verified");
++        Ok(())
++    }
++
++    #[cfg(feature = "macos-test-tun")]
++    #[test]
++    #[ignore = "root-owned Route64 Agent and ordinary Engine test; disposable hosted macOS only"]
++    fn route64_real_root_agent_engine_dispatch() -> io::Result<()> {
++        use std::net::{SocketAddr, UdpSocket};
++        use std::os::fd::AsRawFd;
++        use std::os::unix::process::CommandExt;
++        use std::process::{Child, Command};
++        use std::time::Instant;
++
++        require_root()?;
++        let check = |condition, message: &'static str| -> io::Result<()> {
++            if condition { Ok(()) } else { Err(io::Error::other(message)) }
++        };
++        for (name, value) in [
++            ("USQUE_DISPOSABLE_MAC", "1"),
++            ("GITHUB_ACTIONS", "true"),
++            ("RUNNER_ENVIRONMENT", "github-hosted"),
++        ] {
++            check(std::env::var(name).as_deref() == Ok(value), "not an isolated hosted runner")?;
++        }
++        let ordinary_id = |name| -> io::Result<u32> {
++            std::env::var(name).ok().and_then(|s| s.parse().ok()).filter(|id| *id != 0)
++                .ok_or_else(|| io::Error::other("missing ordinary user identity"))
++        };
++        let uid = ordinary_id("SUDO_UID")?;
++        let gid = ordinary_id("SUDO_GID")?;
++        let binary = std::env::var_os("USQUE_REAL_ENGINE_TEST_BINARY")
++            .ok_or_else(|| io::Error::other("missing Engine test executable"))?;
++        let binary = std::path::PathBuf::from(binary);
++        let metadata = fs::symlink_metadata(&binary)?;
++        check(binary.is_absolute() && metadata.is_file() && metadata.uid() == uid
++            && metadata.mode() & 0o111 != 0, "unexpected Engine fixture executable")?;
++        let socket_path = Path::new(super::super::SOCKET_PATH);
++        check(!socket_path.exists(), "existing service socket must not be replaced")?;
++
++        // Initialization is allowed only in the fresh dedicated namespace
++        // prepared by the hosted-runner workflow, not an existing installation.
++        check(!Path::new(super::super::JOURNAL_PATH).exists()
++            && !Path::new(super::super::RESOURCE_PATH).exists(), "existing recovery records")?;
++        initialize_state()?;
++        let _single = super::super::journal::service_lock()?;
++        let mut state = open_state()?;
++        check(state.state().is_none() && state.backend().receipts().is_none(), "unclean baseline")?;
++        let physical = state.backend_mut().preflight()?;
++        let local_ip = physical.paths.iter().find(|p| p.address.is_ipv4())
++            .ok_or_else(|| io::Error::other("no physical IPv4 path"))?.address;
++        let service = Mutex::new(Service {
++            proxy: Some(SystemProxy::open()?),
++            state: Some(state),
++            failure: p::MacosFailure::Unspecified,
++            owner_connection: None,
++            network_generation: 1,
++        });
++        let fence: p::MacosFence = Fence {
++            session: Uuid::new_v4(), configuration: 1, network: 1,
++        }.into();
++        let controlled_peer = UdpSocket::bind((local_ip, 0))?;
++        let endpoint = controlled_peer.local_addr()?;
++        let peer_fd = controlled_peer.as_raw_fd();
++
++        struct ChildGuard(Child);
++        impl Drop for ChildGuard {
++            fn drop(&mut self) {
++                if !matches!(self.0.try_wait(), Ok(Some(_))) {
++                    let _ = self.0.kill();
++                    let _ = self.0.wait();
++                }
++            }
++        }
++        struct SocketGuard<'a> { path: &'a Path, dev: u64, ino: u64 }
++        impl Drop for SocketGuard<'_> {
++            fn drop(&mut self) {
++                if let Ok(m) = fs::symlink_metadata(self.path)
++                    && m.file_type().is_socket() && m.uid() == 0 && m.dev() == self.dev && m.ino() == self.ino
++                {
++                    let _ = fs::remove_file(self.path);
++                }
++            }
++        }
++        let listener = UnixListener::bind(socket_path)?;
++        let m = fs::symlink_metadata(socket_path)?;
++        let _socket = SocketGuard { path: socket_path, dev: m.dev(), ino: m.ino() };
++        std::os::unix::fs::chown(socket_path, Some(0), Some(gid))?;
++        fs::set_permissions(socket_path, fs::Permissions::from_mode(0o660))?;
++        listener.set_nonblocking(true)?;
++        let mut command = Command::new(&binary);
++        // SAFETY: pre-exec uses only credential syscalls and errno. The parent
++        // remains root; the exact spawned child PID is still audited below.
++        unsafe {
++            command.pre_exec(move || {
++                if libc::fcntl(peer_fd, libc::F_SETFD, 0) == -1 { return Err(io::Error::last_os_error()); }
++                if libc::setgroups(1, &gid) != 0
++                    || libc::setgid(gid) != 0 || libc::setuid(uid) != 0
++                {
++                    return Err(io::Error::last_os_error());
++                }
++                Ok(())
++            });
++        }
++        let mut child = ChildGuard(command
++            .args(["--ignored", "--exact", "macos_agent::request_tests::route64_real_root_agent_child",
++                "--test-threads=1", "--nocapture", "--color=never"])
++            // Darwin may clear the supplementary group list when Command::uid
++            // is used, losing the group credential required by the private
++            // mode-0660 socket. Install only the selected group, then drop all
++            // root UID/GID credentials in the child before exec.
++            .env("USQUE_REAL_ENGINE_TEST", "1")
++            .env("USQUE_REAL_ENGINE_GID", gid.to_string())
++            .env("USQUE_REAL_ENGINE_UID", uid.to_string())
++            .env("USQUE_REAL_ENGINE_IP", local_ip.to_string())
++            .env("USQUE_REAL_ENGINE_SESSION", &fence.session_id)
++            .env("USQUE_ROUTE64_PEER_FD", peer_fd.to_string())
++            .spawn()?);
++        drop(controlled_peer);
++
++        let run = (|| -> io::Result<()> {
++            let deadline = Instant::now() + Duration::from_secs(10);
++            let stream = loop {
++                match listener.accept() {
++                    Ok((stream, _)) => break stream,
++                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
++                        if child.0.try_wait()?.is_some() || Instant::now() >= deadline {
++                            return Err(io::Error::other("Engine fixture did not connect"));
++                        }
++                        thread::sleep(Duration::from_millis(20));
++                    }
++                    Err(e) => return Err(e),
++                }
++            };
++            stream.set_nonblocking(false)?;
++            stream.set_read_timeout(Some(Duration::from_secs(20)))?;
++            stream.set_write_timeout(Some(Duration::from_secs(5)))?;
++            let peer = darwin_fd::peer_identity(&stream)?;
++            check(peer.audit_token[1] == uid && peer.audit_token[3] == uid
++                && peer.audit_token[5] == child.0.id() && peer.audit_token[7] != 0,
++                "unexpected test client audit identity")?;
++            let owner = Owner { uid, pid: peer.audit_token[5], pid_version: peer.audit_token[7] };
++            let connection = Uuid::new_v4();
++            let mut sequence = 0;
++            let mut lease = None;
++            let mut startup_rules = String::new();
++            // Initial Status, test-only root scope, owned Status, exact descriptor,
++            // ReleaseSocket (after native worker shutdown), Disconnect, clean Status.
++            for step in 0..6 {
++                let frame = darwin_fd::receive_frame(&stream, peer)?;
++                check(frame.descriptor.is_none() && darwin_fd::peer_identity(&stream)? == peer,
++                    "invalid test frame identity/descriptor")?;
++                let request: p::AgentRequest = decode_frame(bytes::Bytes::from(frame.bytes.clone()))
++                    .map_err(io::Error::other)?;
++                let Some(agent_request::Payload::Macos(body)) = request.payload else {
++                    return Err(denied());
++                };
++                match (step, body.operation.ok_or_else(denied)?) {
++                    (0 | 1 | 5, Op::Status(_)) => {}
++                    (2, Op::CreateSocket(value)) => {
++                        check(value.fence.as_ref() == Some(&fence)
++                            && value.remote_endpoint.parse::<SocketAddr>().ok() == Some(endpoint)
++                            && value.protocol == 17 && value.purpose == p::MacosSocketPurpose::Route64Outer as i32,
++                            "unexpected descriptor authorization request")?;
++                    }
++                    (3, Op::ReleaseSocket(value)) => {
++                        check(value.fence.as_ref() == Some(&fence) && Some(value.lease_id) == lease,
++                            "wrong release identity")?;
++                    }
++                    (4, Op::Disconnect(value)) => check(value == fence, "wrong disconnect fence")?,
++                    _ => return Err(io::Error::other("unexpected Route64 Engine request order")),
++                }
++                // Exercise the actual request validation, service dispatch,
++                // transaction ownership, native socket factory and descriptor reply.
++                let (response, descriptor) = dispatch_authenticated_frame(
++                    frame.bytes, &mut sequence, false, owner, connection, &service,
++                )?;
++                let Some(agent_response::Payload::Macos(reply)) = response.payload.as_ref() else {
++                    return Err(denied());
++                };
++                check(reply.failure == 0, "Agent rejected Route64 Engine operation")?;
++                {
++                    let mut service = service.lock().map_err(|_| denied())?;
++                    let state = service.state.as_mut().ok_or_else(denied)?;
++                    match (step, reply.payload.as_ref()) {
++                        (0 | 5, Some(Reply::Status(status))) => {
++                            check(status.phase == p::AgentPhase::Clean as i32 && status.fence.is_none()
++                                && !status.recovery_pending && !status.system_proxy_active
++                                && !status.system_proxy_recovery_pending && !status.protection_retained
++                                && state.state().is_none() && state.backend().receipts().is_none(),
++                                "Agent did not report genuinely clean state")?;
++                        }
++                        (1, Some(Reply::Status(status))) => {
++                            check(status.fence.as_ref() == Some(&fence) && status.caller_owns_transaction
++                                && status.phase == p::AgentPhase::Preparing as i32, "ownership not confirmed")?;
++                        }
++                        (2, Some(Reply::Descriptor(info))) => {
++                            check(descriptor.is_some() && info.fence.as_ref() == Some(&fence)
++                                && info.remote_endpoint.parse::<SocketAddr>().ok() == Some(endpoint)
++                                && info.lease_id != 0 && info.protocol == 17, "wrong real Agent descriptor reply")?;
++                            lease = Some(info.lease_id);
++                            let rules = &state.backend().receipts().and_then(|r| r.pf.as_ref())
++                                .ok_or_else(denied)?.intended_rules;
++                            check(*rules != startup_rules, "descriptor did not add a PF permit")?;
++                            state.backend_mut().verify_protection()?;
++                        }
++                        (3, Some(Reply::Empty(_))) => {
++                            let rules = &state.backend().receipts().and_then(|r| r.pf.as_ref())
++                                .ok_or_else(denied)?.intended_rules;
++                            check(*rules == startup_rules, "released UDP permit survived")?;
++                            state.backend_mut().verify_protection()?;
++                        }
++                        (4, Some(Reply::Empty(_))) =>
++                            check(state.state().is_none() && state.backend().receipts().is_none(),
++                                "disconnect did not clear transaction")?,
++                        _ => return Err(io::Error::other("unexpected Agent response")),
++                    }
++                }
++                if step == 0 {
++                    // Test-only root staging after the actual clean Status, bound to the exact audited owner.
++                    let mut service = service.lock().map_err(|_| denied())?;
++                    let state = service.state.as_mut().ok_or_else(denied)?;
++                    let exact = Fence::try_from(fence.clone())?;
++                    state.backend_mut().stage_route64_start(exact, endpoint)?;
++                    state.prepare(owner, exact, false)?;
++                    let receipt = state.backend().receipts().ok_or_else(denied)?;
++                    check(receipt.control_api_candidates.is_empty() && receipt.interface.is_none(), "unexpected WARP or tunnel resource")?;
++                    startup_rules = receipt.pf.as_ref().ok_or_else(denied)?.intended_rules.clone();
++                    state.backend_mut().verify_protection()?;
++                    service.owner_connection = Some(connection);
++                }
++                darwin_fd::send_frame(&stream, &encode_frame(&response).map_err(io::Error::other)?,
++                    descriptor.as_ref())?;
++            }
++            let deadline = Instant::now() + Duration::from_secs(10);
++            loop {
++                if let Some(status) = child.0.try_wait()? {
++                    check(status.success(), "Engine authenticated transport test failed")?;
++                    break;
++                }
++                check(Instant::now() < deadline, "Engine fixture did not exit after disconnect")?;
++                thread::sleep(Duration::from_millis(20));
++            }
++            Ok(())
++        })();
++        drop(child);
++        let mut service = service.into_inner().map_err(|_| denied())?;
++        let state = service.state.as_mut().ok_or_else(denied)?;
++        if let Err(error) = run {
++            state.recover_as_administrator().map_err(|recover| io::Error::other(format!(
++                "Engine fixture failed: {error}; administrator recovery incomplete: {recover}"
++            )))?;
++            return Err(error);
++        }
++        check(state.backend_mut().preflight()? == physical, "network snapshot differs after disconnect")?;
++        eprintln!("root Agent actual dispatcher and Engine Route64 closure verified");
++        Ok(())
++    }
++}
+diff --git a/crates/usque-engine/src/macos_agent/request_tests.rs b/crates/usque-engine/src/macos_agent/request_tests.rs
+--- a/crates/usque-engine/src/macos_agent/request_tests.rs
++++ b/crates/usque-engine/src/macos_agent/request_tests.rs
+@@ -854,6 +854,102 @@
+     timeout(Duration::from_secs(5), released).await.unwrap().unwrap().unwrap();
+     client.empty(Operation::Disconnect(fence)).await.unwrap();
+     assert!(clean(&client.status().await.unwrap()));
+-    client.abandon();
+-    eprintln!("ordinary Engine verified authenticated OpenVPN IP roundtrip and real Agent cleanup");
+-}
++    client.abandon();
++    eprintln!("ordinary Engine verified authenticated OpenVPN IP roundtrip and real Agent cleanup");
++}
++
++#[cfg(all(feature = "macos-test-tun", feature = "wireguard"))]
++#[tokio::test]
++#[ignore = "spawned solely by root-owned hosted Route64 Agent fixture"]
++async fn route64_real_root_agent_child() {
++    use tokio::time::timeout;
++    use tokio_util::sync::CancellationToken;
++
++    for (name, value) in [
++        ("USQUE_REAL_ENGINE_TEST", "1"),
++        ("USQUE_DISPOSABLE_MAC", "1"),
++        ("GITHUB_ACTIONS", "true"),
++        ("RUNNER_ENVIRONMENT", "github-hosted"),
++    ] {
++        assert_eq!(std::env::var(name).as_deref(), Ok(value));
++    }
++    let uid: u32 = std::env::var("USQUE_REAL_ENGINE_UID").unwrap().parse().unwrap();
++    assert_ne!(uid, 0);
++    assert_eq!(unsafe { libc::geteuid() }, uid);
++    assert_eq!(unsafe { libc::getuid() }, uid);
++    let gid: u32 = std::env::var("USQUE_REAL_ENGINE_GID").unwrap().parse().unwrap();
++    assert_eq!(unsafe { libc::getegid() }, gid);
++    assert_eq!(unsafe { libc::getgid() }, gid);
++    let metadata = fs::symlink_metadata(SOCKET_PATH).expect("fixture socket metadata");
++    assert_eq!(metadata.uid(), 0);
++    assert_eq!(metadata.gid(), gid);
++    assert_eq!(metadata.mode() & 0o777, 0o660);
++    trusted_socket().expect("fixture socket and root-parent trust preflight");
++    use std::os::fd::{FromRawFd, OwnedFd};
++    use usque_transport::{PhysicalSocketPurpose, SocketProtector, Route64FrontSession};
++    let peer_fd: i32 = std::env::var("USQUE_ROUTE64_PEER_FD").unwrap().parse().unwrap();
++    // SAFETY: root fixture passes only the dedicated UDP descriptor through exec.
++    let peer = std::net::UdpSocket::from(unsafe { OwnedFd::from_raw_fd(peer_fd) });
++    let endpoint = peer.local_addr().unwrap();
++    assert_eq!(endpoint.ip().to_string(), std::env::var("USQUE_REAL_ENGINE_IP").unwrap());
++    peer.set_nonblocking(true).unwrap();
++    let peer = tokio::net::UdpSocket::from_std(peer).unwrap();
++    // Use the actual Engine's socket checks and Darwin connection, not local_pair
++    // or a simulated descriptor reply.
++    let client = MacAgentClient::connect().await.expect("connect to scoped root-owned socket");
++    let before = client.status().await.unwrap();
++    assert!(clean(&before) && before.preflight_passed);
++    let network = before.physical_network.unwrap();
++    let fence = p::MacosFence {
++        session_id: std::env::var("USQUE_REAL_ENGINE_SESSION").unwrap(),
++        configuration: 1,
++        network: network.generation,
++    };
++    let protector = crate::macos_socket::MacSocketProtector::new(
++        client.clone(), fence.clone(), &network, vec![], None,
++    ).unwrap();
++    let prepared = client.status().await.unwrap();
++    assert_eq!(prepared.fence.as_ref(), Some(&fence));
++    assert!(prepared.caller_owns_transaction);
++    assert_eq!(prepared.phase, p::AgentPhase::Preparing as i32);
++    assert!(protector.prepare_udp(endpoint, PhysicalSocketPurpose::Route64Outer, fence.network - 1).await.is_err());
++    let released = protector.observe_next_standalone_release();
++    let (socket, lease) = protector.prepare_udp(endpoint, PhysicalSocketPurpose::Route64Outer, fence.network).await.unwrap();
++    let local = socket.local_addr().unwrap();
++    socket.set_nonblocking(true).unwrap();
++    peer.connect(local).await.unwrap();
++    let socket = tokio::net::UdpSocket::from_std(socket).unwrap();
++    let generation = fence.network;
++    let stop = CancellationToken::new();
++    let (profile, identity, server_identity, inner_local, inner_remote) =
++        usque_transport::route64_fixture::prepare(endpoint);
++    let halt_peer = CancellationToken::new();
++    let actor = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
++        usque_transport::route64_fixture::controlled_peer(peer, inner_local,
++            inner_remote, server_identity, halt_peer.clone())));
++    let mut slot = crate::route64_front_slot::FrontSlot::default();
++    let owner = Route64FrontSession::start(profile, socket, lease, generation,
++        inner_local.port(), stop.clone()).await.unwrap();
++    assert!(slot.publish(owner, generation).is_ok());
++    assert!(slot.active(generation + 1).is_none());
++    let owner = slot.active(generation).unwrap();
++    timeout(Duration::from_secs(8), owner.attach_h3(generation, "owned-path.test", &identity,
++        1280, usque_core::CongestionControlAlgorithm::default(), stop.clone())).await.unwrap().unwrap();
++    let packet = usque_transport::route64_fixture::sample_packet();
++    assert!(owner.send_packet(generation + 1, &packet).await.is_err());
++    timeout(Duration::from_secs(3), owner.send_packet(generation, &packet)).await.unwrap().unwrap();
++    let response = timeout(Duration::from_secs(3), owner.receive_packet(generation)).await.unwrap().unwrap();
++    assert_eq!(response.as_ref(), packet.as_slice());
++    assert!(slot.stop(generation + 1).await.is_err());
++    timeout(Duration::from_secs(5), slot.stop(generation)).await.unwrap().unwrap();
++    assert!(slot.is_empty());
++    slot.stop(generation).await.unwrap();
++    // Await the actual asynchronous root Agent ReleaseSocket acknowledgement.
++    timeout(Duration::from_secs(5), released).await.unwrap().unwrap().unwrap();
++    halt_peer.cancel();
++    assert_eq!(timeout(Duration::from_secs(2), actor).await.unwrap().unwrap(), 1);
++    client.empty(Operation::Disconnect(fence)).await.unwrap();
++    assert!(clean(&client.status().await.unwrap()));
++    client.abandon();
++    eprintln!("ordinary Engine verified authenticated Route64 WG/H3 IP roundtrip and real Agent cleanup");
++}
