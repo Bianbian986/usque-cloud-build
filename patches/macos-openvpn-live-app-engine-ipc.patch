@@ -1,0 +1,167 @@
+diff --git a/crates/usque-engine/src/macos_agent/request_tests.rs b/crates/usque-engine/src/macos_agent/request_tests.rs
+--- a/crates/usque-engine/src/macos_agent/request_tests.rs
++++ b/crates/usque-engine/src/macos_agent/request_tests.rs
+@@ -804,6 +804,51 @@
+     *service.standalone_preview_fixture.lock().await = Some(StandalonePreviewFixture {
+         profile_id, raw: imported.clone(), peer: Some(peer), prepared: None,
+     });
++    // A single-run integration uses the production authenticated Mac IPC
++    // listener and an independently running Flutter App test. No mock reply.
++    // The other (in-process) root fixture is unchanged when this variable is absent.
++    if let Some(path) = std::env::var_os("USQUE_APP_ENGINE_IPC_DIR") {
++        use crate::macos_ipc::MacOsIpcServer;
++        use std::os::unix::fs::MetadataExt;
++        let path = std::path::PathBuf::from(path);
++        let metadata = fs::symlink_metadata(&path).unwrap();
++        assert_eq!(path.parent(), Some(std::path::Path::new("/private/tmp")));
++        assert!(path.file_name().unwrap().to_string_lossy().starts_with("aether-ipc."));
++        assert!(metadata.is_dir() && metadata.uid() == uid && metadata.mode() & 0o777 == 0o700);
++        assert!(path.join("app-ready").is_file());
++        assert!(!path.join("profile").exists() && !path.join("done").exists());
++        let socket = path.join("engine.sock");
++        let server = MacOsIpcServer::bind(socket.clone()).await.unwrap();
++        let service = Arc::new(service);
++        let serving = service.clone();
++        let task = tokio::spawn(async move { server.serve(serving).await });
++        // The App starts only after both real sockets have been bound.
++        fs::write(path.join("profile.tmp"), profile_id.to_string()).unwrap();
++        fs::rename(path.join("profile.tmp"), path.join("profile")).unwrap();
++        let completion = tokio::time::timeout(Duration::from_secs(25), async {
++            while !path.join("done").is_file() {
++                tokio::time::sleep(Duration::from_millis(20)).await;
++            }
++        }).await;
++        if completion.is_err() {
++            let _ = service.disconnect_confirmed().await;
++        }
++        assert!(completion.is_ok(), "Flutter App did not confirm a cleaned connection");
++        assert!(service.gate_startup_cancel.lock().await.is_cancelled());
++        assert!(service.standalone_preview_fixture.lock().await.is_none());
++        assert!(service.standalone_fixture_owner.lock().await.is_none());
++        assert!(service.disconnect_owners.lock().await.is_empty());
++        assert!(service.data_plane.lock().await.is_none());
++        assert_eq!(service.event_snapshot().await.standalone_openvpn_phase, 0);
++        assert_eq!(service.config_snapshot().await, config);
++        assert_eq!(service.session_generation.load(Ordering::SeqCst), generation);
++        task.abort();
++        let _ = task.await;
++        assert!(!socket.exists());
++        assert!(!crate::macos_ipc::event_socket_path(&socket).exists());
++        eprintln!("real MacOS authenticated IPC served Flutter App import/confirm/connect/status/shared Stop and exact cleanup");
++        return;
++    }
+     use usque_ipc::v1::{self, control_request, control_response, StandaloneOpenVpnPreviewOperation as Action};
+     async fn command(service: &crate::ControlService, id: Uuid, action: Action, confirmed: bool) -> v1::ControlResponse {
+         let request = v1::ControlRequest {
+diff --git a/apps/usque_gui/lib/services/desktop_engine_transport.dart b/apps/usque_gui/lib/services/desktop_engine_transport.dart
+--- a/apps/usque_gui/lib/services/desktop_engine_transport.dart
++++ b/apps/usque_gui/lib/services/desktop_engine_transport.dart
+@@ -88,6 +88,30 @@
+        _isTestTransport = true,
+        _fixedEndpoint = 'test-endpoint';
+ 
++  /// Hosted disposable integration only: use the real macOS Unix exchange,
++  /// bypassing process spawn, never supplying an arbitrary production endpoint.
++  @visibleForTesting
++  DesktopEngineTransport.forFixtureSocket(String socket)
++    : _testExchange = null,
++      _testEnsureStarted = null,
++      _testRawEvents = null,
++      _testSupportsSnapshotEvents = false,
++      _testRequestIdFactory = null,
++      _testSelectDiagnostics = null,
++      _testSelectWarpSecret = null,
++      _isTestTransport = true,
++      _fixedEndpoint = socket {
++    const preview = bool.fromEnvironment('USQUE_STANDALONE_OPENVPN_PREVIEW');
++    final directory = Platform.environment['USQUE_APP_ENGINE_IPC_DIR'];
++    if (!preview || !Platform.isMacOS || Platform.environment['GITHUB_ACTIONS'] != 'true' ||
++        Platform.environment['USQUE_DISPOSABLE_MAC'] != '1' ||
++        Platform.environment['RUNNER_ENVIRONMENT'] != 'github-hosted' ||
++        directory == null || !directory.startsWith('/private/tmp/aether-ipc.') ||
++        socket != '$directory/engine.sock') {
++      throw const EngineException('STANDALONE_PREVIEW_UNAVAILABLE', 'Hosted fixture socket required.');
++    }
++  }
++
+   static const MethodChannel _nativeTransport = MethodChannel(
+     'io.github.georgexie2333.usque/engine',
+   );
+diff --git a/apps/usque_gui/test/native_standalone_openvpn_live_ipc_test.dart b/apps/usque_gui/test/native_standalone_openvpn_live_ipc_test.dart
+new file mode 100644
+--- /dev/null
++++ b/apps/usque_gui/test/native_standalone_openvpn_live_ipc_test.dart
+@@ -0,0 +1,73 @@
++import 'dart:async';
++import 'dart:io';
++
++import 'package:flutter/foundation.dart';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:usque/models/app_models.dart';
++import 'package:usque/services/desktop_engine_client.dart';
++import 'package:usque/services/desktop_engine_transport.dart';
++import 'package:usque/services/engine_client.dart';
++import 'package:usque/state/app_controller.dart';
++
++void main() {
++  TestWidgetsFlutterBinding.ensureInitialized();
++  test('Flutter App to real authenticated Engine socket and root Agent standalone OpenVPN', () async {
++    expect(standaloneOpenVpnPreviewEnabled, isTrue);
++    expect(Platform.isMacOS, isTrue);
++    expect(Platform.environment['GITHUB_ACTIONS'], 'true');
++    expect(Platform.environment['RUNNER_ENVIRONMENT'], 'github-hosted');
++    expect(Platform.environment['USQUE_DISPOSABLE_MAC'], '1');
++    final path = Platform.environment['USQUE_APP_ENGINE_IPC_DIR']!;
++    expect(path, startsWith('/private/tmp/aether-ipc.'));
++    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
++    addTearDown(() => debugDefaultTargetPlatformOverride = null);
++    final dir = Directory(path);
++    expect(dir.existsSync(), isTrue);
++    expect(File('$path/profile').existsSync(), isFalse);
++    await File('$path/app-ready').writeAsString('ready', flush: true);
++    final deadline = DateTime.now().add(const Duration(seconds: 45));
++    final profile = File('$path/profile');
++    while (!profile.existsSync() && DateTime.now().isBefore(deadline)) {
++      await Future<void>.delayed(const Duration(milliseconds: 20));
++    }
++    expect(profile.existsSync(), isTrue);
++    final fixtureId = (await profile.readAsString()).trim();
++    expect(fixtureId, matches(RegExp(r'^[a-f0-9-]{36}$')));
++    // Actual DesktopEngineTransport.exchangeFrame uses Darwin Unix Socket
++    // connect/readFrame. This constructor only bypasses spawning an installed
++    // app and accepts the isolated current-user fixture socket on hosted CI.
++    final client = DesktopEngineClient.forTest(
++      transport: DesktopEngineTransport.forFixtureSocket('$path/engine.sock'),
++    );
++    final app = AppController(client);
++    addTearDown(app.dispose);
++    final before = await client.snapshot();
++    expect(before.standaloneOpenVpnPhase, StandaloneOpenVpnPhase.absent);
++    expect(before.transport, isNull);
++    const i = StandaloneOpenVpnPreviewAction.importProfile;
++    const c = StandaloneOpenVpnPreviewAction.connect;
++    const x = StandaloneOpenVpnPreviewAction.cancelImport;
++    expect(await app.standalonePreviewCommand(fixtureId, c, confirmed: true), isFalse);
++    expect(await app.standalonePreviewCommand(fixtureId, i), isTrue);
++    expect(app.standalonePreviewImportedId, fixtureId);
++    expect(await app.standalonePreviewCommand(fixtureId, c), isFalse);
++    expect(await app.standalonePreviewCommand(fixtureId, x), isTrue);
++    expect(app.standalonePreviewImportedId, isNull);
++    expect(await app.standalonePreviewCommand(fixtureId, c, confirmed: true), isFalse);
++    expect(await app.standalonePreviewCommand(fixtureId, i), isTrue);
++    expect(await app.standalonePreviewCommand(fixtureId, c, confirmed: true), isTrue);
++    expect(app.snapshot.standaloneOpenVpnPhase, StandaloneOpenVpnPhase.connected);
++    expect(app.snapshot.transport, isNull);
++    final connected = await client.snapshot();
++    expect(connected.standaloneOpenVpnPhase, StandaloneOpenVpnPhase.connected);
++    await app.disconnect();
++    expect(app.snapshot.standaloneOpenVpnPhase, StandaloneOpenVpnPhase.absent);
++    final clean = await client.snapshot();
++    expect(clean.standaloneOpenVpnPhase, StandaloneOpenVpnPhase.absent);
++    expect(clean.phase, ConnectionPhase.disconnected);
++    expect(clean.errorCode, isNull);
++    await File('$path/done').writeAsString('clean', flush: true);
++    // ignore: avoid_print
++    print('Flutter App actual Unix IPC import/cancel/confirm/Connected/Stop/clean GetStatus verified');
++  }, timeout: const Timeout(Duration(seconds: 90)));
++}
