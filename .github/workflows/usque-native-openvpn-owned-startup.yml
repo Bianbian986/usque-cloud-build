@@ -1,0 +1,196 @@
+name: Native edition - OpenVPN exact owned startup and early cleanup
+on:
+  push:
+    branches: [dev/usque-native-edition]
+    paths:
+      - 'patches/macos-openvpn-owned-startup-cleanup.patch'
+      - '.github/workflows/usque-native-openvpn-owned-startup.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  real-agent-engine:
+    name: ${{ matrix.os }} real Agent dispatcher and ordinary Engine
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26]
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      USQUE_DISPOSABLE_MAC: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GeorgeXie2333/usque-app
+          ref: f0358c5638929e7ad76565fcbdf3a38270498bda
+          path: upstream
+          persist-credentials: false
+      - name: Apply pinned standalone and authenticated transport fixtures
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_ACTIONS" = true
+          test "$(uname -m)" = arm64
+          test "$(git rev-parse HEAD)" = f0358c5638929e7ad76565fcbdf3a38270498bda
+          apply_patch() {
+            git apply --check "$GITHUB_WORKSPACE/patches/$1"
+            git apply "$GITHUB_WORKSPACE/patches/$1"
+          }
+          apply_patch usque-dns-recovery.patch
+          apply_patch macos-repeat-clean-disconnect.patch
+          apply_patch macos-openvpn-purpose-deny.patch
+          apply_patch macos-openvpn-dial-scope.patch
+          apply_patch macos-openvpn-prepare-dispatch.patch
+          apply_patch macos-startup-protection.patch
+          apply_patch macos-standalone-guard-regression.patch
+          apply_patch native-switch-pending-handoff.patch
+          apply_patch native-switch-rejected-suspend.patch
+          apply_patch macos-openvpn-stage-coordinator.patch
+          apply_patch macos-openvpn-agent-prepare-bridge.patch
+          apply_patch macos-openvpn-authenticated-wire-dispatch.patch
+          apply_patch macos-openvpn-wire-positive.patch
+          apply_patch macos-openvpn-profile-prepare.patch
+          apply_patch macos-openvpn-staged-socket-authorization.patch
+          apply_patch openvpn-loopback-udp-interop.patch
+          apply_patch openvpn-endpoint-socket.patch
+          apply_patch macos-openvpn-import-to-dial.patch
+          apply_patch macos-openvpn-import-auth-roundtrip.patch
+          apply_patch macos-openvpn-engine-import-scope.patch
+          apply_patch macos-openvpn-engine-owner-cleanup.patch
+          apply_patch macos-openvpn-engine-authenticated-agent-fd.patch
+          apply_patch macos-openvpn-real-root-engine-dispatch.patch
+          apply_patch macos-openvpn-real-utun-closure.patch
+          apply_patch macos-openvpn-runtime-selection.patch
+          apply_patch macos-openvpn-control-service-fixture.patch
+          apply_patch macos-openvpn-shared-shutdown-owner.patch
+          apply_patch macos-openvpn-standalone-status-ipc.patch
+          apply_patch macos-openvpn-standalone-preview-entry.patch
+          apply_patch macos-openvpn-standalone-ui-status.patch
+          apply_patch macos-openvpn-standalone-preview-ui-entry.patch
+          apply_patch macos-openvpn-live-app-engine-ipc.patch
+          apply_patch macos-openvpn-local-ovpn-picker.patch
+          apply_patch macos-openvpn-two-profile-reconnect.patch
+          apply_patch macos-openvpn-reconnect-stream-receipt.patch
+          apply_patch macos-openvpn-systemproxy-mixed-transition.patch
+          apply_patch macos-openvpn-persistent-owner-health.patch
+          apply_patch macos-openvpn-constrained-selection-lifecycle.patch
+          apply_patch macos-openvpn-post-connected-runtime.patch
+          apply_patch macos-openvpn-shared-darwin-pump.patch
+          apply_patch macos-openvpn-owned-endpoint-receipt.patch
+          apply_patch macos-openvpn-owned-startup-cleanup.patch
+          git diff --check
+          python3 "$GITHUB_WORKSPACE/tools/prepare_macos_agent_namespace.py" .
+          rustup toolchain install 1.97.1 --profile minimal
+      - name: Build test-only root dispatcher, ordinary Engine and recovery binary
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.97.1 check --locked -p usque-engine --lib
+          cargo +1.97.1 test --locked -p usque-engine --features macos-test-tun --lib --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/real-engine-build.jsonl"
+          cargo +1.97.1 test --locked -p usque-agent --features macos-test-tun --lib --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/real-agent-build.jsonl"
+          cargo +1.97.1 build --locked -p usque-agent --features macos-test-tun --bin usque-agent
+      - name: Prepare pinned Flutter test runtime before privileged fixture
+        working-directory: upstream/apps/usque_gui
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="$RUNNER_TEMP/flutter"
+          git init "$sdk"
+          git -C "$sdk" fetch --depth 1 https://github.com/flutter/flutter.git "refs/tags/3.44.7:refs/tags/3.44.7"
+          git -C "$sdk" checkout --detach "refs/tags/3.44.7"
+          test "$(git -C "$sdk" rev-parse HEAD)" = 84fc5cbb223bc12f83d65b647ff8a56caf779ffd
+          "$sdk/bin/flutter" --suppress-analytics pub get --enforce-lockfile
+      - name: Live Flutter App to authenticated Engine IPC and root Agent
+        working-directory: upstream
+        shell: bash
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$USQUE_DISPOSABLE_MAC" = 1
+          test "$GITHUB_ACTIONS" = true
+          test "$(id -u)" != 0
+          test "$(uname -s)" = Darwin
+          engine=$(jq -ers 'map(select(.reason == "compiler-artifact" and (.target.kind | index("lib")) and (.target.name == "usque_engine" or .target.name == "usque-engine") and .profile.test and .executable != null)) | if length == 1 then .[0].executable else error("expected one Engine test binary") end' "$RUNNER_TEMP/real-engine-build.jsonl")
+          agent=$(jq -ers 'map(select(.reason == "compiler-artifact" and (.target.kind | index("lib")) and (.target.name == "usque_agent" or .target.name == "usque-agent") and .profile.test and .executable != null)) | if length == 1 then .[0].executable else error("expected one Agent test binary") end' "$RUNNER_TEMP/real-agent-build.jsonl")
+          test -x "$engine"
+          test -x "$agent"
+          "$engine" standalone_prepare_cancel_after_agent_acquisition_retires_exact_owner --test-threads=1 --nocapture
+          # Only a fresh, dedicated namespace on a hosted runner may be used.
+          sudo -n test ! -e '/Library/PrivilegedHelperTools/com.usque.agent'
+          sudo -n test ! -e '/Library/Application Support/Usque/Agent'
+          helper='/Library/PrivilegedHelperTools/com.aetherlink.native.agent'
+          data='/Library/Application Support/AetherLinkNative'
+          sudo -n test ! -e "$helper"
+          sudo -n test ! -e "$data"
+          sudo -n /usr/bin/install -d -o root -g wheel -m 0755 "$helper"
+          sudo -n /usr/bin/install -d -o root -g wheel -m 0755 "$data"
+          sudo -n /usr/bin/install -d -o root -g wheel -m 0700 "$data/Agent"
+          sudo -n /usr/bin/install -o root -g wheel -m 0755 target/debug/usque-agent "$helper/usque-agent"
+          ipc=$(mktemp -d /private/tmp/aether-ipc.XXXXXX)
+          chmod 0700 "$ipc"
+          app_log="$RUNNER_TEMP/live-flutter.txt"
+          (
+            cd apps/usque_gui
+            USQUE_APP_ENGINE_RUNTIME_FAULT=1 USQUE_APP_ENGINE_PROXY_TRANSITION=1 USQUE_APP_ENGINE_RECONNECT=1 USQUE_APP_ENGINE_IPC_DIR="$ipc" "$RUNNER_TEMP/flutter/bin/flutter" --suppress-analytics test --no-pub --dart-define=USQUE_STANDALONE_OPENVPN_PREVIEW=true test/native_standalone_openvpn_live_ipc_test.dart
+          ) > "$app_log" 2>&1 &
+          app_pid=$!
+          cleanup_app() {
+            if kill -0 "$app_pid" 2>/dev/null; then kill "$app_pid" 2>/dev/null || true; fi
+            wait "$app_pid" 2>/dev/null || true
+            cat "$app_log" || true
+            # Only fixture-owned ordinary files. Never remove an unconfirmed live socket.
+            rm -f "$ipc/app-ready" "$ipc/profile" "$ipc/profile.tmp" "$ipc/done" "$ipc/engine.lock" "$ipc/fixture.ovpn" "$ipc/wrong.ovpn" "$ipc/cycle-one-clean" "$ipc/fixture-next.ovpn" "$ipc/profile-next" "$ipc/profile-next.tmp" "$ipc/runtime-fault"
+            rmdir "$ipc" 2>/dev/null || true
+          }
+          trap cleanup_app EXIT
+          # Ensure Flutter is actually executing its test before starting the
+          # root fixture's strict Agent connection deadline.
+          ready=0
+          for i in $(seq 1 90); do
+            if test -f "$ipc/app-ready"; then ready=1; break; fi
+            kill -0 "$app_pid" 2>/dev/null || break
+            sleep 1
+          done
+          test "$ready" = 1
+          name=macos::server::tests::standalone_openvpn_real_root_agent_engine_dispatch
+          python3 tool/macos_tun_deadline.py sudo -n env USQUE_DISPOSABLE_MAC=1 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted USQUE_APP_ENGINE_RUNTIME_FAULT=1 USQUE_APP_ENGINE_PROXY_TRANSITION=1 USQUE_APP_ENGINE_RECONNECT=1 USQUE_APP_ENGINE_IPC_DIR="$ipc" USQUE_REAL_ENGINE_TEST_BINARY="$engine" "$agent" --ignored --exact "$name" --test-threads=1 --nocapture --color=never 2>&1 | tee "$RUNNER_TEMP/root-agent-engine.txt"
+          wait "$app_pid"
+          test -f "$ipc/done"
+          grep -F 'real local ovpn through official picker event: cancelled/wrong extension/wrong content rejected, import/cancel/reimport/permission/connect/Stop verified' "$app_log"
+          test "$(grep -Fc 'registered selected OpenVPN fixture parsed from actual IPC file bytes' "$RUNNER_TEMP/root-agent-engine.txt")" -eq 4
+          test "$(grep -Fc 'ordinary live Flutter socket received authenticated UDP after Connected' "$app_log")" -eq 2
+          test "$(grep -Fc 'exact standalone endpoint descriptor and operation-local release receipt acquired together' "$RUNNER_TEMP/root-agent-engine.txt")" -eq 2
+          test "$(grep -Fc 'shared bounded Darwin TUN pump owns authenticated standalone OpenVPN generation' "$RUNNER_TEMP/root-agent-engine.txt")" -eq 2
+          test "$(grep -Fc 'shared OpenVPN packet bridge joined before exact Agent cleanup' "$RUNNER_TEMP/root-agent-engine.txt")" -eq 2
+          grep -F 'actual child driver exit retired Connected before Stop' "$app_log"
+          grep -F 'standalone runtime exit retired Connected before explicit Stop:' "$RUNNER_TEMP/root-agent-engine.txt"
+          grep -F 'rejected replacement revoked prior App and Engine selection before Agent mutation' "$app_log"
+          grep -F 'Flutter App actual Unix IPC import/cancel/confirm/Connected/Stop/clean GetStatus verified' "$app_log"
+          grep -F '1 test passed.' "$app_log"
+          grep -F 'real MacOS authenticated IPC served Flutter App import/confirm/connect/status/shared Stop and exact cleanup' "$RUNNER_TEMP/root-agent-engine.txt"
+          test "$(grep -Fc 'ordinary application received reversed OpenVPN UDP service reply through kernel utun' "$RUNNER_TEMP/root-agent-engine.txt")" -eq 2
+          grep -F 'audited standalone cycle 1 restored exact baseline' "$RUNNER_TEMP/root-agent-engine.txt"
+          grep -F 'audited standalone cycle 2 restored exact baseline' "$RUNNER_TEMP/root-agent-engine.txt"
+          grep -F 'native HTTP/HTTPS SystemProxy active loopback readback verified' "$RUNNER_TEMP/root-agent-engine.txt"
+          grep -F 'native SystemProxy exact previous preferences restored before second OpenVPN' "$RUNNER_TEMP/root-agent-engine.txt"
+          grep -F 'real Engine native SystemProxy lease and local HTTP response restored via shared shutdown' "$RUNNER_TEMP/root-agent-engine.txt"
+          grep -F 'live App confirmed actual native SystemProxy transition and clean shared Stop before second OpenVPN profile' "$app_log"
+          grep -F 'second distinct standalone fixture registered only after first clean owner' "$RUNNER_TEMP/root-agent-engine.txt"
+          grep -F 'same live Flutter App/Engine switched distinct local ovpn profile after clean Stop; stale and competing requests denied; second clean Stop verified' "$app_log"
+          grep -F 'root Agent actual dispatcher and Engine authenticated packet closure verified' "$RUNNER_TEMP/root-agent-engine.txt"
+          test "$(grep -Fc 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/root-agent-engine.txt")" -eq 2
+          test ! -e "$ipc/engine.sock"
+          test ! -e "$ipc/engine.sock.events"
+          sudo -n test ! -e "$helper/control.sock"
+          sudo -n test ! -e '/Library/PrivilegedHelperTools/com.usque.agent'
+          sudo -n test ! -e '/Library/Application Support/Usque/Agent'
