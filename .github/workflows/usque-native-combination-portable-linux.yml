@@ -1,0 +1,41 @@
+name: Native edition - exact combination portable compile (Linux)
+on:
+  push:
+    branches: [dev/usque-native-edition]
+    paths:
+      - '.github/workflows/usque-native-combination-portable-linux.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-exact-combination-linux-portable
+  cancel-in-progress: false
+jobs:
+  portable-compile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GeorgeXie2333/usque-app
+          ref: f0358c5638929e7ad76565fcbdf3a38270498bda
+          path: upstream
+          persist-credentials: false
+      - name: Install pinned Rust toolchain for compile only
+        run: rustup toolchain install 1.97.1 --profile minimal
+      - name: Reconcile exact manifest and compile ordinary portable Engine and Agent
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_ACTIONS" = true
+          test "$(uname -s)" = Linux
+          test "$(id -u)" != 0
+          python3 tools/check_native_combination_plan.py --validate-only
+          python3 tools/check_native_combination_reconciled.py upstream --compile-linux-portable
+          echo "Linux ordinary compile only; no Mac compile or runtime acceptance."
