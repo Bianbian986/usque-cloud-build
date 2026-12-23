@@ -33,6 +33,8 @@ jobs:
           test "$(git rev-parse HEAD)" = f0358c5638929e7ad76565fcbdf3a38270498bda
           git apply --check "$GITHUB_WORKSPACE/patches/standalone-openvpn-vault-snapshot.patch"
           git apply "$GITHUB_WORKSPACE/patches/standalone-openvpn-vault-snapshot.patch"
+          git apply --check "$GITHUB_WORKSPACE/patches/standalone-openvpn-vault-revalidate.patch"
+          git apply "$GITHUB_WORKSPACE/patches/standalone-openvpn-vault-revalidate.patch"
           git diff --check
           rustup toolchain install 1.97.1 --profile minimal
           cargo +1.97.1 test --locked -p usque-core --lib standalone_password_snapshot_binds_encrypted_record_and_operation -- --test-threads=1 | tee "$RUNNER_TEMP/vault-snapshot.txt"
