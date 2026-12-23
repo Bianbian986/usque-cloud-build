@@ -84,5 +84,5 @@ jobs:
           test "$(git -C "$sdk" rev-parse HEAD)" = "$FLUTTER_COMMIT"
           "$sdk/bin/flutter" --suppress-analytics pub get --enforce-lockfile
           "$sdk/bin/flutter" --suppress-analytics test --no-pub test/native_standalone_openvpn_status_test.dart test/native_standalone_openvpn_entry_test.dart
-          "$sdk/bin/flutter" --suppress-analytics test --no-pub --dart-define=USQUE_STANDALONE_OPENVPN_PREVIEW=true test/native_standalone_openvpn_status_test.dart
+          "$sdk/bin/flutter" --suppress-analytics test --no-pub --dart-define=USQUE_STANDALONE_OPENVPN_PREVIEW=true test/native_standalone_openvpn_status_test.dart test/native_standalone_openvpn_entry_test.dart
           "$sdk/bin/flutter" --suppress-analytics test --no-pub test/native_macos_home_cleanup_test.dart test/native_macos_home_diagnostics_test.dart
