@@ -1,0 +1,199 @@
+diff --git a/crates/usque-agent/src/macos/server.rs b/crates/usque-agent/src/macos/server.rs
+--- a/crates/usque-agent/src/macos/server.rs
++++ b/crates/usque-agent/src/macos/server.rs
+@@ -1359,6 +1359,12 @@
+             session: Uuid::new_v4(), configuration: 1, network: 1,
+         }.into();
+         let profile_id = Uuid::new_v4().to_string();
++        let reconnect = std::env::var("USQUE_APP_ENGINE_RECONNECT").as_deref() == Ok("1");
++        check(!reconnect || std::env::var_os("USQUE_APP_ENGINE_IPC_DIR").is_some(), "reconnect fixture requires live App")?;
++        let next_fence: p::MacosFence = Fence {
++            session: Uuid::new_v4(), configuration: 1, network: 1,
++        }.into();
++        let next_profile = Uuid::new_v4().to_string();
+ 
+         struct ChildGuard(Child);
+         impl Drop for ChildGuard {
+@@ -1411,9 +1417,14 @@
+             .env("USQUE_REAL_ENGINE_IP", local_ip.to_string())
+             .env("USQUE_REAL_ENGINE_SESSION", &fence.session_id)
+             .env("USQUE_REAL_ENGINE_PROFILE", &profile_id)
++            .env("USQUE_REAL_ENGINE_SESSION_NEXT", &next_fence.session_id)
++            .env("USQUE_REAL_ENGINE_PROFILE_NEXT", &next_profile)
+             .spawn()?);
+ 
+         let run = (|| -> io::Result<()> {
++            for attempt in 0..if reconnect { 2 } else { 1 } {
++            let fence = if attempt == 0 { fence.clone() } else { next_fence.clone() };
++            let profile_id = if attempt == 0 { profile_id.clone() } else { next_profile.clone() };
+             let deadline = Instant::now() + Duration::from_secs(10);
+             let stream = loop {
+                 match listener.accept() {
+@@ -1538,6 +1549,18 @@
+                 darwin_fd::send_frame(&stream, &encode_frame(&response).map_err(io::Error::other)?,
+                     descriptor.as_ref())?;
+             }
++            drop(stream);
++            // Every cycle must clean exact owner, route, DNS and PF state
++            // before the next independently audited session may enter.
++            {
++                let mut service = service.lock().map_err(|_| denied())?;
++                let state = service.state.as_mut().ok_or_else(denied)?;
++                check(state.state().is_none() && state.backend().receipts().is_none()
++                    && state.backend_mut().preflight()? == physical,
++                    "standalone cycle did not restore network baseline")?;
++            }
++            if reconnect { eprintln!("audited standalone cycle {} restored exact baseline", attempt + 1); }
++            }
+             let deadline = Instant::now() + Duration::from_secs(10);
+             loop {
+                 if let Some(status) = child.0.try_wait()? {
+diff --git a/crates/usque-engine/src/lib.rs b/crates/usque-engine/src/lib.rs
+--- a/crates/usque-engine/src/lib.rs
++++ b/crates/usque-engine/src/lib.rs
+@@ -2831,8 +2831,12 @@
+             if let Some(peer) = standalone_fixture {
+                 let expected = std::env::var("USQUE_REAL_ENGINE_PROFILE").ok()
+                     .and_then(|id| Uuid::parse_str(&id).ok());
+-                if startup_lock.is_none()
+-                    || expected != Some(profile_id)
++                let next = if std::env::var("USQUE_APP_ENGINE_RECONNECT").as_deref() == Ok("1") {
++                    std::env::var("USQUE_REAL_ENGINE_PROFILE_NEXT").ok()
++                        .and_then(|id| Uuid::parse_str(&id).ok())
++                } else { None };
++                if startup_lock.is_none()
++                    || (expected != Some(profile_id) && next != Some(profile_id))
+                     || peer.local_addr().ok() != Some(_exact_peer)
+                     || std::env::var("USQUE_REAL_ENGINE_TEST").as_deref() != Ok("1")
+                     || std::env::var("USQUE_DISPOSABLE_MAC").as_deref() != Ok("1")
+diff --git a/crates/usque-engine/src/macos_agent/request_tests.rs b/crates/usque-engine/src/macos_agent/request_tests.rs
+--- a/crates/usque-engine/src/macos_agent/request_tests.rs
++++ b/crates/usque-engine/src/macos_agent/request_tests.rs
+@@ -817,6 +817,25 @@
+         assert!(metadata.is_dir() && metadata.uid() == uid && metadata.mode() & 0o777 == 0o700);
+         assert!(path.join("app-ready").is_file());
+         assert!(!path.join("profile").exists() && !path.join("done").exists());
++        let reconnect = std::env::var("USQUE_APP_ENGINE_RECONNECT").as_deref() == Ok("1");
++        let second = if reconnect {
++            // Prebind a distinct local peer while the first is still registered
++            // so its endpoint cannot be reused; no Agent mutation yet.
++            let peer = tokio::net::UdpSocket::bind((local_ip, 0)).await.unwrap();
++            let second_endpoint = peer.local_addr().unwrap();
++            assert_ne!(second_endpoint, endpoint);
++            let second_profile = Uuid::parse_str(&std::env::var("USQUE_REAL_ENGINE_PROFILE_NEXT").unwrap()).unwrap();
++            assert_ne!(second_profile, profile_id);
++            let text = imported.configuration.replace(
++                &format!("remote {} {}", endpoint.ip(), endpoint.port()),
++                &format!("remote {} {}", second_endpoint.ip(), second_endpoint.port()),
++            );
++            assert_ne!(text, imported.configuration);
++            Some(StandalonePreviewFixture {
++                profile_id: second_profile, raw: ImportSecrets::new(text),
++                peer: Some(peer), prepared: None,
++            })
++        } else { None };
+         let socket = path.join("engine.sock");
+         let server = MacOsIpcServer::bind(socket.clone()).await.unwrap();
+         let service = Arc::new(service);
+@@ -834,7 +853,27 @@
+         drop(file);
+         fs::write(path.join("profile.tmp"), profile_id.to_string()).unwrap();
+         fs::rename(path.join("profile.tmp"), path.join("profile")).unwrap();
+-        let completion = tokio::time::timeout(Duration::from_secs(25), async {
++        let completion = tokio::time::timeout(Duration::from_secs(40), async {
++            if let Some(second) = second {
++                while !path.join("cycle-one-clean").is_file() {
++                    tokio::time::sleep(Duration::from_millis(20)).await;
++                }
++                assert!(service.gate_startup_cancel.lock().await.is_cancelled());
++                assert!(service.standalone_preview_fixture.lock().await.is_none());
++                assert!(service.standalone_fixture_owner.lock().await.is_none());
++                assert!(service.disconnect_owners.lock().await.is_empty());
++                assert_eq!(service.event_snapshot().await.standalone_openvpn_phase, 0);
++                let next_id = second.profile_id;
++                let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
++                    .open(path.join("fixture-next.ovpn")).unwrap();
++                file.write_all(second.raw.configuration.as_bytes()).unwrap();
++                file.sync_all().unwrap();
++                drop(file);
++                *service.standalone_preview_fixture.lock().await = Some(second);
++                fs::write(path.join("profile-next.tmp"), next_id.to_string()).unwrap();
++                fs::rename(path.join("profile-next.tmp"), path.join("profile-next")).unwrap();
++                eprintln!("second distinct standalone fixture registered only after first clean owner");
++            }
+             while !path.join("done").is_file() {
+                 tokio::time::sleep(Duration::from_millis(20)).await;
+             }
+@@ -946,7 +985,10 @@
+     assert!(clean(&before) && before.preflight_passed);
+     let network = before.physical_network.unwrap();
+     let fence = p::MacosFence {
+-        session_id: std::env::var("USQUE_REAL_ENGINE_SESSION").unwrap(),
++        session_id: if std::env::var("USQUE_APP_ENGINE_RECONNECT").as_deref() == Ok("1")
++            && std::env::var("USQUE_REAL_ENGINE_PROFILE_NEXT").ok().and_then(|id| Uuid::parse_str(&id).ok()) == Some(profile_id) {
++            std::env::var("USQUE_REAL_ENGINE_SESSION_NEXT").unwrap()
++        } else { std::env::var("USQUE_REAL_ENGINE_SESSION").unwrap() },
+         configuration: 1,
+         network: network.generation,
+     };
+diff --git a/apps/usque_gui/test/native_standalone_openvpn_live_ipc_test.dart b/apps/usque_gui/test/native_standalone_openvpn_live_ipc_test.dart
+--- a/apps/usque_gui/test/native_standalone_openvpn_live_ipc_test.dart
++++ b/apps/usque_gui/test/native_standalone_openvpn_live_ipc_test.dart
+@@ -56,6 +56,7 @@
+     const picker = MethodChannel('io.github.georgexie2333.usque/engine');
+     var selected = 0;
+     var pickerCalls = 0;
++    final reconnect = Platform.environment['USQUE_APP_ENGINE_RECONNECT'] == '1';
+     messenger.setMockMethodCallHandler(picker, (call) async {
+       expect(call.method, 'readChainConfigurations');
+       pickerCalls++;
+@@ -63,6 +64,7 @@
+         0 => <Object?>[],
+         1 => <Object?>[{'name': 'fixture.txt', 'bytes': bytes}],
+         2 => <Object?>[{'name': 'wrong.ovpn', 'bytes': await wrong.readAsBytes()}],
++        4 => <Object?>[{'name': 'fixture-next.ovpn', 'bytes': await File('$path/fixture-next.ovpn').readAsBytes()}],
+         _ => <Object?>[{'name': 'fixture.ovpn', 'bytes': await fixture.readAsBytes()}],
+       };
+     });
+@@ -97,6 +99,41 @@
+     expect(clean.standaloneOpenVpnPhase, StandaloneOpenVpnPhase.absent);
+     expect(clean.phase, ConnectionPhase.disconnected);
+     expect(clean.errorCode, isNull);
++    if (reconnect) {
++      // A second real session must not reuse or overwrite the first owner.
++      // Repeated Stop on already-clean Engine is safe and does not open a
++      // second Agent connection or create a new transaction.
++      final repeated = await client.disconnect();
++      expect(repeated.standaloneOpenVpnPhase, StandaloneOpenVpnPhase.absent);
++      expect(repeated.phase, ConnectionPhase.disconnected);
++      await File('$path/cycle-one-clean').writeAsString('clean', flush: true);
++      final next = File('$path/profile-next');
++      final nextDeadline = DateTime.now().add(const Duration(seconds: 8));
++      while (!next.existsSync() && DateTime.now().isBefore(nextDeadline)) {
++        await Future<void>.delayed(const Duration(milliseconds: 20));
++      }
++      expect(next.existsSync(), isTrue);
++      final secondId = (await next.readAsString()).trim();
++      expect(secondId, isNot(fixtureId));
++      // A consumed stale profile can't claim the newly registered owner.
++      selected = 4;
++      expect(await app.standalonePreviewImportFile(fixtureId), isFalse);
++      expect(app.standalonePreviewImportedId, isNull);
++      expect(await app.standalonePreviewImportFile(secondId), isTrue);
++      expect(await app.standalonePreviewCommand(secondId, c), isFalse);
++      expect(await app.standalonePreviewCommand(secondId, c, confirmed: true), isTrue);
++      expect((await client.snapshot()).standaloneOpenVpnPhase, StandaloneOpenVpnPhase.connected);
++      // Real IPC direct competing Import is denied even if GUI check is bypassed.
++      await expectLater(client.standaloneOpenVpnPreview(secondId, StandaloneOpenVpnPreviewAction.importProfile), throwsA(isA<EngineException>()));
++      expect((await client.snapshot()).standaloneOpenVpnPhase, StandaloneOpenVpnPhase.connected);
++      await app.disconnect();
++      final secondClean = await client.snapshot();
++      expect(secondClean.standaloneOpenVpnPhase, StandaloneOpenVpnPhase.absent);
++      expect(secondClean.phase, ConnectionPhase.disconnected);
++      expect(secondClean.errorCode, isNull);
++      // ignore: avoid_print
++      print('same live Flutter App/Engine switched distinct local ovpn profile after clean Stop; stale and competing requests denied; second clean Stop verified');
++    }
+     await File('$path/done').writeAsString('clean', flush: true);
+     // ignore: avoid_print
+     print('real local ovpn through official picker event: cancelled/wrong extension/wrong content rejected, import/cancel/reimport/permission/connect/Stop verified');
