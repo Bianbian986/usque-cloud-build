@@ -1,0 +1,265 @@
+diff --git a/crates/usque-engine/src/standalone_openvpn_selection.rs b/crates/usque-engine/src/standalone_openvpn_selection.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/usque-engine/src/standalone_openvpn_selection.rs
+@@ -0,0 +1,95 @@
++//! Constrained standalone OpenVPN import/selection. This owns only validated
++//! in-memory configuration and exact requested peer identity; it opens no
++//! sockets, loads no WARP identity and is not reachable in production.
++use std::net::SocketAddr;
++use usque_core::chain_exit::{ImportSecrets, StandaloneOpenVpnProfile};
++use uuid::Uuid;
++use crate::ControlServiceError;
++
++pub(crate) struct StandaloneSelection {
++    id: Uuid,
++    peer: SocketAddr,
++    prepared: Option<StandaloneOpenVpnProfile>,
++}
++
++impl StandaloneSelection {
++    pub(crate) fn new(id: Uuid, peer: SocketAddr) -> Self {
++        Self { id, peer, prepared: None }
++    }
++
++    fn require_identity(&self, id: Uuid, peer: SocketAddr) -> Result<(), ControlServiceError> {
++        if id != self.id || peer != self.peer {
++            return Err(ControlServiceError::InvalidRequest("standalone selection identity mismatch".into()));
++        }
++        Ok(())
++    }
++
++    pub(crate) fn cancel(&mut self, id: Uuid, peer: SocketAddr) -> Result<(), ControlServiceError> {
++        self.require_identity(id, peer)?;
++        self.prepared = None;
++        Ok(())
++    }
++
++    pub(crate) fn import_bytes(&mut self, id: Uuid, peer: SocketAddr, bytes: &[u8]) -> Result<(), ControlServiceError> {
++        // A replacement import either becomes the new exact profile or
++        // invalidates the old selection. A stale identity cannot touch it.
++        self.cancel(id, peer)?;
++        if bytes.is_empty() || bytes.len() > 128 * 1024 {
++            return Err(ControlServiceError::InvalidRequest("standalone configuration size rejected".into()));
++        }
++        let text = std::str::from_utf8(bytes).map_err(|_| ControlServiceError::InvalidRequest("standalone configuration encoding rejected".into()))?;
++        let import = ImportSecrets::new(text.to_owned());
++        self.prepared = Some(StandaloneOpenVpnProfile::prepare(&import, peer)
++            .map_err(|_| ControlServiceError::InvalidRequest("standalone configuration rejected".into()))?);
++        Ok(())
++    }
++
++    pub(crate) fn take_for_start(&mut self, id: Uuid, peer: SocketAddr, confirmed: bool, cancelled: bool) -> Result<StandaloneOpenVpnProfile, ControlServiceError> {
++        self.require_identity(id, peer)?;
++        if !confirmed || cancelled {
++            return Err(ControlServiceError::InvalidRequest("standalone connection not confirmed or cancelled".into()));
++        }
++        self.prepared.take().ok_or_else(|| ControlServiceError::InvalidRequest("standalone configuration not imported".into()))
++    }
++
++    #[cfg(test)]
++    pub(crate) fn is_staged(&self) -> bool { self.prepared.is_some() }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    const VALID: &[u8] = b"client\ndev tun\nproto udp\nremote 192.0.2.42 1194\nauth-user-pass\n<ca>\nTEST\n</ca>\n";
++    #[test]
++    fn standalone_selection_consumes_only_confirmed_exact_profile() {
++        let id = Uuid::from_u128(1);
++        let other = Uuid::from_u128(2);
++        let peer = "192.0.2.42:1194".parse().unwrap();
++        let wrong = "192.0.2.43:1194".parse().unwrap();
++        let mut selection = StandaloneSelection::new(id, peer);
++        assert!(selection.import_bytes(id, peer, VALID).is_ok());
++        assert!(selection.cancel(other, peer).is_err());
++        assert!(selection.import_bytes(id, wrong, VALID).is_err());
++        assert!(selection.take_for_start(other, peer, true, false).is_err());
++        assert!(selection.take_for_start(id, peer, false, false).is_err());
++        assert!(selection.take_for_start(id, peer, true, true).is_err());
++        assert_eq!(selection.take_for_start(id, peer, true, false).unwrap().peer(), peer);
++        assert!(selection.take_for_start(id, peer, true, false).is_err());
++    }
++
++    #[test]
++    fn standalone_selection_replacement_failure_cannot_start_previous_profile() {
++        let id = Uuid::from_u128(1);
++        let peer = "192.0.2.42:1194".parse().unwrap();
++        let mut selection = StandaloneSelection::new(id, peer);
++        for invalid in [&[][..], &[0xff][..], b"not an ovpn" as &[u8]] {
++            assert!(selection.import_bytes(id, peer, VALID).is_ok());
++            assert!(selection.import_bytes(id, peer, invalid).is_err());
++            assert!(!selection.is_staged());
++            assert!(selection.take_for_start(id, peer, true, false).is_err());
++        }
++        assert!(selection.import_bytes(id, peer, VALID).is_ok());
++        assert!(selection.cancel(id, peer).is_ok());
++        assert!(!selection.is_staged());
++    }
++}
+diff --git a/crates/usque-engine/src/lib.rs b/crates/usque-engine/src/lib.rs
+--- a/crates/usque-engine/src/lib.rs
++++ b/crates/usque-engine/src/lib.rs
+@@ -105,6 +105,9 @@
+ #[cfg(target_os = "macos")]
+ #[allow(dead_code)] // Runtime remains unexposed until production acceptance.
+ mod standalone_openvpn_owner;
++#[cfg(target_os = "macos")]
++#[allow(dead_code)] // Constrained selector remains unexposed until release acceptance.
++mod standalone_openvpn_selection;
+ 
+ #[cfg(target_os = "macos")]
+ pub mod macos_agent;
+@@ -1263,7 +1266,6 @@
+         &self, mut request: v1::StandaloneOpenVpnPreviewRequest,
+     ) -> Result<control_response::Payload, ControlServiceError> {
+         use v1::StandaloneOpenVpnPreviewOperation as Action;
+-        use usque_core::chain_exit::{ImportSecrets, StandaloneOpenVpnProfile};
+         let bytes = Zeroizing::new(std::mem::take(&mut request.configuration_utf8));
+         // Only a disposable runner whose root fixture registered this exact
+         // socket and profile may enter this branch. No user input path.
+@@ -1309,36 +1311,30 @@
+         let mut slot = self.standalone_preview_fixture.lock().await;
+         let fixture = slot.as_mut().filter(|fixture| fixture.profile_id == id)
+             .ok_or_else(|| ControlServiceError::InvalidRequest("preview fixture not registered".into()))?;
+-        match action {
+-            Action::Import | Action::ImportFile => {
+-                let peer = fixture.peer.as_ref().ok_or_else(|| ControlServiceError::InvalidRequest("preview fixture consumed".into()))?;
+-                let exact = peer.local_addr().map_err(|_| ControlServiceError::InvalidRequest("preview fixture socket unavailable".into()))?;
+-                let selected;
+-                let source = if action == Action::ImportFile {
+-                    // No user configuration is allowed here. Read the actual
+-                    // selection bytes only if byte-identical to the registered
+-                    // local synthetic .ovpn. Reject before parsing or Agent I/O.
+-                    if bytes.is_empty() || bytes.len() > 128 * 1024
+-                        || bytes.as_slice() != fixture.raw.configuration.as_bytes() {
+-                        return Err(ControlServiceError::InvalidRequest("preview file does not match registered fixture".into()));
+-                    }
+-                    let text = std::str::from_utf8(&bytes)
+-                        .map_err(|_| ControlServiceError::InvalidRequest("preview file encoding rejected".into()))?;
+-                    selected = ImportSecrets::new(text.to_owned());
+-                    &selected
+-                } else { &fixture.raw };
+-                let candidate = StandaloneOpenVpnProfile::prepare(source, exact)
+-                    .map_err(|_| ControlServiceError::InvalidRequest("preview configuration rejected".into()))?;
+-                if action == Action::ImportFile { eprintln!("registered selected OpenVPN fixture parsed from actual IPC file bytes"); }
+-                fixture.prepared = Some(candidate);
+-            }
+-            Action::CancelImport => { fixture.prepared = None; }
++        let exact = fixture.peer.as_ref().ok_or_else(|| ControlServiceError::InvalidRequest("preview fixture consumed".into()))?
++            .local_addr().map_err(|_| ControlServiceError::InvalidRequest("preview fixture socket unavailable".into()))?;
++        match action {
++            Action::Import | Action::ImportFile => {
++                // An attempted replacement must not silently retain the old
++                // profile if the newly selected file is rejected.
++                fixture.selection.cancel(id, exact)?;
++                let source = if action == Action::ImportFile {
++                    // Preserve the disposable fixture gate before parsing or Agent I/O.
++                    if bytes.as_slice() != fixture.raw.configuration.as_bytes() {
++                        return Err(ControlServiceError::InvalidRequest("preview file does not match registered fixture".into()));
++                    }
++                    bytes.as_slice()
++                } else { fixture.raw.configuration.as_bytes() };
++                fixture.selection.import_bytes(id, exact, source)?;
++                if action == Action::ImportFile { eprintln!("registered selected OpenVPN fixture parsed from actual IPC file bytes"); }
++            }
++            Action::CancelImport => { fixture.selection.cancel(id, exact)?; }
+             Action::Connect => {
+                 let cancel = startup_cancel.expect("Connect owns startup cancellation");
+                 if cancel.is_cancelled() {
+                     return Err(ControlServiceError::InvalidRequest("preview connection cancelled".into()));
+                 }
+-                let prepared = fixture.prepared.take().ok_or_else(|| ControlServiceError::InvalidRequest("preview configuration not imported".into()))?;
++                let prepared = fixture.selection.take_for_start(id, exact, request.confirmed, cancel.is_cancelled())?;
+                 let peer = fixture.peer.take().ok_or_else(|| ControlServiceError::InvalidRequest("preview fixture consumed".into()))?;
+                 // Release the unconsumed import slot before the worker starts.
+                 slot.take();
+diff --git a/crates/usque-engine/src/macos_agent/request_tests.rs b/crates/usque-engine/src/macos_agent/request_tests.rs
+--- a/crates/usque-engine/src/macos_agent/request_tests.rs
++++ b/crates/usque-engine/src/macos_agent/request_tests.rs
+@@ -802,7 +802,7 @@
+     // The scoped root fixture accepts exactly one audited ordinary Engine
+     // connection, only after actual framed import, confirmation and selection.
+     *service.standalone_preview_fixture.lock().await = Some(StandalonePreviewFixture {
+-        profile_id, raw: imported.clone(), peer: Some(peer), prepared: None,
++        profile_id, raw: imported.clone(), peer: Some(peer), selection: crate::standalone_openvpn_selection::StandaloneSelection::new(profile_id, endpoint),
+     });
+     // A single-run integration uses the production authenticated Mac IPC
+     // listener and an independently running Flutter App test. No mock reply.
+@@ -833,7 +833,7 @@
+             assert_ne!(text, imported.configuration);
+             Some(StandalonePreviewFixture {
+                 profile_id: second_profile, raw: ImportSecrets::new(text),
+-                peer: Some(peer), prepared: None,
++                peer: Some(peer), selection: crate::standalone_openvpn_selection::StandaloneSelection::new(second_profile, second_endpoint),
+             })
+         } else { None };
+         let socket = path.join("engine.sock");
+@@ -912,10 +912,10 @@
+     assert!(command(&service, Uuid::from_u128(0), Action::Import, false).await.error.is_some());
+     assert!(command(&service, profile_id, Action::Connect, true).await.error.is_some());
+     assert!(command(&service, profile_id, Action::Import, false).await.error.is_none());
+-    assert!(service.standalone_preview_fixture.lock().await.as_ref().unwrap().prepared.is_some());
+-    assert!(command(&service, profile_id, Action::Connect, false).await.error.is_some());
+-    assert!(command(&service, profile_id, Action::CancelImport, false).await.error.is_none());
+-    assert!(service.standalone_preview_fixture.lock().await.as_ref().unwrap().prepared.is_none());
++    assert!(service.standalone_preview_fixture.lock().await.as_ref().unwrap().selection.is_staged());
++    assert!(command(&service, profile_id, Action::Connect, false).await.error.is_some());
++    assert!(command(&service, profile_id, Action::CancelImport, false).await.error.is_none());
++    assert!(!service.standalone_preview_fixture.lock().await.as_ref().unwrap().selection.is_staged());
+     assert!(command(&service, profile_id, Action::Connect, true).await.error.is_some());
+     assert_eq!(observed(&service).await.standalone_openvpn_phase, 0);
+     assert!(command(&service, profile_id, Action::Import, false).await.error.is_none());
+@@ -1180,7 +1180,7 @@
+     pub(crate) profile_id: Uuid,
+     pub(crate) raw: usque_core::chain_exit::ImportSecrets,
+     pub(crate) peer: Option<tokio::net::UdpSocket>,
+-    pub(crate) prepared: Option<usque_core::chain_exit::StandaloneOpenVpnProfile>,
++    pub(crate) selection: crate::standalone_openvpn_selection::StandaloneSelection,
+ }
+ 
+ #[cfg(feature = "macos-test-tun")]
+diff --git a/apps/usque_gui/lib/state/app_controller.dart b/apps/usque_gui/lib/state/app_controller.dart
+--- a/apps/usque_gui/lib/state/app_controller.dart
++++ b/apps/usque_gui/lib/state/app_controller.dart
+@@ -2032,6 +2032,12 @@
+         (!confirmed || _standalonePreviewImportedId != fixtureId)) return false;
+     if (action == StandaloneOpenVpnPreviewAction.verifyLocalProxy && !confirmed) return false;
+     final connecting = action == StandaloneOpenVpnPreviewAction.connect;
++    if (action == StandaloneOpenVpnPreviewAction.importProfile ||
++        action == StandaloneOpenVpnPreviewAction.importFile) {
++      // Once a replacement reaches the Engine, the old selection is revoked
++      // even if the new bytes fail validation.
++      _standalonePreviewImportedId = null;
++    }
+     final intent = ++_connectionIntent;
+     if (connecting) {
+       _standalonePreviewStarting = true;
+diff --git a/apps/usque_gui/test/native_standalone_openvpn_live_ipc_test.dart b/apps/usque_gui/test/native_standalone_openvpn_live_ipc_test.dart
+--- a/apps/usque_gui/test/native_standalone_openvpn_live_ipc_test.dart
++++ b/apps/usque_gui/test/native_standalone_openvpn_live_ipc_test.dart
+@@ -82,12 +82,22 @@
+     selected = 3;
+     expect(await app.standalonePreviewImportFile(fixtureId), isTrue);
+     expect(app.standalonePreviewImportedId, fixtureId);
++    selected = 2;
++    expect(await app.standalonePreviewImportFile(fixtureId), isFalse);
++    expect(app.standalonePreviewImportedId, isNull);
++    // Bypass the UI: the rejected replacement must revoke the old Engine selection.
++    await expectLater(client.standaloneOpenVpnPreview(fixtureId, c, confirmed: true), throwsA(isA<EngineException>()));
++    expect((await client.snapshot()).standaloneOpenVpnPhase, StandaloneOpenVpnPhase.absent);
++    selected = 3;
++    expect(await app.standalonePreviewImportFile(fixtureId), isTrue);
++    expect(app.standalonePreviewImportedId, fixtureId);
++    print('rejected replacement revoked prior App and Engine selection before Agent mutation');
+     expect(await app.standalonePreviewCommand(fixtureId, c), isFalse);
+     expect(await app.standalonePreviewCommand(fixtureId, x), isTrue);
+     expect(app.standalonePreviewImportedId, isNull);
+     expect(await app.standalonePreviewCommand(fixtureId, c, confirmed: true), isFalse);
+     expect(await app.standalonePreviewImportFile(fixtureId), isTrue);
+-    expect(pickerCalls, 5);
++    expect(pickerCalls, 7);
+     expect(await app.standalonePreviewCommand(fixtureId, c, confirmed: true), isTrue);
+     expect(app.snapshot.standaloneOpenVpnPhase, StandaloneOpenVpnPhase.connected);
+     expect(app.snapshot.transport, isNull);
