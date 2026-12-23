@@ -91,7 +91,7 @@ diff --git a/crates/usque-agent/src/macos/server.rs b/crates/usque-agent/src/mac
 -                        (5, Some(Reply::Empty(_))) =>
 -                            check(state.state().is_none() && state.backend().receipts().is_none(),
 +                        (8, Some(Reply::Empty(_))) =>
-+                            check(state.state().is_none()
++                            check(state.state().is_none() && state.backend().receipts().is_none(),
                                  "disconnect did not clear transaction")?,
                          _ => return Err(io::Error::other("unexpected Agent response")),
                      }
