@@ -1,0 +1,99 @@
+diff --git a/crates/usque-core/src/chain_exit/store.rs b/crates/usque-core/src/chain_exit/store.rs
+--- a/crates/usque-core/src/chain_exit/store.rs
++++ b/crates/usque-core/src/chain_exit/store.rs
+@@ -71,20 +71,31 @@
+ /// Non-cloneable, non-serializable credential owner. ImportSecrets zeroizes
+ /// on drop. Consumption repeats the peer and operation checks.
+ pub struct StandalonePasswordSnapshot {
+-    peer: SocketAddr,
+-    generation: u64,
+-    secrets: ImportSecrets,
+-}
+-impl StandalonePasswordSnapshot {
+-    pub fn into_secrets(
+-        self, peer: SocketAddr, generation: u64, is_current: impl FnOnce(u64) -> bool,
+-    ) -> Result<ImportSecrets, ImportError> {
+-        if self.peer != peer || self.generation != generation || !is_current(generation) {
+-            return Err(ImportError::new(0, "selection", "credential_binding_invalid"));
+-        }
+-        Ok(self.secrets)
+-    }
+-}
++    peer: SocketAddr,
++    generation: u64,
++    selection: ChainExitSettings,
++    edit_revision: Uuid,
++    secrets: ImportSecrets,
++}
++impl StandalonePasswordSnapshot {
++    /// Called under the ordinary service's mutation/startup lock immediately
++    /// before native construction. Refresh the encrypted record so a credential
++    /// edit or locked vault never starts with an earlier snapshot.
++    pub fn consume_current(
++        self, store: &ChainProfileStore<'_>, peer: SocketAddr, generation: u64,
++        is_current: impl Fn(u64) -> bool,
++    ) -> Result<ImportSecrets, ImportError> {
++        if self.peer != peer || self.generation != generation || !is_current(generation) {
++            return Err(ImportError::new(0, "selection", "credential_binding_invalid"));
++        }
++        let next = store.standalone_password_snapshot(
++            &self.selection, self.edit_revision, peer, generation, is_current,
++        )?;
++        // The first snapshot is dropped/zeroized here; only the current record
++        // is supplied to the native constructor.
++        Ok(next.secrets)
++    }
++}
+ 
+ pub struct ChainProfileStore<'a> {
+     directory: PathBuf,
+@@ -371,7 +371,10 @@
+         {
+             return Err(denied());
+         }
+-        Ok(StandalonePasswordSnapshot { peer, generation, secrets })
++        Ok(StandalonePasswordSnapshot {
++            peer, generation, selection: settings.clone(),
++            edit_revision: expected_edit_revision, secrets,
++        })
+     }
+ 
+     pub fn rename(
+diff --git a/crates/usque-core/src/chain_exit/tests.rs b/crates/usque-core/src/chain_exit/tests.rs
+--- a/crates/usque-core/src/chain_exit/tests.rs
++++ b/crates/usque-core/src/chain_exit/tests.rs
+@@ -445,19 +445,21 @@
+     assert!(locked.standalone_password_snapshot(&selected, imported.edit_revision, peer, 23, current).is_err());
+     assert!(store.standalone_password_snapshot(&selected, imported.edit_revision, peer, 24, current).is_err());
+     assert!(store.standalone_password_snapshot(&selected, imported.edit_revision, "192.0.2.43:443".parse().unwrap(), 23, current).is_err());
+-    assert!(get().unwrap().into_secrets(peer, 23, |_| false).is_err());
+-    assert!(get().unwrap().into_secrets(peer, 24, |_| true).is_err());
+-    let consumed = get().unwrap().into_secrets(peer, 23, current).unwrap();
+-    assert_eq!(consumed.username, "fixture-user");
+-    assert_eq!(consumed.password, "fixture-password");
+-    assert!(!format!("{consumed:?}").contains("fixture-password"));
+-    let mut update = ImportSecrets::default();
+-    update.username = "fixture-user".into();
+-    update.password = "new-synthetic-password".into();
+-    let updated = store.update_credentials(imported.id, imported.edit_revision, update).unwrap();
+-    assert!(get().is_err());
+-    let next = store.standalone_password_snapshot(&selected, updated.edit_revision, peer, 23, current).unwrap();
+-    assert_eq!(next.into_secrets(peer, 23, current).unwrap().password, "new-synthetic-password");
++    assert!(get().unwrap().consume_current(&store, peer, 23, |_| false).is_err());
++    assert!(get().unwrap().consume_current(&store, peer, 24, |_| true).is_err());
++    let consumed = get().unwrap().consume_current(&store, peer, 23, current).unwrap();
++    assert_eq!(consumed.username, "fixture-user");
++    assert_eq!(consumed.password, "fixture-password");
++    assert!(!format!("{consumed:?}").contains("fixture-password"));
++    let mut update = ImportSecrets::default();
++    update.username = "fixture-user".into();
++    update.password = "new-synthetic-password".into();
++    let stale = get().unwrap();
++    let updated = store.update_credentials(imported.id, imported.edit_revision, update).unwrap();
++    assert!(get().is_err());
++    assert!(stale.consume_current(&store, peer, 23, current).is_err());
++    let next = store.standalone_password_snapshot(&selected, updated.edit_revision, peer, 23, current).unwrap();
++    assert_eq!(next.consume_current(&store, peer, 23, current).unwrap().password, "new-synthetic-password");
+ }
+ 
+ #[test]
