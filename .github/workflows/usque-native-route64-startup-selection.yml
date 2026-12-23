@@ -1,0 +1,51 @@
+name: Native edition - Route64 staged startup selection
+on:
+  push:
+    branches: [dev/usque-native-edition]
+    paths:
+      - '.github/workflows/usque-native-route64-startup-selection.yml'
+      - 'patches/route64-front-preflight.patch'
+      - 'patches/route64-startup-selection.patch'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  staged-selection:
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GeorgeXie2333/usque-app
+          ref: f0358c5638929e7ad76565fcbdf3a38270498bda
+          path: upstream
+          persist-credentials: false
+      - name: Apply pinned preflight and independent staged selection
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_ACTIONS" = true
+          test "$(git rev-parse HEAD)" = f0358c5638929e7ad76565fcbdf3a38270498bda
+          for name in route64-front-preflight.patch route64-startup-selection.patch; do
+            git apply --check "$GITHUB_WORKSPACE/patches/$name"
+            git apply "$GITHUB_WORKSPACE/patches/$name"
+          done
+          git diff --check
+          rustup toolchain install 1.97.1 --profile minimal
+      - name: Verify exact account and peer selection with cancellation and zero state mutation
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" != 0
+          cargo +1.97.1 test --locked -p usque-engine --lib route64_startup_selection::tests -- --color never | tee "$RUNNER_TEMP/route64-selection.txt"
+          grep -F 'route64_exact_selection_rejects_wrong_account_peer_provider_and_endpoint ... ok' "$RUNNER_TEMP/route64-selection.txt"
+          grep -F 'route64_release_gate_and_cancel_leave_startup_state_unchanged ... ok' "$RUNNER_TEMP/route64-selection.txt"
+          grep -F 'test result: ok. 2 passed; 0 failed;' "$RUNNER_TEMP/route64-selection.txt"
