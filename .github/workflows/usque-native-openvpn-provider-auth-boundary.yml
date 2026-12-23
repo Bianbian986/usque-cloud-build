@@ -1,0 +1,112 @@
+name: Native edition - standalone OpenVPN credential refusal and synthetic password auth
+on:
+  push:
+    branches: [dev/usque-native-edition]
+    paths:
+      - 'patches/macos-openvpn-provider-auth-failclosed.patch'
+      - '.github/workflows/usque-native-openvpn-provider-auth-boundary.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  real-agent-engine:
+    name: ${{ matrix.os }} real Agent dispatcher and ordinary Engine
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26]
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      USQUE_DISPOSABLE_MAC: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GeorgeXie2333/usque-app
+          ref: f0358c5638929e7ad76565fcbdf3a38270498bda
+          path: upstream
+          persist-credentials: false
+      - name: Apply pinned standalone and authenticated transport fixtures
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_ACTIONS" = true
+          test "$(uname -m)" = arm64
+          test "$(git rev-parse HEAD)" = f0358c5638929e7ad76565fcbdf3a38270498bda
+          apply_patch() {
+            git apply --check "$GITHUB_WORKSPACE/patches/$1"
+            git apply "$GITHUB_WORKSPACE/patches/$1"
+          }
+          apply_patch usque-dns-recovery.patch
+          apply_patch macos-repeat-clean-disconnect.patch
+          apply_patch macos-openvpn-purpose-deny.patch
+          apply_patch macos-openvpn-dial-scope.patch
+          apply_patch macos-openvpn-prepare-dispatch.patch
+          apply_patch macos-startup-protection.patch
+          apply_patch macos-standalone-guard-regression.patch
+          apply_patch native-switch-pending-handoff.patch
+          apply_patch native-switch-rejected-suspend.patch
+          apply_patch macos-openvpn-stage-coordinator.patch
+          apply_patch macos-openvpn-agent-prepare-bridge.patch
+          apply_patch macos-openvpn-authenticated-wire-dispatch.patch
+          apply_patch macos-openvpn-wire-positive.patch
+          apply_patch macos-openvpn-profile-prepare.patch
+          apply_patch macos-openvpn-staged-socket-authorization.patch
+          apply_patch openvpn-loopback-udp-interop.patch
+          apply_patch openvpn-endpoint-socket.patch
+          apply_patch macos-openvpn-import-to-dial.patch
+          apply_patch macos-openvpn-import-auth-roundtrip.patch
+          apply_patch macos-openvpn-engine-import-scope.patch
+          apply_patch macos-openvpn-engine-owner-cleanup.patch
+          apply_patch macos-openvpn-engine-authenticated-agent-fd.patch
+          apply_patch macos-openvpn-real-root-engine-dispatch.patch
+          apply_patch macos-openvpn-real-utun-closure.patch
+          apply_patch macos-openvpn-runtime-selection.patch
+          apply_patch macos-openvpn-control-service-fixture.patch
+          apply_patch macos-openvpn-shared-shutdown-owner.patch
+          apply_patch macos-openvpn-standalone-status-ipc.patch
+          apply_patch macos-openvpn-standalone-preview-entry.patch
+          apply_patch macos-openvpn-standalone-ui-status.patch
+          apply_patch macos-openvpn-standalone-preview-ui-entry.patch
+          apply_patch macos-openvpn-live-app-engine-ipc.patch
+          apply_patch macos-openvpn-local-ovpn-picker.patch
+          apply_patch macos-openvpn-two-profile-reconnect.patch
+          apply_patch macos-openvpn-reconnect-stream-receipt.patch
+          apply_patch macos-openvpn-systemproxy-mixed-transition.patch
+          apply_patch macos-openvpn-persistent-owner-health.patch
+          apply_patch macos-openvpn-constrained-selection-lifecycle.patch
+          apply_patch macos-openvpn-post-connected-runtime.patch
+          apply_patch macos-openvpn-shared-darwin-pump.patch
+          apply_patch macos-openvpn-owned-endpoint-receipt.patch
+          apply_patch macos-openvpn-owned-startup-cleanup.patch
+          apply_patch macos-openvpn-retained-attempt-typed-cleanup.patch
+          apply_patch macos-openvpn-provider-auth-failclosed.patch
+          git diff --check
+          python3 "$GITHUB_WORKSPACE/tools/prepare_macos_agent_namespace.py" .
+          rustup toolchain install 1.97.1 --profile minimal
+      - name: Native synthetic password acceptance and refusal
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.97.1 test --locked -p usque-openvpn --features interop-test password_only_and_split_outputs_preserve_mss_zero_and_reject_wrong_credentials -- --test-threads=1 | tee "$RUNNER_TEMP/native-password.txt"
+          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/native-password.txt"
+      - name: Standalone adapter refuses credentials without a vault owner
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$USQUE_DISPOSABLE_MAC" = 1
+          test "$(uname -s)" = Darwin
+          if /sbin/ifconfig lo0 | grep -F 'inet 192.0.2.42 '; then exit 1; fi
+          sudo -n /sbin/ifconfig lo0 alias 192.0.2.42 255.255.255.255
+          trap 'sudo -n /sbin/ifconfig lo0 -alias 192.0.2.42' EXIT
+          cargo +1.97.1 test --locked -p usque-transport --features usque-openvpn/interop-test --lib standalone_password_required_refuses_before_native_dial -- --test-threads=1 | tee "$RUNNER_TEMP/adapter-password.txt"
+          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/adapter-password.txt"
