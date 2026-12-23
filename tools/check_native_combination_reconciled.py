@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Combination-only Linux reconciliation; original independently tested blobs are unchanged.
+"""Combination-only reconciliation; original independently tested blobs are unchanged.
 
 Git applies EOF hunks at EOF. Route64 appended an independent test module
 function after the OpenVPN test block. Later OpenVPN patches also append after
@@ -8,7 +8,10 @@ suffix out of the source file, then restore it verbatim after OpenVPN hunks.
 This is a distinct combination candidate, not a passed native build.
 """
 from pathlib import Path
+import argparse
 import json
+import os
+import platform
 import subprocess
 import sys
 import tempfile
@@ -41,7 +44,12 @@ def exact_suffix(patches):
     return ("\n".join(line[1:] for line in lines) + "\n").encode()
 
 
-def run(upstream):
+def run(upstream, compile_candidate=False):
+    if compile_candidate and (os.getenv("GITHUB_ACTIONS") != "true" or
+                              os.getenv("RUNNER_ENVIRONMENT") != "github-hosted" or
+                              platform.system() != "Darwin" or platform.machine() != "arm64" or
+                              os.getuid() == 0):
+        raise ValueError("compile is restricted to ordinary user on hosted Apple Silicon Mac")
     patches, prepare = validate(ROOT, json.loads(MANIFEST.read_text()))
     source = upstream.resolve(strict=True)
     if git("rev-parse", "HEAD", cwd=source, capture=True) != PINNED or git("status", "--porcelain", cwd=source, capture=True):
@@ -79,8 +87,19 @@ def run(upstream):
             subprocess.run([sys.executable, str(script), str(clone)], check=True)
         git("add", "-N", ".", cwd=clone)
         git("diff", "--check", cwd=clone)
-        print(f"Reconciled {len(patches)} exact patch blobs, preserved Route64 suffix once; no compile or runtime verification.", flush=True)
+        print(f"Reconciled {len(patches)} exact patch blobs, preserved Route64 suffix once.", flush=True)
+        if compile_candidate:
+            # Same restricted ordinary check as the original combination plan.
+            subprocess.run(["cargo", "+1.97.1", "check", "--locked",
+                            "-p", "usque-engine", "-p", "usque-agent"], cwd=clone, check=True)
+            print("Combined ordinary Rust check passed; no runtime, installation, package or release acceptance.", flush=True)
+        else:
+            print("No combined compilation or runtime acceptance.", flush=True)
 
 
 if __name__ == "__main__":
-    run(Path(sys.argv[1]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("upstream", type=Path)
+    parser.add_argument("--compile", action="store_true", help="hosted Mac CI ordinary Rust check only")
+    args = parser.parse_args()
+    run(args.upstream, compile_candidate=args.compile)
