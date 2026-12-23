@@ -1,0 +1,521 @@
+diff --git a/crates/usque-engine/src/standalone_openvpn_owner.rs b/crates/usque-engine/src/standalone_openvpn_owner.rs
+--- a/crates/usque-engine/src/standalone_openvpn_owner.rs
++++ b/crates/usque-engine/src/standalone_openvpn_owner.rs
+@@ -42,12 +42,47 @@
+     fn drop(&mut self) { self.0.cleanup_pending(); }
+ }
+ 
++/// Exact Agent transaction persists independently of the startup worker.
++/// A retry cannot mutate the system until native session, transport and TUN
++/// ownership have all been released by that worker.
++#[derive(Clone, Default)]
++pub(crate) struct StandaloneAttempt(Arc<tokio::sync::Mutex<Option<AttemptAgentOwner>>>);
++struct AttemptAgentOwner {
++    client: crate::macos_agent::MacAgentClient,
++    fence: usque_ipc::agent_v1::MacosFence,
++    resources_retired: bool,
++}
++impl StandaloneAttempt {
++    pub(crate) async fn register(&self, client: crate::macos_agent::MacAgentClient, fence: usque_ipc::agent_v1::MacosFence) -> Result<(), String> {
++        let mut slot = self.0.lock().await;
++        if slot.is_some() { return Err("standalone attempted owner already retained".into()); }
++        *slot = Some(AttemptAgentOwner { client, fence, resources_retired: false });
++        Ok(())
++    }
++    pub(crate) async fn resources_retired(&self) {
++        if let Some(owner) = self.0.lock().await.as_mut() { owner.resources_retired = true; }
++    }
++    pub(crate) async fn confirmed_clean(&self) { self.0.lock().await.take(); }
++    pub(crate) async fn retry_exact(&self) -> Result<bool, String> {
++        let mut slot = self.0.lock().await;
++        let Some(owner) = slot.as_ref() else { return Ok(false); };
++        if !owner.resources_retired { return Err("standalone native resources not confirmed retired".into()); }
++        let status = owner.client.status().await.map_err(|_| "standalone cleanup status unavailable".to_string())?;
++        crate::macos_agent::retire_early_standalone_start(&owner.client, &owner.fence, status)
++            .await.map_err(|_| "standalone exact cleanup still unconfirmed".to_string())?;
++        owner.client.abandon();
++        slot.take();
++        Ok(true)
++    }
++}
++
+ pub(crate) struct StandaloneOwner {
+     pub(crate) profile_id: Uuid,
+     cancel: tokio_util::sync::CancellationToken,
+     worker: Option<tokio::task::JoinHandle<Result<(), String>>>,
+     clean: bool,
+     failure: Option<String>,
++    attempt: StandaloneAttempt,
+ }
+ 
+ impl StandaloneOwner {
+@@ -56,7 +91,16 @@
+         cancel: tokio_util::sync::CancellationToken,
+         worker: tokio::task::JoinHandle<Result<(), String>>,
+     ) -> Self {
+-        Self { profile_id, cancel, worker: Some(worker), clean: false, failure: None }
++        Self::with_attempt(profile_id, cancel, worker, StandaloneAttempt::default())
++    }
++
++    pub(crate) fn with_attempt(
++        profile_id: Uuid,
++        cancel: tokio_util::sync::CancellationToken,
++        worker: tokio::task::JoinHandle<Result<(), String>>,
++        attempt: StandaloneAttempt,
++    ) -> Self {
++        Self { profile_id, cancel, worker: Some(worker), clean: false, failure: None, attempt }
+     }
+ 
+     pub(crate) fn cancel_immediately(&self) {
+@@ -64,6 +108,9 @@
+     }
+ 
+     pub(crate) async fn shutdown(&mut self) -> Result<(), crate::ControlServiceError> {
++        self.shutdown_with_retry(false).await
++    }
++    pub(crate) async fn shutdown_with_retry(&mut self, interactive: bool) -> Result<(), crate::ControlServiceError> {
+         self.cancel_immediately();
+         if self.clean { return Ok(()); }
+         if let Some(task) = self.worker.as_mut() {
+@@ -80,6 +127,15 @@
+                 Err(_) => self.failure = Some("standalone worker ended without clean proof".into()),
+             }
+         }
++        // Only an explicit shared Stop/recovery retries an earlier failed
++        // worker. Exact native resource retirement is mandatory.
++        if interactive {
++            match self.attempt.retry_exact().await {
++                Ok(true) => { self.clean = true; return Ok(()); }
++                Ok(false) => {}
++                Err(error) => self.failure = Some(error),
++            }
++        }
+         Err(crate::ControlServiceError::DisconnectCleanup(
+             self.failure.clone().unwrap_or_else(|| "standalone cleanup unconfirmed".into())
+         ))
+diff --git a/crates/usque-engine/src/macos_agent.rs b/crates/usque-engine/src/macos_agent.rs
+--- a/crates/usque-engine/src/macos_agent.rs
++++ b/crates/usque-engine/src/macos_agent.rs
+@@ -71,7 +71,7 @@
+ /// Retire only our exact Agent transaction. A clean status is a receipt;
+ /// failed/foreign/unreadable state must remain pending, never be overwritten.
+ #[allow(dead_code)]
+-async fn retire_early_standalone_start(
++pub(crate) async fn retire_early_standalone_start(
+     client: &MacAgentClient, fence: &p::MacosFence, status: p::MacosPlatformStatus,
+ ) -> io::Result<()> {
+     if clean(&status) { return Ok(()); }
+@@ -85,6 +85,35 @@
+     Ok(())
+ }
+ 
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum StandaloneStartFailure {
++    CancelledClean,
++    FailedClean,
++    RejectedBeforeMutation,
++    CleanupUnconfirmed,
++}
++
++/// Clean failure is different from an unconfirmed retirement: only the
++/// latter retains the exact Agent client/fence for explicit shared Stop retry.
++#[allow(dead_code)]
++async fn failed_owned_start(
++    attempt: &crate::standalone_openvpn_owner::StandaloneAttempt,
++    client: &MacAgentClient,
++    fence: &p::MacosFence,
++    observed: io::Result<p::MacosPlatformStatus>,
++    cancelled: bool,
++) -> StandaloneStartFailure {
++    // This seam is before a native session starts: no carrier worker or utun
++    // remains. The caller has already closed any acquired UDP descriptor.
++    attempt.resources_retired().await;
++    let Ok(status) = observed else { return StandaloneStartFailure::CleanupUnconfirmed; };
++    if retire_early_standalone_start(client, fence, status).await.is_err() {
++        return StandaloneStartFailure::CleanupUnconfirmed;
++    }
++    attempt.confirmed_clean().await;
++    if cancelled { StandaloneStartFailure::CancelledClean } else { StandaloneStartFailure::FailedClean }
++}
++
+ /// Normal-compiled, exact authorized startup seam. Caller owns the startup
+ /// lock and supplies a freshly audited clean status; the root Agent refuses
+ /// the prepare operation outside the explicit hosted test gate. Cancellation
+@@ -97,39 +126,40 @@
+     profile_id: Uuid,
+     profile: &usque_core::chain_exit::StandaloneOpenVpnProfile,
+     cancel: &tokio_util::sync::CancellationToken,
+-) -> io::Result<StandaloneOwnedDial> {
+-    if cancel.is_cancelled() || !clean(before) || !before.preflight_passed
+-        || before.physical_network.as_ref().map(|network| network.generation) != Some(fence.network) {
+-        return Err(io::Error::other("standalone startup baseline or cancellation rejected"));
+-    }
+-    let network = before.physical_network.as_ref().ok_or_else(invalid)?;
+-    let protector = crate::macos_socket::MacSocketProtector::new(client.clone(), fence.clone(), network, vec![], None)?;
+-    let prepare = client.empty(standalone_openvpn_prepare_operation(fence.clone(), profile_id, profile)).await;
+-    let observed = client.status().await?;
+-    if prepare.is_err() || cancel.is_cancelled()
+-        || observed.fence.as_ref() != Some(fence) || !observed.caller_owns_transaction
+-        || observed.phase != p::AgentPhase::Preparing as i32 || observed.failure != 0
+-        || observed.recovery_pending {
+-        retire_early_standalone_start(client, fence, observed).await?;
+-        return Err(io::Error::other("standalone startup did not reach exact Prepare readiness"));
++    attempt: &crate::standalone_openvpn_owner::StandaloneAttempt,
++) -> Result<StandaloneOwnedDial, StandaloneStartFailure> {
++    if !clean(before) || !before.preflight_passed
++        || before.physical_network.as_ref().map(|network| network.generation) != Some(fence.network) {
++        return Err(StandaloneStartFailure::RejectedBeforeMutation);
++    }
++    if cancel.is_cancelled() { return Err(StandaloneStartFailure::CancelledClean); }
++    let network = before.physical_network.as_ref().ok_or(StandaloneStartFailure::RejectedBeforeMutation)?;
++    let protector = crate::macos_socket::MacSocketProtector::new(client.clone(), fence.clone(), network, vec![], None)
++        .map_err(|_| StandaloneStartFailure::RejectedBeforeMutation)?;
++    // Record exact ownership *before* sending Prepare. Do not lose it on
++    // cancellation, response error or later worker termination.
++    attempt.register(client.clone(), fence.clone()).await.map_err(|_| StandaloneStartFailure::CleanupUnconfirmed)?;
++    let prepare = client.empty(standalone_openvpn_prepare_operation(fence.clone(), profile_id, profile)).await;
++    let observed = client.status().await;
++    let valid = observed.as_ref().is_ok_and(|status| {
++        status.fence.as_ref() == Some(fence) && status.caller_owns_transaction
++            && status.phase == p::AgentPhase::Preparing as i32 && status.failure == 0 && !status.recovery_pending
++    });
++    if prepare.is_err() || cancel.is_cancelled() || !valid {
++        return Err(failed_owned_start(attempt, client, fence, observed, cancel.is_cancelled()).await);
+     }
+     match protector.prepare_standalone_openvpn_owned(profile, fence.network).await {
+         Ok((io, released)) if !cancel.is_cancelled() => Ok((io, released)),
+         Ok((io, released)) => {
+-            // Close the transport first; do not claim clean if its exact
+-            // lease acknowledgement can't be observed.
+-            drop(io);
+-            let release = tokio::time::timeout(Duration::from_secs(5), released).await;
+-            retire_early_standalone_start(client, fence, client.status().await?).await?;
+-            if !matches!(release, Ok(Ok(Ok(())))) {
+-                return Err(io::Error::other("standalone startup socket release unconfirmed"));
+-            }
+-            Err(io::Error::other("standalone startup cancelled"))
+-        }
+-        Err(_) => {
+-            retire_early_standalone_start(client, fence, client.status().await?).await?;
+-            Err(io::Error::other("standalone startup authorized socket rejected"))
+-        }
++            drop(io);
++            let release = tokio::time::timeout(Duration::from_secs(5), released).await;
++            if !matches!(release, Ok(Ok(Ok(())))) {
++                attempt.resources_retired().await;
++                return Err(StandaloneStartFailure::CleanupUnconfirmed);
++            }
++            Err(failed_owned_start(attempt, client, fence, client.status().await, true).await)
++        }
++        Err(_) => Err(failed_owned_start(attempt, client, fence, client.status().await, cancel.is_cancelled()).await),
+     }
+ }
+ 
+diff --git a/crates/usque-engine/src/macos_agent/request_tests.rs b/crates/usque-engine/src/macos_agent/request_tests.rs
+--- a/crates/usque-engine/src/macos_agent/request_tests.rs
++++ b/crates/usque-engine/src/macos_agent/request_tests.rs
+@@ -971,14 +971,15 @@
+     startup_cancel: tokio_util::sync::CancellationToken,
+     ready: tokio::sync::oneshot::Sender<()>,
+     health: crate::standalone_openvpn_owner::StandaloneHealth,
+-) {
++    attempt: crate::standalone_openvpn_owner::StandaloneAttempt,
++) -> Result<(), String> {
+     use std::net::SocketAddr;
+     use usque_openvpn::{Event, interop_tests::UdpFixture};
+     use tokio::time::timeout;
+ 
+     let endpoint = profile.peer();
+     assert_eq!(peer.local_addr().unwrap(), endpoint);
+-    assert!(!startup_cancel.is_cancelled());
++    if startup_cancel.is_cancelled() { return Ok(()); }
+     // Use the actual Engine's socket checks and Darwin connection, not local_pair
+     // or a simulated descriptor reply.
+     let client = MacAgentClient::connect().await.expect("connect to scoped root-owned socket");
+@@ -998,22 +999,52 @@
+     ).unwrap();
+     assert!(protector.prepare_standalone_openvpn_owned(&profile, fence.network - 1)
+         .await.is_err());
+-    let (io, released) = prepare_owned_standalone_dial(
+-        &client, &before, &fence, profile_id, &profile, &startup_cancel,
+-    ).await.unwrap();
+-    eprintln!("exact standalone endpoint descriptor and operation-local release receipt acquired together");
+-    let mut session = io.start_imported_session(profile).unwrap();
+-    let (transport, mut ip) = session.split_packet_outputs().unwrap();
+-    let generation = timeout(Duration::from_secs(5), async {
+-        loop {
+-            match session.next_event().await.unwrap() {
+-                Event::Dial { generation } => break generation,
+-                Event::State { error: true, name, .. } => panic!("OpenVPN: {name}"),
+-                Event::Stopped => panic!("stopped before dial"),
+-                _ => {}
+-            }
+-        }
+-    }).await.unwrap();
++    let (io, released) = match prepare_owned_standalone_dial(
++        &client, &before, &fence, profile_id, &profile, &startup_cancel, &attempt,
++    ).await {
++        Ok(value) => value,
++        Err(StandaloneStartFailure::CancelledClean | StandaloneStartFailure::FailedClean) => return Ok(()),
++        Err(_) => return Err("standalone startup rejected or exact cleanup unconfirmed".into()),
++    };
++    eprintln!("exact standalone endpoint descriptor and operation-local release receipt acquired together");
++    let mut session = match io.start_imported_session(profile) {
++        Ok(session) => session,
++        Err(_) => {
++            drop(io);
++            let release = timeout(Duration::from_secs(5), released).await;
++            attempt.resources_retired().await;
++            if !matches!(release, Ok(Ok(Ok(())))) { return Err("standalone socket release unconfirmed".into()); }
++            attempt.retry_exact().await?;
++            return Ok(());
++        }
++    };
++    let (transport, mut ip) = session.split_packet_outputs().unwrap();
++    let dialing = timeout(Duration::from_secs(5), async {
++        loop {
++            tokio::select! {
++                _ = startup_cancel.cancelled() => break Err("cancelled before dial"),
++                event = session.next_event() => match event {
++                    Ok(Event::Dial { generation }) => break Ok(generation),
++                    Ok(Event::State { error: true, .. } | Event::State { fatal: true, .. } | Event::Stopped) | Err(_) => break Err("standalone dial failed"),
++                    _ => {}
++                }
++            }
++        }
++    }).await;
++    let generation = match dialing {
++        Ok(Ok(generation)) => generation,
++        _ => {
++            session.shutdown().await.map_err(|_| "standalone native worker retirement unconfirmed")?;
++            drop(transport);
++            drop(ip);
++            drop(io);
++            let release = timeout(Duration::from_secs(5), released).await;
++            attempt.resources_retired().await;
++            if !matches!(release, Ok(Ok(Ok(())))) { return Err("standalone socket release unconfirmed".into()); }
++            attempt.retry_exact().await?;
++            return Ok(());
++        }
++    };
+     let stop = startup_cancel.child_token();
+     let task = tokio::spawn(io.drive(session.input(), transport, generation, stop.clone()));
+     let fixture = UdpFixture::new();
+@@ -1027,7 +1058,7 @@
+     let mut connected = false;
+     let mut submitted = false;
+     let mut caller: Option<SocketAddr> = None;
+-    timeout(Duration::from_secs(10), async {
++    let initial = timeout(Duration::from_secs(10), async {
+         loop {
+             while let len @ 1.. = fixture.pop(&mut wire) {
+                 assert_eq!(peer.send_to(&wire[..len], caller.expect("reply before any request")).await.unwrap(), len);
+@@ -1039,10 +1070,10 @@
+                     dns_servers: vec!["10.8.0.1".into()], assigned_ipv4: "10.8.0.2/32".into(),
+                     ..Default::default()
+                 };
+-                client.empty(Operation::Configure(p::MacosConfigure { fence: Some(fence.clone()), plan: Some(plan) })).await.unwrap();
+-                let (info, fd) = client.descriptor(Operation::OpenTun(fence.clone())).await.unwrap();
+-                super::verify_utun(&fd, &info).unwrap();
+-                client.empty(Operation::Commit(fence.clone())).await.unwrap();
++                client.empty(Operation::Configure(p::MacosConfigure { fence: Some(fence.clone()), plan: Some(plan) })).await.map_err(|_| "standalone network configure failed")?;
++                let (info, fd) = client.descriptor(Operation::OpenTun(fence.clone())).await.map_err(|_| "standalone TUN open failed")?;
++                super::verify_utun(&fd, &info).map_err(|_| "standalone TUN validation failed")?;
++                client.empty(Operation::Commit(fence.clone())).await.map_err(|_| "standalone network commit failed")?;
+                 let app = tokio::net::UdpSocket::bind("10.8.0.2:0").await.unwrap();
+                 app.send_to(b"controlled-openvpn-tun", "10.8.0.1:53535").await.unwrap();
+                 let mut frame = [0u8; 2048];
+@@ -1063,24 +1094,26 @@
+                 submitted = true;
+             }
+             tokio::select! {
++                _ = startup_cancel.cancelled() => break Err("cancelled during authenticated startup"),
+                 frame = peer.recv_from(&mut wire) => {
+                     let (n, source) = frame.unwrap();
+                     assert_eq!(source.ip(), endpoint.ip());
+                     assert_eq!(*caller.get_or_insert(source), source);
+                     fixture.receive(&wire[..n]);
+                 }
+-                event = session.next_event() => match event.unwrap() {
+-                    Event::Network { config, .. } => {
+-                        assert_eq!(config.ipv4, Some("10.8.0.2".parse().unwrap()));
+-                        assert_eq!(config.dns_servers, vec!["10.8.0.1".parse::<std::net::IpAddr>().unwrap()]);
+-                        assert_eq!(config.mtu, 1500);
++                event = session.next_event() => match event.map_err(|_| "standalone handshake event failed")? {
++                    Event::Network { config, .. } => {
++                        if config.ipv4 != Some("10.8.0.2".parse().unwrap())
++                            || config.dns_servers != vec!["10.8.0.1".parse::<std::net::IpAddr>().unwrap()] || config.mtu != 1500 {
++                            break Err("standalone authenticated network push rejected");
++                        }
+                         configured = true;
+                     },
+                     Event::State { name, error, fatal, .. } => {
+-                        assert!(!error && !fatal, "OpenVPN: {name}");
+-                        connected |= name == "CONNECTED";
+-                    }
+-                    Event::Stopped => panic!("stopped before authenticated transfer"),
++                        if error || fatal { break Err("standalone authentication failed"); }
++                        connected |= name == "CONNECTED";
++                    }
++                    Event::Stopped => break Err("stopped before authenticated transfer"),
+                     _ => {}
+                 },
+                 output = ip.next_event() => match output.unwrap() {
+@@ -1118,7 +1151,7 @@
+                             let (n, source) = timeout(Duration::from_secs(3), app.recv_from(&mut reply)).await.unwrap().unwrap();
+                             assert_eq!(source, "10.8.0.1:53535".parse().unwrap());
+                             assert_eq!(&reply[..n], b"Rontrolled-openvpn-tun");
+-                            break;
++                            break Ok(());
+                         }
+                         // First retain the unchanged IP echo regression. Next the
+                         // service reverses a fresh genuine application datagram.
+@@ -1140,12 +1173,25 @@
+                         }).await.unwrap();
+                         session.input().send_ip(generation, &expected).await.unwrap();
+                     }
+-                    Event::Stopped => panic!("stopped before returned IP packet"),
++                    Event::Stopped => break Err("stopped before returned IP packet"),
+                     _ => {}
+                 }
+             }
+         }
+-    }).await.unwrap();
++    }).await;
++    if !matches!(initial, Ok(Ok(()))) {
++        stop.cancel();
++        drop(app_socket.take());
++        drop(tun.take());
++        let _driver_result = timeout(Duration::from_secs(2), task).await.map_err(|_| "standalone carrier did not retire")?
++            .map_err(|_| "standalone carrier join failed")?;
++        session.shutdown().await.map_err(|_| "standalone native worker retirement unconfirmed")?;
++        let release = timeout(Duration::from_secs(5), released).await;
++        attempt.resources_retired().await;
++        if !matches!(release, Ok(Ok(Ok(())))) { return Err("standalone socket release unconfirmed".into()); }
++        attempt.retry_exact().await?;
++        return Ok(());
++    }
+     assert!(reverse, "application reply path was not exercised");
+     assert_eq!(fixture.received_ip_packets(), 2);
+     // Signal only after authenticated traffic, actual kernel UDP reply and
+@@ -1248,17 +1294,24 @@
+     session.shutdown().await.unwrap();
+     // Observe the actual asynchronous Drop lease RPC result; never manually
+     // release a descriptor or fake the Agent's acknowledgement.
+-    timeout(Duration::from_secs(5), released).await.unwrap().unwrap().unwrap();
+-    client.empty(Operation::Disconnect(fence)).await.unwrap();
+-    assert!(clean(&client.status().await.unwrap()));
++    let release = timeout(Duration::from_secs(5), released).await;
++    attempt.resources_retired().await;
++    if !matches!(release, Ok(Ok(Ok(())))) { return Err("standalone socket release unconfirmed".into()); }
++    client.empty(Operation::Disconnect(fence)).await.map_err(|_| "standalone exact disconnect unconfirmed")?;
++    if !clean(&client.status().await.map_err(|_| "standalone clean readback missing")?) {
++        return Err("standalone clean readback unconfirmed".into());
++    }
++    attempt.confirmed_clean().await;
+     client.abandon();
+     eprintln!("ordinary Engine verified authenticated OpenVPN IP roundtrip through real utun and Agent cleanup");
+     eprintln!("ordinary application received reversed OpenVPN UDP service reply through kernel utun");
++    Ok(())
+ }
+ 
+ #[tokio::test]
+ async fn standalone_prepare_cancel_after_agent_acquisition_retires_exact_owner() {
+     use usque_core::chain_exit::{ImportSecrets, StandaloneOpenVpnProfile};
++    for initially_pending in [false, true] {
+     let peer = "192.0.2.42:1194".parse().unwrap();
+     let profile = StandaloneOpenVpnProfile::prepare(&ImportSecrets::new(
+         "client\ndev tun\nproto udp\nremote 192.0.2.42 1194\nauth-user-pass\n<ca>\nTEST\n</ca>\n".into()
+@@ -1292,20 +1345,41 @@
+                 protocol_version: PROTOCOL_VERSION,
+                 agent_version: env!("CARGO_PKG_VERSION").into(),
+                 architecture: std::env::consts::ARCH.into(),
+-                phase, fence, caller_owns_transaction: owns, ..Default::default()
++                phase, fence, caller_owns_transaction: owns,
++                recovery_pending: phase == p::AgentPhase::RecoveryRequired as i32, ..Default::default()
+             }))
+         };
+         assert!(matches!(respond(&socket, 2, status(p::AgentPhase::Preparing as i32, Some(expected.clone()), true)), Operation::Status(_)));
+-        assert_eq!(respond(&socket, 3, empty()), Operation::Disconnect(expected));
+-        assert!(matches!(respond(&socket, 4, status(p::AgentPhase::Clean as i32, None, false)), Operation::Status(_)));
++        assert_eq!(respond(&socket, 3, empty()), Operation::Disconnect(expected.clone()));
++        if initially_pending {
++            assert!(matches!(respond(&socket, 4, status(p::AgentPhase::RecoveryRequired as i32, Some(expected.clone()), true)), Operation::Status(_)));
++            // The first shared Stop retains the exact owner without an RPC;
++            // only explicit retry checks status and retries exact Disconnect.
++            assert!(matches!(respond(&socket, 5, status(p::AgentPhase::RecoveryRequired as i32, Some(expected.clone()), true)), Operation::Status(_)));
++            assert_eq!(respond(&socket, 6, empty()), Operation::Disconnect(expected));
++            assert!(matches!(respond(&socket, 7, status(p::AgentPhase::Clean as i32, None, false)), Operation::Status(_)));
++        } else {
++            assert!(matches!(respond(&socket, 4, status(p::AgentPhase::Clean as i32, None, false)), Operation::Status(_)));
++        }
+         // Hold the authenticated peer until the final clean status is read.
+         socket
+     });
+-    let result = prepare_owned_standalone_dial(&client, &before, &fence, id, &profile, &cancel).await;
+-    assert_eq!(result.err().unwrap().to_string(), "standalone startup did not reach exact Prepare readiness");
++    let attempt = crate::standalone_openvpn_owner::StandaloneAttempt::default();
++    let result = prepare_owned_standalone_dial(&client, &before, &fence, id, &profile, &cancel, &attempt).await;
++    if initially_pending {
++        assert_eq!(result.err().unwrap(), StandaloneStartFailure::CleanupUnconfirmed);
++        let joined_worker = tokio::spawn(async { Err("startup cleanup pending".to_string()) });
++        let mut owner = crate::standalone_openvpn_owner::StandaloneOwner::with_attempt(id, cancel.clone(), joined_worker, attempt.clone());
++        assert!(owner.shutdown_with_retry(false).await.is_err());
++        assert!(owner.shutdown_with_retry(true).await.is_ok());
++    } else {
++        assert_eq!(result.err().unwrap(), StandaloneStartFailure::CancelledClean);
++    }
++    assert!(!attempt.retry_exact().await.unwrap());
+     assert!(cancel.is_cancelled());
+     client.abandon();
+     worker.join().unwrap();
++    }
+ }
+ 
+ #[cfg(feature = "macos-test-tun")]
+diff --git a/crates/usque-engine/src/lib.rs b/crates/usque-engine/src/lib.rs
+--- a/crates/usque-engine/src/lib.rs
++++ b/crates/usque-engine/src/lib.rs
+@@ -2923,6 +2923,8 @@
+                 if !phase.begin() {
+                     return Err(ControlServiceError::InvalidRequest("standalone health already owned".into()));
+                 }
++                let attempt = standalone_openvpn_owner::StandaloneAttempt::default();
++                let driver_attempt = attempt.clone();
+                 let worker = tokio::task::spawn_blocking(move || {
+                     let _exit = phase.worker_exit_guard();
+                     let runtime = tokio::runtime::Builder::new_current_thread()
+@@ -2930,16 +2932,15 @@
+                     runtime.block_on(async move {
+                         let peer = tokio::net::UdpSocket::from_std(peer).unwrap();
+                         macos_agent::request_tests::run_controlled_standalone_fixture(
+-                            profile_id, prepared, peer, driver_cancel, ready, phase,
+-                        ).await;
+-                    });
+-                    Ok::<(), String>(())
++                            profile_id, prepared, peer, driver_cancel, ready, phase, driver_attempt,
++                        ).await
++                    })
+                 });
+                 // Register the only exact owner before awaiting readiness;
+                 // a cancelled startup waiter cannot drop or replace it.
+                 *self.standalone_fixture_owner.lock().await = Some(
+-                    macos_agent::request_tests::StandaloneFixtureOwner::new(
+-                        profile_id, startup_cancel.clone(), worker,
++                    macos_agent::request_tests::StandaloneFixtureOwner::with_attempt(
++                        profile_id, startup_cancel.clone(), worker, attempt,
+                     )
+                 );
+                 let ready = tokio::select! {
+diff --git a/crates/usque-engine/src/disconnect_cleanup.rs b/crates/usque-engine/src/disconnect_cleanup.rs
+--- a/crates/usque-engine/src/disconnect_cleanup.rs
++++ b/crates/usque-engine/src/disconnect_cleanup.rs
+@@ -38,7 +38,7 @@
+         match self {
+             Self::Active(runtime) => runtime.shutdown_with_authorization(interactive).await,
+             #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
+-            Self::Standalone(owner) => owner.shutdown().await,
++            Self::Standalone(owner) => owner.shutdown_with_retry(interactive).await,
+             #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
+             Self::ControlledProxy(owner) => {
+                 owner.shutdown(interactive).await.map_err(ControlServiceError::MacSystemProxy)?;
