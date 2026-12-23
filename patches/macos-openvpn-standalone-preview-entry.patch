@@ -1,0 +1,298 @@
+diff --git a/proto/usque/v1/control.proto b/proto/usque/v1/control.proto
+--- a/proto/usque/v1/control.proto
++++ b/proto/usque/v1/control.proto
+@@ -1420,6 +1420,21 @@
+   repeated string persisted_operation_ids = 12;
+ }
+ 
++// Disposable fixture-only command. Opaque ID references the exact registered
++// test profile/socket; no endpoint, path or credentials cross this message.
++// Production engines reject every operation before mutation.
++enum StandaloneOpenVpnPreviewOperation {
++  STANDALONE_OPEN_VPN_PREVIEW_OPERATION_UNSPECIFIED = 0;
++  STANDALONE_OPEN_VPN_PREVIEW_OPERATION_IMPORT = 1;
++  STANDALONE_OPEN_VPN_PREVIEW_OPERATION_CONNECT = 2;
++  STANDALONE_OPEN_VPN_PREVIEW_OPERATION_CANCEL_IMPORT = 3;
++}
++message StandaloneOpenVpnPreviewRequest {
++  string fixture_id = 1;
++  StandaloneOpenVpnPreviewOperation operation = 2;
++  bool confirmed = 3;
++}
++
+ message ControlRequest {
+   string request_id = 1;
+   // 19 was PauseCaptivePortalRequest (removed).
+@@ -1469,6 +1484,7 @@
+     ProtonVpnRequest proton_vpn = 52;
+     ScenarioRequest scenario = 53;
+     EndpointSubscriptionRequest endpoint_subscription = 54;
++    StandaloneOpenVpnPreviewRequest standalone_openvpn_preview = 55;
+   }
+ }
+ 
+diff --git a/crates/usque-engine/src/lib.rs b/crates/usque-engine/src/lib.rs
+--- a/crates/usque-engine/src/lib.rs
++++ b/crates/usque-engine/src/lib.rs
+@@ -181,6 +181,8 @@
+     standalone_fixture_owner: Mutex<Option<macos_agent::request_tests::StandaloneFixtureOwner>>,
+     #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
+     standalone_fixture_phase: Arc<std::sync::atomic::AtomicI32>,
++    #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
++    standalone_preview_fixture: Mutex<Option<macos_agent::request_tests::StandalonePreviewFixture>>,
+     disconnect_cleanup: Mutex<Option<tokio::task::JoinHandle<Result<(), ControlServiceError>>>>,
+     disconnect_owners: Arc<Mutex<std::collections::VecDeque<disconnect_cleanup::ShutdownOwner>>>,
+     disconnect_cleanup_failed: std::sync::atomic::AtomicBool,
+@@ -699,6 +701,8 @@
+                 standalone_fixture_owner: Mutex::new(None),
+                 #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
+                 standalone_fixture_phase: Arc::default(),
++                #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
++                standalone_preview_fixture: Mutex::new(None),
+                 disconnect_cleanup: Mutex::new(None),
+                 disconnect_owners: Arc::default(),
+                 disconnect_cleanup_failed: std::sync::atomic::AtomicBool::new(false),
+@@ -1192,6 +1196,12 @@
+         // Keep the large configuration/maintenance dispatch frame off the
+         // worker stack while polling a live connection or its cleanup.
+         match payload {
++            control_request::Payload::StandaloneOpenvpnPreview(request) => {
++                #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
++                return Box::pin(self.standalone_preview_command(request)).await;
++                #[cfg(not(all(target_os = "macos", test, feature = "macos-test-tun")))]
++                { let _ = request; Err(ControlServiceError::FeatureUnavailable("standalone OpenVPN preview unavailable in this build")) }
++            }
+             control_request::Payload::Disconnect(_) => {
+                 #[cfg(target_os = "macos")]
+                 let snapshot = self.disconnect_confirmed().await?;
+@@ -1245,6 +1255,72 @@
+         }
+     }
+ 
++    #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
++    async fn standalone_preview_command(
++        &self, request: v1::StandaloneOpenVpnPreviewRequest,
++    ) -> Result<control_response::Payload, ControlServiceError> {
++        use v1::StandaloneOpenVpnPreviewOperation as Action;
++        use usque_core::chain_exit::StandaloneOpenVpnProfile;
++        // Only a disposable runner whose root fixture registered this exact
++        // socket and profile may enter this branch. No user input path.
++        if std::env::var("USQUE_REAL_ENGINE_TEST").as_deref() != Ok("1")
++            || std::env::var("USQUE_DISPOSABLE_MAC").as_deref() != Ok("1")
++            || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
++            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
++        {
++            return Err(ControlServiceError::FeatureUnavailable(
++                "standalone OpenVPN preview requires a disposable fixture",
++            ));
++        }
++        let id = parse_profile_id(&request.fixture_id)?;
++        let action = Action::try_from(request.operation)
++            .map_err(|_| ControlServiceError::InvalidRequest("preview operation invalid".into()))?;
++        if action == Action::Connect && !request.confirmed {
++            return Err(ControlServiceError::InvalidRequest("preview connection confirmation required".into()));
++        }
++        let startup_cancel = if action == Action::Connect {
++            Some(self.gate_connection_request().await)
++        } else { None };
++        let mutation = self.mutation_lock.clone().lock_owned().await;
++        if self.standalone_fixture_owner.lock().await.is_some() || self.data_plane.lock().await.is_some()
++            || !self.disconnect_owners.lock().await.is_empty() {
++            return Err(ControlServiceError::InvalidRequest("an existing owner must be disconnected first".into()));
++        }
++        let mut slot = self.standalone_preview_fixture.lock().await;
++        let fixture = slot.as_mut().filter(|fixture| fixture.profile_id == id)
++            .ok_or_else(|| ControlServiceError::InvalidRequest("preview fixture not registered".into()))?;
++        match action {
++            Action::Import => {
++                let peer = fixture.peer.as_ref().ok_or_else(|| ControlServiceError::InvalidRequest("preview fixture consumed".into()))?;
++                let exact = peer.local_addr().map_err(|_| ControlServiceError::InvalidRequest("preview fixture socket unavailable".into()))?;
++                let candidate = StandaloneOpenVpnProfile::prepare(&fixture.raw, exact)
++                    .map_err(|_| ControlServiceError::InvalidRequest("preview configuration rejected".into()))?;
++                fixture.prepared = Some(candidate);
++            }
++            Action::CancelImport => { fixture.prepared = None; }
++            Action::Connect => {
++                let cancel = startup_cancel.expect("Connect owns startup cancellation");
++                if cancel.is_cancelled() {
++                    return Err(ControlServiceError::InvalidRequest("preview connection cancelled".into()));
++                }
++                let prepared = fixture.prepared.take().ok_or_else(|| ControlServiceError::InvalidRequest("preview configuration not imported".into()))?;
++                let peer = fixture.peer.take().ok_or_else(|| ControlServiceError::InvalidRequest("preview fixture consumed".into()))?;
++                // Release the unconsumed import slot before the worker starts.
++                slot.take();
++                drop(slot);
++                let snapshot = Box::pin(self.connect_selected_with_startup_lock(
++                    id, cancel, false, Some(mutation), None, Some(prepared), Some(peer),
++                )).await?;
++                return Ok(control_response::Payload::Status(Box::new(self.snapshot_with_quality_to_proto(&snapshot))));
++            }
++            Action::Unspecified => return Err(ControlServiceError::InvalidRequest("preview operation required".into())),
++        }
++        drop(slot);
++        drop(mutation);
++        let snapshot = self.status_snapshot().await;
++        Ok(control_response::Payload::Status(Box::new(self.snapshot_with_quality_to_proto(&snapshot))))
++    }
++
+     async fn handle_other_payload(
+         &self,
+         payload: control_request::Payload,
+@@ -1252,6 +1328,7 @@
+         match payload {
+             control_request::Payload::Connect(_)
+             | control_request::Payload::Disconnect(_)
++            | control_request::Payload::StandaloneOpenvpnPreview(_)
+             | control_request::Payload::Retry(_) => unreachable!("handled in connection dispatch"),
+             control_request::Payload::Scenario(request) => Ok(control_response::Payload::Scenario(
+                 Box::pin(self.scenario_command(request)).await?,
+diff --git a/crates/usque-engine/src/macos_agent/request_tests.rs b/crates/usque-engine/src/macos_agent/request_tests.rs
+--- a/crates/usque-engine/src/macos_agent/request_tests.rs
++++ b/crates/usque-engine/src/macos_agent/request_tests.rs
+@@ -799,15 +799,41 @@
+     ).await;
+     assert!(matches!(wrong, Err(crate::ControlServiceError::InvalidRequest(_))));
+     assert_eq!(observed(&service).await.standalone_openvpn_phase, 0);
+-    // The scoped root fixture will accept exactly one audited ordinary Engine
+-    // connection. Both negative preflights above must stay before Agent I/O.
+-    let cancel = CancellationToken::new();
+-    let result = service.connect_selected_with_startup_lock(
+-        profile_id, cancel.clone(), false, Some(service.mutation_lock.clone().lock_owned().await),
+-        None, Some(profile()), Some(peer),
+-    ).await.unwrap();
+-    assert!(!cancel.is_cancelled());
+-    assert_eq!(result.phase, phase);
++    // The scoped root fixture accepts exactly one audited ordinary Engine
++    // connection, only after actual framed import, confirmation and selection.
++    *service.standalone_preview_fixture.lock().await = Some(StandalonePreviewFixture {
++        profile_id, raw: imported.clone(), peer: Some(peer), prepared: None,
++    });
++    use usque_ipc::v1::{self, control_request, control_response, StandaloneOpenVpnPreviewOperation as Action};
++    async fn command(service: &crate::ControlService, id: Uuid, action: Action, confirmed: bool) -> v1::ControlResponse {
++        let request = v1::ControlRequest {
++            request_id: "preview-command".into(),
++            payload: Some(control_request::Payload::StandaloneOpenvpnPreview(v1::StandaloneOpenVpnPreviewRequest {
++                fixture_id: id.to_string(), operation: action as i32, confirmed,
++            })),
++        };
++        let request = usque_ipc::decode_frame(usque_ipc::encode_frame(&request).unwrap()).unwrap();
++        let reply = service.handle(request).await;
++        usque_ipc::decode_frame(usque_ipc::encode_frame(&reply).unwrap()).unwrap()
++    }
++    assert!(command(&service, Uuid::from_u128(0), Action::Import, false).await.error.is_some());
++    assert!(command(&service, profile_id, Action::Connect, true).await.error.is_some());
++    assert!(command(&service, profile_id, Action::Import, false).await.error.is_none());
++    assert!(service.standalone_preview_fixture.lock().await.as_ref().unwrap().prepared.is_some());
++    assert!(command(&service, profile_id, Action::Connect, false).await.error.is_some());
++    assert!(command(&service, profile_id, Action::CancelImport, false).await.error.is_none());
++    assert!(service.standalone_preview_fixture.lock().await.as_ref().unwrap().prepared.is_none());
++    assert!(command(&service, profile_id, Action::Connect, true).await.error.is_some());
++    assert_eq!(observed(&service).await.standalone_openvpn_phase, 0);
++    assert!(command(&service, profile_id, Action::Import, false).await.error.is_none());
++    let result = command(&service, profile_id, Action::Connect, true).await;
++    assert!(result.error.is_none());
++    let Some(control_response::Payload::Status(result)) = result.payload else { panic!("preview status absent") };
++    assert_eq!(result.standalone_openvpn_phase, StandaloneOpenVpnPhase::Connected as i32);
++    let cancel = service.gate_startup_cancel.lock().await.clone();
++    assert!(!cancel.is_cancelled());
++    assert!(service.standalone_preview_fixture.lock().await.is_none());
++    eprintln!("framed standalone preview import, cancel, confirmation and explicit IPC Connect verified");
+     let status = observed(&service).await;
+     assert_eq!(status.standalone_openvpn_phase, StandaloneOpenVpnPhase::Connected as i32);
+     assert!(status.transport.is_empty());
+@@ -822,9 +848,18 @@
+     assert!(matches!(conflicting, Err(crate::ControlServiceError::AlreadyConnected(id)) if id == profile_id));
+     // Exercise the actual shared Stop and retained-owner cleanup queue, not a
+     // fixture-side direct teardown call after returning from startup.
+-    let stopped = service.disconnect_confirmed().await.unwrap();
+-    assert!(cancel.is_cancelled());
+-    assert_eq!(stopped.phase, crate::ConnectionPhase::Disconnected);
++    let stop_request = v1::ControlRequest {
++        request_id: "preview-stop".into(),
++        payload: Some(control_request::Payload::Disconnect(Default::default())),
++    };
++    let stop_request = usque_ipc::decode_frame(usque_ipc::encode_frame(&stop_request).unwrap()).unwrap();
++    let stopped = service.handle(stop_request).await;
++    let stopped: v1::ControlResponse = usque_ipc::decode_frame(usque_ipc::encode_frame(&stopped).unwrap()).unwrap();
++    assert!(stopped.error.is_none());
++    let Some(control_response::Payload::Status(stopped)) = stopped.payload else { panic!("stop status absent") };
++    assert!(cancel.is_cancelled());
++    assert_eq!(stopped.phase, v1::ConnectionPhase::Disconnected as i32);
++    assert_eq!(stopped.standalone_openvpn_phase, 0);
+     assert_eq!(observed(&service).await.standalone_openvpn_phase, 0);
+     assert!(service.standalone_fixture_owner.lock().await.is_none());
+     assert!(service.disconnect_owners.lock().await.is_empty());
+@@ -1045,6 +1080,14 @@
+ }
+ 
+ #[cfg(feature = "macos-test-tun")]
++pub(crate) struct StandalonePreviewFixture {
++    pub(crate) profile_id: Uuid,
++    pub(crate) raw: usque_core::chain_exit::ImportSecrets,
++    pub(crate) peer: Option<tokio::net::UdpSocket>,
++    pub(crate) prepared: Option<usque_core::chain_exit::StandaloneOpenVpnProfile>,
++}
++
++#[cfg(feature = "macos-test-tun")]
+ pub(crate) struct StandaloneFixtureOwner {
+     pub(crate) profile_id: Uuid,
+     cancel: tokio_util::sync::CancellationToken,
+@@ -1092,12 +1135,35 @@
+ 
+ #[cfg(feature = "macos-test-tun")]
+ #[tokio::test]
+-async fn standalone_shared_cleanup_retains_owner_without_clean_proof() {
++async fn standalone_preview_rpc_denied_without_host_fixture() {
+     let d = tempfile::tempdir().unwrap();
+     let service = crate::ControlService::open_with_vault(
+         crate::ConfigStore::new(d.path().join("config.json")),
+         std::sync::Arc::new(crate::tests::MemoryVault::default()),
+     ).unwrap();
++    let reply = service.handle(usque_ipc::v1::ControlRequest {
++        request_id: "release-fence".into(),
++        payload: Some(usque_ipc::v1::control_request::Payload::StandaloneOpenvpnPreview(
++            usque_ipc::v1::StandaloneOpenVpnPreviewRequest {
++                fixture_id: Uuid::nil().to_string(), operation: 2, confirmed: true,
++            }
++        )),
++    }).await;
++    assert!(reply.error.is_some());
++    assert!(service.standalone_fixture_owner.lock().await.is_none());
++    assert!(service.disconnect_owners.lock().await.is_empty());
++    assert!(service.data_plane.lock().await.is_none());
++    assert_eq!(service.event_snapshot().await.standalone_openvpn_phase, 0);
++}
++
++#[cfg(feature = "macos-test-tun")]
++#[tokio::test]
++async fn standalone_shared_cleanup_retains_owner_without_clean_proof() {
++    let d = tempfile::tempdir().unwrap();
++    let service = crate::ControlService::open_with_vault(
++        crate::ConfigStore::new(d.path().join("config.json")),
++        std::sync::Arc::new(crate::tests::MemoryVault::default()),
++    ).unwrap();
+     let cancel = tokio_util::sync::CancellationToken::new();
+     let worker = tokio::spawn(async { Err("fixture lacks clean proof".to_owned()) });
+     service.queue_standalone_fixture_shutdown(
+diff --git a/crates/usque-ipc/src/lib.rs b/crates/usque-ipc/src/lib.rs
+--- a/crates/usque-ipc/src/lib.rs
++++ b/crates/usque-ipc/src/lib.rs
+@@ -132,6 +132,18 @@
+     use super::*;
+ 
+     #[test]
++    fn standalone_preview_command_uses_append_only_tag_55() {
++        let request = v1::ControlRequest {
++            request_id: "x".into(),
++            payload: Some(v1::control_request::Payload::StandaloneOpenvpnPreview(
++                v1::StandaloneOpenVpnPreviewRequest { fixture_id: "f".into(), operation: 2, confirmed: true }
++            )),
++        };
++        assert_eq!(request.encode_to_vec(), [0x0a, 1, b'x', 0xba, 3, 7, 0x0a, 1, b'f', 0x10, 2, 0x18, 1]);
++        assert_eq!(v1::ControlRequest::decode(request.encode_to_vec().as_slice()).unwrap(), request);
++    }
++
++    #[test]
+     fn standalone_openvpn_status_is_append_only() {
+         #[derive(Clone, PartialEq, prost::Message)]
+         struct Legacy {
