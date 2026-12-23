@@ -1,0 +1,312 @@
+diff --git a/apps/usque_gui/lib/services/engine_client.dart b/apps/usque_gui/lib/services/engine_client.dart
+--- a/apps/usque_gui/lib/services/engine_client.dart
++++ b/apps/usque_gui/lib/services/engine_client.dart
+@@ -497,6 +497,15 @@
+   final String? errorCode;
+ }
+ 
++enum StandaloneOpenVpnPreviewAction { importProfile, connect, cancelImport }
++
++/// Opaque test fixture only. It cannot supply real paths, endpoints or secrets.
++abstract interface class StandaloneOpenVpnPreviewClient {
++  Future<EngineSnapshot> standaloneOpenVpnPreview(
++    String fixtureId, StandaloneOpenVpnPreviewAction action, {bool confirmed = false}
++  );
++}
++
+ abstract interface class ChainProfileClient {
+   Future<ChainProfileResult> chainProfile(Map<String, Object?> request);
+   Future<List<ChainConfigurationFile>> pickChainConfigurations();
+diff --git a/apps/usque_gui/lib/services/desktop_engine_client.dart b/apps/usque_gui/lib/services/desktop_engine_client.dart
+--- a/apps/usque_gui/lib/services/desktop_engine_client.dart
++++ b/apps/usque_gui/lib/services/desktop_engine_client.dart
+@@ -42,7 +42,8 @@
+         MacosServiceClient,
+         MacosKeychainClient,
+         AdsRulesClient,
+-        EndpointSubscriptionClient {
++        EndpointSubscriptionClient,
++        StandaloneOpenVpnPreviewClient {
+   @override
+   Future<MacosServiceState> getMacosServiceState() async =>
+       MacosServiceState.fromMap(
+@@ -915,6 +916,32 @@
+   Future<void> openAlwaysOnVpnSettings() async {}
+ 
+   @override
++  Future<EngineSnapshot> standaloneOpenVpnPreview(
++    String fixtureId, StandaloneOpenVpnPreviewAction action, {bool confirmed = false}
++  ) {
++    if (!standaloneOpenVpnPreviewEnabled || !Platform.isMacOS) {
++      throw const EngineException('STANDALONE_PREVIEW_UNAVAILABLE', 'Standalone OpenVPN preview unavailable.');
++    }
++    if (action == StandaloneOpenVpnPreviewAction.connect && !confirmed) {
++      throw const EngineException('STANDALONE_PREVIEW_CONFIRMATION_REQUIRED', 'Confirm the controlled connection first.');
++    }
++    final intent = action == StandaloneOpenVpnPreviewAction.connect ? ++_connectionIntent : null;
++    return _serialized(() async {
++      final payload = ControlPayloadWriter()
++        ..string(1, fixtureId)
++        ..enumeration(2, action.index + 1);
++      if (confirmed) payload.boolean(3, true);
++      final response = await _request(55, payload.takeBytes(), connectionIntent: intent);
++      final snapshot = response.snapshot;
++      if (snapshot == null) {
++        throw const EngineException('STANDALONE_PREVIEW_STATUS_UNCONFIRMED', 'Standalone status was not confirmed.');
++      }
++      _observeSnapshot(snapshot);
++      return snapshot;
++    });
++  }
++
++  @override
+   Future<EngineSnapshot> connect(
+     UsqueProfile profile, {
+     bool background = false,
+diff --git a/apps/usque_gui/lib/state/app_controller.dart b/apps/usque_gui/lib/state/app_controller.dart
+--- a/apps/usque_gui/lib/state/app_controller.dart
++++ b/apps/usque_gui/lib/state/app_controller.dart
+@@ -537,6 +537,7 @@
+   bool get connectionActionEnabled =>
+       _exitCleanup == null &&
+       (!busy ||
++          _standalonePreviewStarting ||
+           snapshot.isTransitional ||
+           _pendingConnection?.intent == _connectionIntent) &&
+       snapshot.phase != ConnectionPhase.disconnecting &&
+@@ -1994,6 +1995,50 @@
+           snapshot.tunnelInterfacePresent ||
+           needsDisconnectCleanup);
+ 
++  String? _standalonePreviewImportedId;
++  String? get standalonePreviewImportedId => _standalonePreviewImportedId;
++  bool get standalonePreviewSupported => standaloneOpenVpnPreviewEnabled &&
++      defaultTargetPlatform == TargetPlatform.macOS && _engine is StandaloneOpenVpnPreviewClient;
++  bool _standalonePreviewStarting = false;
++
++  Future<bool> standalonePreviewCommand(
++    String fixtureId, StandaloneOpenVpnPreviewAction action, {bool confirmed = false}
++  ) async {
++    if (!standalonePreviewSupported || busy || _exitCleanup != null ||
++        snapshot.isConnected || snapshot.isTransitional || snapshot.standaloneOpenVpnPhase.ownsLifecycle) return false;
++    final client = _engine as StandaloneOpenVpnPreviewClient;
++    if (action == StandaloneOpenVpnPreviewAction.connect &&
++        (!confirmed || _standalonePreviewImportedId != fixtureId)) return false;
++    final connecting = action == StandaloneOpenVpnPreviewAction.connect;
++    final intent = ++_connectionIntent;
++    if (connecting) {
++      _standalonePreviewStarting = true;
++      snapshot = const EngineSnapshot(standaloneOpenVpnPhase: StandaloneOpenVpnPhase.starting);
++      _standalonePreviewImportedId = null;
++    }
++    try {
++      final success = await _run(() async {
++        final reply = await client.standaloneOpenVpnPreview(fixtureId, action, confirmed: confirmed);
++        if (intent != _connectionIntent) return;
++        if (!connecting && reply.standaloneOpenVpnPhase.ownsLifecycle) {
++          snapshot = reply;
++          throw const EngineException('STANDALONE_PREVIEW_STATUS_UNCONFIRMED', 'Unexpected owner during import.');
++        }
++        snapshot = reply;
++        _standalonePreviewImportedId = action == StandaloneOpenVpnPreviewAction.importProfile ? fixtureId : null;
++      }, affectsConnection: false, connectionIntent: intent);
++      if (!success && connecting && intent == _connectionIntent) {
++        // The request may have reached the Engine even if its reply was lost.
++        // Until a separate status read or Stop proves absence, keep cleanup pending.
++        snapshot = const EngineSnapshot(standaloneOpenVpnPhase: StandaloneOpenVpnPhase.cleanupPending);
++      }
++      return success && intent == _connectionIntent;
++    } finally {
++      _standalonePreviewStarting = false;
++      _notifyListeners();
++    }
++  }
++
+   bool get connectionActionDisconnects =>
+       snapshot.standaloneOpenVpnPhase.ownsLifecycle ||
+       snapshot.isConnected ||
+diff --git a/apps/usque_gui/lib/widgets/home/home_details.dart b/apps/usque_gui/lib/widgets/home/home_details.dart
+--- a/apps/usque_gui/lib/widgets/home/home_details.dart
++++ b/apps/usque_gui/lib/widgets/home/home_details.dart
+@@ -5,6 +5,7 @@
+ import '../../core/usque_theme.dart';
+ import '../../models/app_models.dart';
+ import '../../state/app_controller.dart';
++import '../../services/engine_client.dart';
+ import '../common.dart';
+ import '../controller_selector.dart';
+ 
+@@ -98,6 +99,8 @@
+   bool socks5,
+   StandaloneOpenVpnPhase standalone,
+   bool canStop,
++  bool canImportFixture,
++  String? importedFixture,
+ });
+ 
+ class _ConnectionDetailsReadout extends StatelessWidget {
+@@ -117,6 +120,8 @@
+       socks5: app.activeProfile.frontends.socks5,
+       standalone: app.snapshot.standaloneOpenVpnPhase,
+       canStop: app.connectionActionEnabled,
++      canImportFixture: app.standalonePreviewSupported && !app.busy && !app.snapshot.isConnected && !app.snapshot.isTransitional && !app.snapshot.standaloneOpenVpnPhase.ownsLifecycle,
++      importedFixture: app.standalonePreviewImportedId,
+     ),
+     builder: (context, view) {
+       final strings = controller.strings;
+@@ -143,6 +148,12 @@
+         child: Column(
+           crossAxisAlignment: CrossAxisAlignment.stretch,
+           children: [
++            if (standaloneOpenVpnPreviewEnabled && theme.platform == TargetPlatform.macOS && standaloneFixtureId.isNotEmpty && controller.standalonePreviewSupported)
++              StandaloneOpenVpnFixtureEntry(
++                fixtureId: standaloneFixtureId, enabled: view.canImportFixture,
++                imported: view.importedFixture == standaloneFixtureId,
++                onCommand: (action, confirmed) => controller.standalonePreviewCommand(standaloneFixtureId, action, confirmed: confirmed),
++              ),
+             if (standaloneOpenVpnPreviewEnabled && theme.platform == TargetPlatform.macOS && view.standalone.ownsLifecycle)
+               StandaloneOpenVpnPreviewStatus(
+                 phase: view.standalone,
+@@ -218,3 +229,37 @@
+     );
+   }
+ }
++
++const standaloneFixtureId = String.fromEnvironment('USQUE_STANDALONE_OPENVPN_FIXTURE_ID');
++
++/// Explicit controlled selection. Real files/nodes are not selectable here.
++class StandaloneOpenVpnFixtureEntry extends StatelessWidget {
++  const StandaloneOpenVpnFixtureEntry({required this.fixtureId, required this.enabled, required this.imported, required this.onCommand, super.key});
++  final String fixtureId;
++  final bool enabled;
++  final bool imported;
++  final Future<bool> Function(StandaloneOpenVpnPreviewAction, bool) onCommand;
++  @override
++  Widget build(BuildContext context) {
++    if (!standaloneOpenVpnPreviewEnabled || Theme.of(context).platform != TargetPlatform.macOS || fixtureId.isEmpty) return const SizedBox.shrink();
++    final zh = Localizations.localeOf(context).languageCode == 'zh';
++    return Column(key: const ValueKey('standalone-fixture-entry'), crossAxisAlignment: CrossAxisAlignment.start, children: [
++      Text(zh ? 'OpenVPN · 受控测试配置' : 'OpenVPN · controlled test profile'),
++      TextButton(key: const ValueKey('standalone-fixture-import'),
++        onPressed: enabled && !imported ? () => onCommand(StandaloneOpenVpnPreviewAction.importProfile, false) : null,
++        child: Text(zh ? '导入测试配置' : 'Import test profile')),
++      if (imported) ...[
++        TextButton(key: const ValueKey('standalone-fixture-cancel'), onPressed: enabled ? () => onCommand(StandaloneOpenVpnPreviewAction.cancelImport, false) : null, child: Text(zh ? '取消导入' : 'Cancel import')),
++        FilledButton(key: const ValueKey('standalone-fixture-connect'), onPressed: enabled ? () async {
++          final approved = await showDialog<bool>(context: context, builder: (context) => AlertDialog(
++            title: Text(zh ? '确认受控连接？' : 'Confirm controlled connection?'),
++            content: Text(zh ? '仅使用预先登记的测试配置，不连接真实服务商。' : 'Use only the registered test profile, not a real VPN provider.'),
++            actions: [TextButton(onPressed: () => Navigator.pop(context, false), child: Text(zh ? '取消' : 'Cancel')),
++              TextButton(onPressed: () => Navigator.pop(context, true), child: Text(zh ? '确认' : 'Confirm'))],
++          ));
++          if (approved == true) await onCommand(StandaloneOpenVpnPreviewAction.connect, true);
++        } : null, child: Text(zh ? '连接测试配置' : 'Connect test profile')),
++      ],
++    ]);
++  }
++}
+diff --git a/apps/usque_gui/test/native_standalone_openvpn_entry_test.dart b/apps/usque_gui/test/native_standalone_openvpn_entry_test.dart
+new file mode 100644
+--- /dev/null
++++ b/apps/usque_gui/test/native_standalone_openvpn_entry_test.dart
+@@ -0,0 +1,100 @@
++import 'dart:typed_data';
++
++import 'package:flutter/foundation.dart';
++import 'package:flutter/material.dart';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:usque/models/app_models.dart';
++import 'package:usque/services/control_codec.dart';
++import 'package:usque/services/desktop_engine_client.dart';
++import 'package:usque/services/desktop_engine_transport.dart';
++import 'package:usque/services/engine_client.dart';
++import 'package:usque/state/app_controller.dart';
++import 'package:usque/widgets/home/home_details.dart';
++
++const codec = ControlCodec();
++
++Uint8List reply(int phase) {
++  final body = ControlPayloadWriter()..unsigned(1, 1);
++  if (phase != 0) body.unsigned(25, phase);
++  return codec.frame((ControlPayloadWriter()..string(1, 'x')..message(11, body.takeBytes())).takeBytes());
++}
++
++void main() {
++  TestWidgetsFlutterBinding.ensureInitialized();
++
++  test('real desktop client and controller use exact Rust fixture command wire, shared Stop', () async {
++    final requests = <List<int>>[];
++    final client = DesktopEngineClient.forTest(
++      transport: DesktopEngineTransport.forTest(
++        requestIdFactory: () => 'x',
++        exchange: (frame) async {
++          requests.add(frame.sublist(4));
++          // Reply only to the expected controlled command sequence.
++          return reply(requests.length == 4 ? 2 : 0);
++        },
++      ),
++    );
++    final app = AppController(client);
++    addTearDown(app.dispose);
++    const a = StandaloneOpenVpnPreviewAction.importProfile;
++    const c = StandaloneOpenVpnPreviewAction.connect;
++    const x = StandaloneOpenVpnPreviewAction.cancelImport;
++    if (!standaloneOpenVpnPreviewEnabled) {
++      expect(await app.standalonePreviewCommand('f', a), isFalse);
++      expect(requests, isEmpty);
++      return;
++    }
++    expect(await app.standalonePreviewCommand('f', c, confirmed: true), isFalse);
++    expect(await app.standalonePreviewCommand('f', a), isTrue);
++    expect(app.standalonePreviewImportedId, 'f');
++    expect(await app.standalonePreviewCommand('f', c), isFalse);
++    expect(await app.standalonePreviewCommand('other', c, confirmed: true), isFalse);
++    expect(await app.standalonePreviewCommand('f', x), isTrue);
++    expect(app.standalonePreviewImportedId, isNull);
++    expect(await app.standalonePreviewCommand('f', c, confirmed: true), isFalse);
++    expect(await app.standalonePreviewCommand('f', a), isTrue);
++    expect(await app.standalonePreviewCommand('f', c, confirmed: true), isTrue);
++    expect(app.snapshot.standaloneOpenVpnPhase, StandaloneOpenVpnPhase.connected);
++    expect(app.snapshot.transport, isNull);
++    expect(app.connectionActionDisconnects, isTrue);
++    await app.disconnect();
++    expect(app.snapshot.standaloneOpenVpnPhase, StandaloneOpenVpnPhase.absent);
++    expect(requests, [
++      [0x0a,1,0x78,0xba,3,5,0x0a,1,0x66,0x10,1],
++      [0x0a,1,0x78,0xba,3,5,0x0a,1,0x66,0x10,3],
++      [0x0a,1,0x78,0xba,3,5,0x0a,1,0x66,0x10,1],
++      // Byte-identical to Rust standalone_preview_command_uses_append_only_tag_55.
++      [0x0a,1,0x78,0xba,3,7,0x0a,1,0x66,0x10,2,0x18,1],
++      [0x0a,1,0x78,0x6a,0],
++    ]);
++  });
++
++  testWidgets('preview selection requires confirmation; cancelled dialog sends no Connect', (tester) async {
++    final requests = <(StandaloneOpenVpnPreviewAction, bool)>[];
++    await tester.pumpWidget(MaterialApp(
++      theme: ThemeData(platform: TargetPlatform.macOS),
++      home: Scaffold(body: StandaloneOpenVpnFixtureEntry(
++        fixtureId: 'f', enabled: true, imported: true,
++        onCommand: (action, confirmed) async { requests.add((action, confirmed)); return true; },
++      )),
++    ));
++    final connect = find.byKey(const ValueKey('standalone-fixture-connect'));
++    if (standaloneOpenVpnPreviewEnabled) {
++      expect(connect, findsOneWidget);
++      await tester.tap(connect);
++      await tester.pumpAndSettle();
++      await tester.tap(find.text('Cancel'));
++      await tester.pumpAndSettle();
++      expect(requests, isEmpty);
++      await tester.tap(connect);
++      await tester.pumpAndSettle();
++      await tester.tap(find.text('Confirm'));
++      await tester.pumpAndSettle();
++      expect(requests, [(StandaloneOpenVpnPreviewAction.connect,true)]);
++    } else {
++      expect(connect, findsNothing);
++      expect(requests, isEmpty);
++    }
++    await tester.pumpWidget(const SizedBox.shrink());
++  }, variant: TargetPlatformVariant({TargetPlatform.macOS}));
++}
