@@ -1,0 +1,220 @@
+diff --git a/crates/usque-engine/src/lib.rs b/crates/usque-engine/src/lib.rs
+--- a/crates/usque-engine/src/lib.rs
++++ b/crates/usque-engine/src/lib.rs
+@@ -2612,6 +2612,8 @@
+             startup_wake,
+             #[cfg(target_os = "macos")]
+             None,
++            #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
++            None,
+         )).await
+     }
+ 
+@@ -2622,7 +2624,9 @@
+         restart_exhausted_recovery: bool,
+         startup_lock: Option<tokio::sync::OwnedMutexGuard<()>>,
+         #[cfg(target_os = "macos")] startup_wake: Option<&tokio::sync::Notify>,
+-        #[cfg(target_os = "macos")] standalone_profile: Option<&usque_core::chain_exit::StandaloneOpenVpnProfile>,
++        #[cfg(target_os = "macos")] standalone_profile: Option<usque_core::chain_exit::StandaloneOpenVpnProfile>,
++        #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
++        standalone_fixture: Option<tokio::net::UdpSocket>,
+     ) -> Result<ConnectionSnapshot, ControlServiceError> {
+         if startup_cancel.is_cancelled() {
+             return Ok(self.state.lock().await.snapshot().clone());
+@@ -2710,6 +2714,56 @@
+         #[cfg(target_os = "macos")]
+         if let Some(prepared) = standalone_profile {
+             let _exact_peer = prepared.peer();
++            // No executable product runtime is enabled here. Only the explicitly
++            // supplied disposable root/ordinary-Engine fixture may exercise this
++            // selection branch under the shared startup and cleanup gates.
++            #[cfg(all(test, feature = "macos-test-tun"))]
++            if let Some(peer) = standalone_fixture {
++                let expected = std::env::var("USQUE_REAL_ENGINE_PROFILE").ok()
++                    .and_then(|id| Uuid::parse_str(&id).ok());
++                if startup_lock.is_none()
++                    || expected != Some(profile_id)
++                    || peer.local_addr().ok() != Some(_exact_peer)
++                    || std::env::var("USQUE_REAL_ENGINE_TEST").as_deref() != Ok("1")
++                    || std::env::var("USQUE_DISPOSABLE_MAC").as_deref() != Ok("1")
++                    || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
++                    || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
++                {
++                    return Err(ControlServiceError::InvalidRequest(
++                        "controlled standalone startup scope mismatch".into(),
++                    ));
++                }
++                if startup_cancel.is_cancelled() {
++                    return Ok(self.state.lock().await.snapshot().clone());
++                }
++                // The fixture carries the exact consumed import; its transport and
++                // root Agent cleanup use the same peer and profile fence.
++                // The native fixture is intentionally thread-confined. Rebind the
++                // same already-open UDP socket on a private local executor so the
++                // ordinary production startup Future keeps its Send contract.
++                let peer = peer.into_std().map_err(|_| ControlServiceError::InvalidRequest(
++                    "controlled standalone socket conversion failed".into(),
++                ))?;
++                let driver_cancel = startup_cancel.clone();
++                tokio::task::spawn_blocking(move || {
++                    let runtime = tokio::runtime::Builder::new_current_thread()
++                        .enable_all().build().expect("fixture local runtime");
++                    runtime.block_on(async move {
++                        let peer = tokio::net::UdpSocket::from_std(peer).unwrap();
++                        macos_agent::request_tests::run_controlled_standalone_fixture(
++                            profile_id, prepared, peer, driver_cancel,
++                        ).await;
++                    });
++                }).await.map_err(|_| ControlServiceError::InvalidRequest(
++                    "controlled standalone lifecycle did not complete".into(),
++                ))?;
++                // No ActiveRuntime is published from this test-only route. A
++                // completed controlled lifecycle must leave no fake connected
++                // state or retained data-plane owner.
++                debug_assert!(startup_cancel.is_cancelled());
++                debug_assert!(self.data_plane.lock().await.is_none());
++                return Ok(self.state.lock().await.snapshot().clone());
++            }
+             return Err(ControlServiceError::FeatureUnavailable(
+                 "standalone OpenVPN runtime is not ready in this build",
+             ));
+@@ -7265,13 +7319,15 @@
+         let imported = ImportSecrets::new(
+             "client\ndev tun\nproto udp\nremote 192.0.2.42 1194\nauth-user-pass\n<ca>\nTEST\n</ca>\n".to_string()
+         );
+-        let profile = StandaloneOpenVpnProfile::prepare(&imported, "192.0.2.42:1194".parse().unwrap()).unwrap();
++        let profile = || StandaloneOpenVpnProfile::prepare(&imported, "192.0.2.42:1194".parse().unwrap()).unwrap();
+         let phase = service.state.lock().await.snapshot().phase;
+         let config = service.config_snapshot().await;
+         let generation = service.session_generation.load(Ordering::SeqCst);
+         let cancel = tokio_util::sync::CancellationToken::new();
+         let result = service.connect_selected_with_startup_lock(
+-            id, cancel.clone(), false, None, None, Some(&profile),
++            id, cancel.clone(), false, None, None, Some(profile()),
++            #[cfg(feature = "macos-test-tun")]
++            None,
+         ).await;
+         assert!(matches!(result, Err(ControlServiceError::FeatureUnavailable("standalone OpenVPN runtime is not ready in this build"))));
+         assert_eq!(service.state.lock().await.snapshot().phase, phase);
+@@ -7281,7 +7337,9 @@
+         assert!(service.connect_with_startup_lock(id, cancel.clone(), false, None, None).await.is_err());
+         cancel.cancel();
+         assert!(service.connect_selected_with_startup_lock(
+-            id, cancel, false, None, None, Some(&profile),
++            id, cancel, false, None, None, Some(profile()),
++            #[cfg(feature = "macos-test-tun")]
++            None,
+         ).await.is_ok());
+         assert!(service.data_plane.lock().await.is_none());
+     }
+diff --git a/crates/usque-engine/src/macos_agent/request_tests.rs b/crates/usque-engine/src/macos_agent/request_tests.rs
+--- a/crates/usque-engine/src/macos_agent/request_tests.rs
++++ b/crates/usque-engine/src/macos_agent/request_tests.rs
+@@ -721,10 +721,10 @@
+ #[ignore = "spawned only by root-owned hosted Mac Agent dispatcher fixture"]
++#[cfg(feature = "macos-test-tun")]
+ async fn standalone_openvpn_real_root_agent_child() {
+-    use std::net::SocketAddr;
+     use usque_core::chain_exit::{ImportSecrets, StandaloneOpenVpnProfile};
+-    use usque_openvpn::{Event, interop_tests::UdpFixture};
+-    use tokio::time::timeout;
+     use tokio_util::sync::CancellationToken;
++    use std::sync::Arc;
++    use std::sync::atomic::Ordering;
+ 
+     for (name, value) in [
+         ("USQUE_REAL_ENGINE_TEST", "1"),
+@@ -756,8 +756,59 @@
+         "client\ndev tun\nproto udp\nremote {} {}\ncipher AES-128-CBC\ndata-ciphers AES-128-CBC\nauth SHA1\ntls-version-min 1.2\nremote-cert-tls server\n<ca>\n{CA}</ca>\n<cert>\n{CERT}</cert>\n<key>\n{KEY}</key>\n",
+         endpoint.ip(), endpoint.port(),
+     );
+-    let profile = StandaloneOpenVpnProfile::prepare(&ImportSecrets::new(raw), endpoint).unwrap();
++    let imported = ImportSecrets::new(raw);
++    let profile = || StandaloneOpenVpnProfile::prepare(&imported, endpoint).unwrap();
+     let profile_id = Uuid::parse_str(&std::env::var("USQUE_REAL_ENGINE_PROFILE").unwrap()).unwrap();
++    let directory = tempfile::tempdir().unwrap();
++    let service = crate::ControlService::open_with_vault(
++        crate::ConfigStore::new(directory.path().join("config.json")),
++        Arc::new(crate::tests::MemoryVault::default()),
++    ).unwrap();
++    let phase = service.state.lock().await.snapshot().phase;
++    let config = service.config_snapshot().await;
++    let generation = service.session_generation.load(Ordering::SeqCst);
++    let cancelled = CancellationToken::new();
++    cancelled.cancel();
++    let already_cancelled = service.connect_selected_with_startup_lock(
++        profile_id, cancelled, false, Some(service.mutation_lock.clone().lock_owned().await),
++        None, Some(profile()), None,
++    ).await.unwrap();
++    assert_eq!(already_cancelled.phase, phase);
++    let wrong_peer = tokio::net::UdpSocket::bind((local_ip, 0)).await.unwrap();
++    let wrong = service.connect_selected_with_startup_lock(
++        profile_id, CancellationToken::new(), false,
++        Some(service.mutation_lock.clone().lock_owned().await), None, Some(profile()), Some(wrong_peer),
++    ).await;
++    assert!(matches!(wrong, Err(crate::ControlServiceError::InvalidRequest(_))));
++    // The scoped root fixture will accept exactly one audited ordinary Engine
++    // connection. Both negative preflights above must stay before Agent I/O.
++    let cancel = CancellationToken::new();
++    let result = service.connect_selected_with_startup_lock(
++        profile_id, cancel.clone(), false, Some(service.mutation_lock.clone().lock_owned().await),
++        None, Some(profile()), Some(peer),
++    ).await.unwrap();
++    assert!(cancel.is_cancelled());
++    assert_eq!(result.phase, phase);
++    assert!(service.data_plane.lock().await.is_none());
++    assert_eq!(service.config_snapshot().await, config);
++    assert_eq!(service.session_generation.load(Ordering::SeqCst), generation);
++    eprintln!("ControlService standalone selection executed real scoped Agent/TUN lifecycle without WARP identity");
++}
++
++#[cfg(feature = "macos-test-tun")]
++pub(crate) async fn run_controlled_standalone_fixture(
++    profile_id: Uuid,
++    profile: usque_core::chain_exit::StandaloneOpenVpnProfile,
++    peer: tokio::net::UdpSocket,
++    startup_cancel: tokio_util::sync::CancellationToken,
++) {
++    use std::net::SocketAddr;
++    use usque_openvpn::{Event, interop_tests::UdpFixture};
++    use tokio::time::timeout;
++
++    let endpoint = profile.peer();
++    assert_eq!(peer.local_addr().unwrap(), endpoint);
++    assert!(!startup_cancel.is_cancelled());
+     // Use the actual Engine's socket checks and Darwin connection, not local_pair
+     // or a simulated descriptor reply.
+     let client = MacAgentClient::connect().await.expect("connect to scoped root-owned socket");
+@@ -794,7 +845,7 @@
+             }
+         }
+     }).await.unwrap();
+-    let stop = CancellationToken::new();
++    let stop = startup_cancel.child_token();
+     let task = tokio::spawn(io.drive(session.input(), transport, generation, stop.clone()));
+     let fixture = UdpFixture::new();
+     use std::os::fd::AsRawFd;
+@@ -930,7 +981,8 @@
+     assert_eq!(fixture.received_ip_packets(), 2);
+     drop(app_socket.take());
+     drop(tun.take());
+-    stop.cancel();
++    startup_cancel.cancel();
++    assert!(stop.is_cancelled());
+     timeout(Duration::from_secs(2), task).await.unwrap().unwrap().unwrap();
+     timeout(Duration::from_secs(5), async {
+         loop {
+diff --git a/crates/usque-engine/src/macos_agent.rs b/crates/usque-engine/src/macos_agent.rs
+--- a/crates/usque-engine/src/macos_agent.rs
++++ b/crates/usque-engine/src/macos_agent.rs
+@@ -847,9 +847,9 @@
+     }
+ }
+ 
+ #[cfg(test)]
+-mod request_tests;
++pub(crate) mod request_tests;
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+     #[test]
