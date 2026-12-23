@@ -317,3 +317,15 @@ diff --git a/crates/usque-engine/src/disconnect_cleanup.rs b/crates/usque-engine
                      evidence.cleanup_status = if result.is_ok() {
                          "shutdown_returned"
                      } else {
+diff --git a/crates/usque-engine/src/disconnect_cleanup/tests.rs b/crates/usque-engine/src/disconnect_cleanup/tests.rs
+--- a/crates/usque-engine/src/disconnect_cleanup/tests.rs
++++ b/crates/usque-engine/src/disconnect_cleanup/tests.rs
+@@ -189,7 +189,7 @@
+             {
+                 let owners = service.disconnect_owners.lock().await;
+                 assert_eq!(owners.len(), 1);
+-                let ActiveRuntime::Harness(runtime) = &owners.front().unwrap().runtime else {
++                let ShutdownRuntime::Active(ActiveRuntime::Harness(runtime)) = &owners.front().unwrap().runtime else {
+                     unreachable!()
+                 };
+                 assert_eq!(runtime.vpn, vpn);
