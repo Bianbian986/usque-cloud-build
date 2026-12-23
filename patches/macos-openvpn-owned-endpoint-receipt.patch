@@ -1,0 +1,122 @@
+diff --git a/crates/usque-engine/src/macos_socket.rs b/crates/usque-engine/src/macos_socket.rs
+--- a/crates/usque-engine/src/macos_socket.rs
++++ b/crates/usque-engine/src/macos_socket.rs
+@@ -30,13 +30,11 @@
+     fence: p::MacosFence,
+     id: u64,
+     runtime: tokio::runtime::Handle,
+-    #[cfg(test)]
+     completion: Option<tokio::sync::oneshot::Sender<io::Result<()>>>,
+ }
+ impl Drop for Lease {
+     fn drop(&mut self) {
+         let (agent, fence, id) = (self.agent.clone(), self.fence.clone(), self.id);
+-        #[cfg(test)]
+         let completion = self.completion.take();
+         self.runtime.spawn(async move {
+             let result = agent
+@@ -45,12 +43,9 @@
+                     lease_id: id,
+                 }))
+                 .await;
+-            #[cfg(test)]
+             if let Some(completion) = completion {
+                 let _ = completion.send(result);
+             }
+-            #[cfg(not(test))]
+-            let _ = result;
+         });
+     }
+ }
+@@ -142,6 +137,30 @@
+             socket, lease, peer, generation,
+         ).map_err(|e| e.to_string())
+     }
++    /// Exact authorized OpenVPN peer and release receipt are returned together.
++    /// The Agent must already own the matching standalone transaction; its
++    /// production dispatch gate remains closed. No WARP fallback or shared
++    /// observer slot participates in this normal-compiled API.
++    #[allow(dead_code)]
++    pub(super) async fn prepare_standalone_openvpn_owned(
++        &self,
++        imported: &usque_core::chain_exit::StandaloneOpenVpnProfile,
++        generation: u64,
++    ) -> Result<(usque_transport::OpenVpnEndpointUdp, tokio::sync::oneshot::Receiver<io::Result<()>>), String> {
++        let peer = imported.peer();
++        let (completion, receipt) = tokio::sync::oneshot::channel();
++        let (fd, lease, local) = self.open_with_purpose_receipt(
++            peer, 17, p::MacosSocketPurpose::OpenVpnEndpoint, generation, Some(completion),
++        ).await?;
++        let socket = UdpSocket::from(fd);
++        if socket.local_addr().map_err(|e| e.to_string())? != local {
++            return Err("physical socket address mismatch".into());
++        }
++        let socket = tokio::net::UdpSocket::from_std(socket).map_err(|e| e.to_string())?;
++        let io = usque_transport::OpenVpnEndpointUdp::from_prepared(socket, lease, peer, generation)
++            .map_err(|e| e.to_string())?;
++        Ok((io, receipt))
++    }
+     pub fn observe(&self, status: &p::MacosPlatformStatus) -> bool {
+         let current = status.fence.as_ref() == Some(&self.fence)
+             && !status.recovery_pending
+@@ -190,6 +209,19 @@
+         purpose: p::MacosSocketPurpose,
+         generation: u64,
+     ) -> Result<(std::os::fd::OwnedFd, DirectEgressLease, SocketAddr), String> {
++        self.open_with_purpose_receipt(remote, protocol, purpose, generation, None).await
++    }
++    async fn open_with_purpose_receipt(
++        &self,
++        remote: SocketAddr,
++        protocol: u8,
++        purpose: p::MacosSocketPurpose,
++        generation: u64,
++        completion: Option<tokio::sync::oneshot::Sender<io::Result<()>>>,
++    ) -> Result<(std::os::fd::OwnedFd, DirectEgressLease, SocketAddr), String> {
++        if completion.is_some() && (purpose != p::MacosSocketPurpose::OpenVpnEndpoint || protocol != 17) {
++            return Err("standalone receipt requires exact OpenVPN UDP purpose".into());
++        }
+         // The Agent serializes permit updates. Keep waiting candidates in the
+         // caller's future so a lost race cannot enqueue more privileged work.
+         let admission = self.dial_queue.clone().lock_owned().await;
+@@ -199,10 +231,10 @@
+         let agent = self.agent.clone();
+         let fence = self.fence.clone();
+         #[cfg(test)]
+-        let completion = if purpose == p::MacosSocketPurpose::OpenVpnEndpoint {
+-            self.standalone_release_observer.lock().map_err(|_| "release observer poisoned")?.take()
+-        } else {
+-            None
++        let completion = if purpose == p::MacosSocketPurpose::OpenVpnEndpoint && completion.is_none() {
++            self.standalone_release_observer.lock().map_err(|_| "release observer poisoned")?.take()
++        } else {
++            completion
+         };
+         // Cancelling a candidate cannot cancel a request already sent to the Agent.
+         // Keep receiving its reply and own the lease before returning it to the caller.
+@@ -222,7 +254,6 @@
+                 fence,
+                 id: info.lease_id,
+                 runtime: tokio::runtime::Handle::current(),
+-                #[cfg(test)]
+                 completion,
+             };
+             Ok::<_, String>((info, fd, lease))
+diff --git a/crates/usque-engine/src/macos_agent/request_tests.rs b/crates/usque-engine/src/macos_agent/request_tests.rs
+--- a/crates/usque-engine/src/macos_agent/request_tests.rs
++++ b/crates/usque-engine/src/macos_agent/request_tests.rs
+@@ -1002,10 +1002,10 @@
+     assert_eq!(prepared.fence.as_ref(), Some(&fence));
+     assert!(prepared.caller_owns_transaction);
+     assert_eq!(prepared.phase, p::AgentPhase::Preparing as i32);
+-    assert!(protector.prepare_standalone_openvpn_udp(&profile, fence.network - 1)
+-        .await.is_err());
+-    let released = protector.observe_next_standalone_release();
+-    let io = protector.prepare_standalone_openvpn_udp(&profile, fence.network).await.unwrap();
++    assert!(protector.prepare_standalone_openvpn_owned(&profile, fence.network - 1)
++        .await.is_err());
++    let (io, released) = protector.prepare_standalone_openvpn_owned(&profile, fence.network).await.unwrap();
++    eprintln!("exact standalone endpoint descriptor and operation-local release receipt acquired together");
+     let mut session = io.start_imported_session(profile).unwrap();
+     let (transport, mut ip) = session.split_packet_outputs().unwrap();
+     let generation = timeout(Duration::from_secs(5), async {
