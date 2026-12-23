@@ -1,0 +1,397 @@
+diff --git a/proto/usque/v1/control.proto b/proto/usque/v1/control.proto
+--- a/proto/usque/v1/control.proto
++++ b/proto/usque/v1/control.proto
+@@ -1430,6 +1430,7 @@
+   STANDALONE_OPEN_VPN_PREVIEW_OPERATION_CONNECT = 2;
+   STANDALONE_OPEN_VPN_PREVIEW_OPERATION_CANCEL_IMPORT = 3;
+   STANDALONE_OPEN_VPN_PREVIEW_OPERATION_IMPORT_FILE = 4;
++  STANDALONE_OPEN_VPN_PREVIEW_OPERATION_VERIFY_LOCAL_PROXY = 5;
+ }
+ message StandaloneOpenVpnPreviewRequest {
+   string fixture_id = 1;
+diff --git a/crates/usque-engine/src/macos_system_proxy.rs b/crates/usque-engine/src/macos_system_proxy.rs
+--- a/crates/usque-engine/src/macos_system_proxy.rs
++++ b/crates/usque-engine/src/macos_system_proxy.rs
+@@ -184,6 +184,20 @@
+     pub fn failure(&self) -> Option<String> {
+         (!self.active()).then(|| "macOS system proxy service disconnected".into())
+     }
++    #[cfg(all(test, feature = "macos-test-tun"))]
++    pub(crate) async fn controlled_observe(&self, active: bool) -> Result<()> {
++        let status = self.client.status().await.map_err(|_| Error::RecoveryPending)?;
++        if status.failure != 0 || status.system_proxy_active != active || status.system_proxy_recovery_pending
++            || status.recovery_pending || status.protection_retained || status.fence.is_some()
++            || status.phase != p::AgentPhase::Clean as i32 {
++            return Err(Error::RecoveryPending);
++        }
++        Ok(())
++    }
++    #[cfg(all(test, feature = "macos-test-tun"))]
++    pub(crate) fn controlled_abandon(&self) {
++        self.client.abandon();
++    }
+     pub(crate) async fn shutdown(&mut self, _interactive: bool) -> Result<()> {
+         if self
+             .client
+diff --git a/crates/usque-engine/src/disconnect_cleanup.rs b/crates/usque-engine/src/disconnect_cleanup.rs
+--- a/crates/usque-engine/src/disconnect_cleanup.rs
++++ b/crates/usque-engine/src/disconnect_cleanup.rs
+@@ -7,6 +7,8 @@
+     Active(ActiveRuntime),
+     #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
+     Standalone(crate::macos_agent::request_tests::StandaloneFixtureOwner),
++    #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
++    ControlledProxy(crate::macos_system_proxy::MacSystemProxyGuard),
+ }
+ 
+ impl ShutdownRuntime {
+@@ -15,6 +17,8 @@
+             Self::Active(runtime) => runtime.is_vpn(),
+             #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
+             Self::Standalone(_) => true,
++            #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
++            Self::ControlledProxy(_) => false,
+         }
+     }
+ 
+@@ -23,6 +27,8 @@
+             Self::Active(runtime) => Some(runtime.connection_timeline()),
+             #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
+             Self::Standalone(_) => None,
++            #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
++            Self::ControlledProxy(_) => None,
+         }
+     }
+ 
+@@ -33,6 +39,13 @@
+             Self::Active(runtime) => runtime.shutdown_with_authorization(interactive).await,
+             #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
+             Self::Standalone(owner) => owner.shutdown().await,
++            #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
++            Self::ControlledProxy(owner) => {
++                owner.shutdown(interactive).await.map_err(ControlServiceError::MacSystemProxy)?;
++                owner.controlled_observe(false).await.map_err(ControlServiceError::MacSystemProxy)?;
++                owner.controlled_abandon();
++                Ok(())
++            },
+         }
+     }
+ }
+@@ -80,6 +93,15 @@
+         });
+     }
+ 
++    #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
++    pub(crate) async fn queue_controlled_proxy_shutdown(&self, guard: crate::macos_system_proxy::MacSystemProxyGuard) {
++        self.disconnect_owners.lock().await.push_back(ShutdownOwner {
++            runtime: ShutdownRuntime::ControlledProxy(guard),
++            evidence_generation: None,
++            last_error: None,
++        });
++    }
++
+     pub(crate) async fn start_queued_shutdown(&self) {
+         let mut pending = self.disconnect_cleanup.lock().await;
+         if pending.is_some() {
+diff --git a/crates/usque-engine/src/lib.rs b/crates/usque-engine/src/lib.rs
+--- a/crates/usque-engine/src/lib.rs
++++ b/crates/usque-engine/src/lib.rs
+@@ -1279,7 +1279,7 @@
+         if action != Action::ImportFile && !bytes.is_empty() {
+             return Err(ControlServiceError::InvalidRequest("unexpected preview file bytes".into()));
+         }
+-        if action == Action::Connect && !request.confirmed {
++        if matches!(action, Action::Connect | Action::VerifyLocalProxy) && !request.confirmed {
+             return Err(ControlServiceError::InvalidRequest("preview connection confirmation required".into()));
+         }
+         let startup_cancel = if action == Action::Connect {
+@@ -1290,6 +1290,19 @@
+             || !self.disconnect_owners.lock().await.is_empty() {
+             return Err(ControlServiceError::InvalidRequest("an existing owner must be disconnected first".into()));
+         }
++        if action == Action::VerifyLocalProxy {
++            let original = std::env::var("USQUE_REAL_ENGINE_PROFILE").ok().and_then(|id| Uuid::parse_str(&id).ok());
++            if std::env::var("USQUE_APP_ENGINE_PROXY_TRANSITION").as_deref() != Ok("1")
++                || std::env::var("USQUE_APP_ENGINE_RECONNECT").as_deref() != Ok("1")
++                || original != Some(id) || !self.gate_startup_cancel.lock().await.is_cancelled()
++                || self.standalone_preview_fixture.lock().await.is_some() {
++                return Err(ControlServiceError::InvalidRequest("controlled proxy transition scope mismatch".into()));
++            }
++            self.verify_controlled_proxy_transition().await?;
++            drop(mutation);
++            let snapshot = self.status_snapshot().await;
++            return Ok(control_response::Payload::Status(Box::new(self.snapshot_with_quality_to_proto(&snapshot))));
++        }
+         let mut slot = self.standalone_preview_fixture.lock().await;
+         let fixture = slot.as_mut().filter(|fixture| fixture.profile_id == id)
+             .ok_or_else(|| ControlServiceError::InvalidRequest("preview fixture not registered".into()))?;
+@@ -1332,7 +1345,7 @@
+                 )).await?;
+                 return Ok(control_response::Payload::Status(Box::new(self.snapshot_with_quality_to_proto(&snapshot))));
+             }
+-            Action::Unspecified => return Err(ControlServiceError::InvalidRequest("preview operation required".into())),
++            Action::Unspecified | Action::VerifyLocalProxy => return Err(ControlServiceError::InvalidRequest("preview operation required".into())),
+         }
+         drop(slot);
+         drop(mutation);
+@@ -1340,6 +1353,53 @@
+         Ok(control_response::Payload::Status(Box::new(self.snapshot_with_quality_to_proto(&snapshot))))
+     }
+ 
++    #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
++    async fn verify_controlled_proxy_transition(&self) -> Result<(), ControlServiceError> {
++        use tokio::io::{AsyncReadExt, AsyncWriteExt};
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await
++            .map_err(|_| ControlServiceError::InvalidRequest("controlled proxy listener unavailable".into()))?;
++        let address = listener.local_addr().map_err(|_| ControlServiceError::InvalidRequest("controlled listener identity unavailable".into()))?;
++        let guard = self.macos_proxy_context.start(address).await.map_err(ControlServiceError::MacSystemProxy)?;
++        // The actual native proxy guard owns the machine preferences. Test
++        // only an exact local HTTP exchange, never resolve or forward a host.
++        let observed = guard.controlled_observe(true).await.map_err(ControlServiceError::MacSystemProxy);
++        let local = if observed.is_ok() {
++            tokio::time::timeout(std::time::Duration::from_secs(2), async {
++                const REQUEST: &[u8] = b"GET http://fixture.invalid/ HTTP/1.1\r\nHost: fixture.invalid\r\nConnection: close\r\n\r\n";
++                const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
++                let server = async {
++                    let (mut socket, peer) = listener.accept().await?;
++                    if !peer.ip().is_loopback() { return Err(std::io::Error::other("non-loopback peer")); }
++                    let mut data = vec![0; REQUEST.len()];
++                    socket.read_exact(&mut data).await?;
++                    if data != REQUEST { return Err(std::io::Error::other("unexpected local HTTP request")); }
++                    socket.write_all(RESPONSE).await?;
++                    socket.shutdown().await
++                };
++                let client = async {
++                    let mut socket = tokio::net::TcpStream::connect(address).await?;
++                    socket.write_all(REQUEST).await?;
++                    let mut data = vec![0; RESPONSE.len()];
++                    socket.read_exact(&mut data).await?;
++                    if data != RESPONSE { return Err(std::io::Error::other("unexpected local proxy reply")); }
++                    Ok::<(), std::io::Error>(())
++                };
++                tokio::try_join!(server, client)?;
++                Ok::<(), std::io::Error>(())
++            }).await.map_or(false, |result| result.is_ok())
++        } else { false };
++        // Always retire through the same retained cleanup queue, even if the
++        // local exchange/readback failed. No subsequent profile may start
++        // while an actual system proxy preference receipt is unconfirmed.
++        self.queue_controlled_proxy_shutdown(guard).await;
++        self.start_queued_shutdown().await;
++        self.await_disconnect_cleanup().await?;
++        observed?;
++        if !local { return Err(ControlServiceError::InvalidRequest("controlled local proxy exchange failed".into())); }
++        eprintln!("real Engine native SystemProxy lease and local HTTP response restored via shared shutdown");
++        Ok(())
++    }
++
+     async fn handle_other_payload(
+         &self,
+         payload: control_request::Payload,
+diff --git a/apps/usque_gui/lib/services/engine_client.dart b/apps/usque_gui/lib/services/engine_client.dart
+--- a/apps/usque_gui/lib/services/engine_client.dart
++++ b/apps/usque_gui/lib/services/engine_client.dart
+@@ -497,7 +497,7 @@
+   final String? errorCode;
+ }
+ 
+-enum StandaloneOpenVpnPreviewAction { importProfile, connect, cancelImport, importFile }
++enum StandaloneOpenVpnPreviewAction { importProfile, connect, cancelImport, importFile, verifyLocalProxy }
+ 
+ /// Opaque test fixture only. It cannot supply real paths, endpoints or secrets.
+ abstract interface class StandaloneOpenVpnPreviewClient {
+diff --git a/apps/usque_gui/lib/services/desktop_engine_client.dart b/apps/usque_gui/lib/services/desktop_engine_client.dart
+--- a/apps/usque_gui/lib/services/desktop_engine_client.dart
++++ b/apps/usque_gui/lib/services/desktop_engine_client.dart
+@@ -922,7 +922,7 @@
+     if (!standaloneOpenVpnPreviewEnabled || !Platform.isMacOS) {
+       throw const EngineException('STANDALONE_PREVIEW_UNAVAILABLE', 'Standalone OpenVPN preview unavailable.');
+     }
+-    if (action == StandaloneOpenVpnPreviewAction.connect && !confirmed) {
++    if ((action == StandaloneOpenVpnPreviewAction.connect || action == StandaloneOpenVpnPreviewAction.verifyLocalProxy) && !confirmed) {
+       throw const EngineException('STANDALONE_PREVIEW_CONFIRMATION_REQUIRED', 'Confirm the controlled connection first.');
+     }
+     if (action == StandaloneOpenVpnPreviewAction.importFile) {
+diff --git a/apps/usque_gui/lib/state/app_controller.dart b/apps/usque_gui/lib/state/app_controller.dart
+--- a/apps/usque_gui/lib/state/app_controller.dart
++++ b/apps/usque_gui/lib/state/app_controller.dart
+@@ -2030,6 +2030,7 @@
+     final client = _engine as StandaloneOpenVpnPreviewClient;
+     if (action == StandaloneOpenVpnPreviewAction.connect &&
+         (!confirmed || _standalonePreviewImportedId != fixtureId)) return false;
++    if (action == StandaloneOpenVpnPreviewAction.verifyLocalProxy && !confirmed) return false;
+     final connecting = action == StandaloneOpenVpnPreviewAction.connect;
+     final intent = ++_connectionIntent;
+     if (connecting) {
+diff --git a/apps/usque_gui/test/native_standalone_openvpn_live_ipc_test.dart b/apps/usque_gui/test/native_standalone_openvpn_live_ipc_test.dart
+--- a/apps/usque_gui/test/native_standalone_openvpn_live_ipc_test.dart
++++ b/apps/usque_gui/test/native_standalone_openvpn_live_ipc_test.dart
+@@ -106,6 +106,17 @@
+       final repeated = await client.disconnect();
+       expect(repeated.standaloneOpenVpnPhase, StandaloneOpenVpnPhase.absent);
+       expect(repeated.phase, ConnectionPhase.disconnected);
++      if (Platform.environment['USQUE_APP_ENGINE_PROXY_TRANSITION'] == '1') {
++        const proxy = StandaloneOpenVpnPreviewAction.verifyLocalProxy;
++        expect(await app.standalonePreviewCommand(fixtureId, proxy), isFalse);
++        expect(await app.standalonePreviewCommand(fixtureId, proxy, confirmed: true), isTrue);
++        final proxyClean = await client.snapshot();
++        expect(proxyClean.phase, ConnectionPhase.disconnected);
++        expect(proxyClean.standaloneOpenVpnPhase, StandaloneOpenVpnPhase.absent);
++        expect(proxyClean.errorCode, isNull);
++        // ignore: avoid_print
++        print('live App confirmed actual native SystemProxy transition and clean shared Stop before second OpenVPN profile');
++      }
+       await File('$path/cycle-one-clean').writeAsString('clean', flush: true);
+       final next = File('$path/profile-next');
+       final nextDeadline = DateTime.now().add(const Duration(seconds: 8));
+diff --git a/crates/usque-agent/src/macos/server.rs b/crates/usque-agent/src/macos/server.rs
+--- a/crates/usque-agent/src/macos/server.rs
++++ b/crates/usque-agent/src/macos/server.rs
+@@ -1360,7 +1360,15 @@
+         }.into();
+         let profile_id = Uuid::new_v4().to_string();
+         let reconnect = std::env::var("USQUE_APP_ENGINE_RECONNECT").as_deref() == Ok("1");
+-        check(!reconnect || std::env::var_os("USQUE_APP_ENGINE_IPC_DIR").is_some(), "reconnect fixture requires live App")?;
++        let mixed = std::env::var("USQUE_APP_ENGINE_PROXY_TRANSITION").as_deref() == Ok("1");
++        check(!reconnect || std::env::var_os("USQUE_APP_ENGINE_IPC_DIR").is_some(), "reconnect fixture requires live App")?;
++        check(!mixed || reconnect, "proxy transition requires two standalone cycles")?;
++        let proxy_snapshot = || -> io::Result<Vec<u8>> {
++            let output = Command::new("/usr/sbin/scutil").arg("--proxy").output()?;
++            check(output.status.success(), "native SystemProxy readback unavailable")?;
++            Ok(output.stdout)
++        };
++        let proxy_baseline = if mixed { Some(proxy_snapshot()?) } else { None };
+         let next_fence: p::MacosFence = Fence {
+             session: Uuid::new_v4(), configuration: 1, network: 1,
+         }.into();
+@@ -1566,6 +1574,102 @@
+                     "standalone cycle did not restore network baseline")?;
+             }
+             if reconnect { eprintln!("audited standalone cycle {} restored exact baseline", attempt + 1); }
++            if mixed && attempt == 0 {
++                // Native SystemProxy uses its own authenticated Agent lease
++                // and never shares an OpenVPN transaction or TUN descriptor.
++                let deadline = Instant::now() + Duration::from_secs(10);
++                let proxy_stream = loop {
++                    match listener.accept() {
++                        Ok((stream, _)) => break stream,
++                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
++                            check(child.0.try_wait()?.is_none() && Instant::now() < deadline,
++                                  "controlled system proxy Engine did not connect")?;
++                            thread::sleep(Duration::from_millis(20));
++                        }
++                        Err(e) => return Err(e),
++                    }
++                };
++                proxy_stream.set_nonblocking(false)?;
++                proxy_stream.set_read_timeout(Some(Duration::from_secs(20)))?;
++                proxy_stream.set_write_timeout(Some(Duration::from_secs(5)))?;
++                let peer = darwin_fd::peer_identity(&proxy_stream)?;
++                check(peer.audit_token[1] == uid && peer.audit_token[3] == uid
++                    && peer.audit_token[5] == child.0.id() && peer.audit_token[7] != 0, "unexpected SystemProxy test client")?;
++                let owner = Owner { uid, pid: peer.audit_token[5], pid_version: peer.audit_token[7] };
++                let connection = Uuid::new_v4();
++                let mut seq = 0;
++                let mut proxy_lease = String::new();
++                let mut proxy_port = 0;
++                for step in 0..5 {
++                    let frame = darwin_fd::receive_frame(&proxy_stream, peer)?;
++                    check(frame.descriptor.is_none() && darwin_fd::peer_identity(&proxy_stream)? == peer, "invalid proxy fixture frame")?;
++                    let request: p::AgentRequest = decode_frame(bytes::Bytes::from(frame.bytes.clone())).map_err(io::Error::other)?;
++                    let Some(agent_request::Payload::Macos(body)) = request.payload else { return Err(denied()); };
++                    match (step, body.operation.ok_or_else(denied)?) {
++                        (0 | 2 | 4, Op::Status(_)) => {}
++                        (1, Op::AcquireProxy(value)) => {
++                            check(value.loopback_ip == "127.0.0.1" && value.port > 0 && value.port <= 65535
++                                && Uuid::parse_str(&value.lease).is_ok(), "outside loopback proxy scope")?;
++                            proxy_lease = value.lease;
++                            proxy_port = value.port;
++                        }
++                        (3, Op::ReleaseProxy(value)) =>
++                            check(value.lease == proxy_lease, "wrong native SystemProxy lease")?,
++                        _ => return Err(io::Error::other("unexpected system proxy fixture operation")),
++                    }
++                    let (response, descriptor) = dispatch_authenticated_frame(
++                        frame.bytes, &mut seq, false, owner, connection, &service,
++                    )?;
++                    check(descriptor.is_none(), "proxy operation received unexpected descriptor")?;
++                    let Some(agent_response::Payload::Macos(reply)) = response.payload.as_ref() else { return Err(denied()); };
++                    check(reply.failure == 0, "Agent rejected native SystemProxy operation")?;
++                    match (step, reply.payload.as_ref()) {
++                        (0 | 2 | 4, Some(Reply::Status(status))) => {
++                            check(status.phase == p::AgentPhase::Clean as i32 && status.fence.is_none()
++                                && !status.recovery_pending && !status.protection_retained
++                                && !status.system_proxy_recovery_pending
++                                && status.system_proxy_active == (step == 2), "native SystemProxy status mismatch")?;
++                            if step == 2 {
++                                let until = Instant::now() + Duration::from_secs(2);
++                                loop {
++                                    let bytes = proxy_snapshot()?;
++                                    let text = String::from_utf8_lossy(&bytes);
++                                    let field = |key: &str, value: &str| text.lines().any(|line| {
++                                        line.split_once(':').is_some_and(|(k,v)| k.trim() == key && v.trim() == value)
++                                    });
++                                    if field("HTTPEnable", "1") && field("HTTPProxy", "127.0.0.1")
++                                        && field("HTTPPort", &proxy_port.to_string())
++                                        && field("HTTPSEnable", "1") && field("HTTPSProxy", "127.0.0.1")
++                                        && field("HTTPSPort", &proxy_port.to_string()) { break; }
++                                    check(Instant::now() < until, "active loopback SystemProxy native readback mismatch")?;
++                                    thread::sleep(Duration::from_millis(30));
++                                }
++                                eprintln!("native HTTP/HTTPS SystemProxy active loopback readback verified");
++                            }
++                            if step == 4 {
++                                let until = Instant::now() + Duration::from_secs(2);
++                                while proxy_snapshot()? != *proxy_baseline.as_ref().unwrap() {
++                                    check(Instant::now() < until, "native SystemProxy baseline not restored")?;
++                                    thread::sleep(Duration::from_millis(30));
++                                }
++                                eprintln!("native SystemProxy exact previous preferences restored before second OpenVPN");
++                            }
++                        }
++                        (1 | 3, Some(Reply::Empty(_))) => {}
++                        _ => return Err(io::Error::other("unexpected native SystemProxy response")),
++                    }
++                    darwin_fd::send_frame(&proxy_stream, &encode_frame(&response).map_err(io::Error::other)?, None)?;
++                }
++                let mut trailing = [0u8; 1];
++                check(std::io::Read::read(&mut &proxy_stream, &mut trailing)? == 0, "proxy stream not retired after receipt")?;
++                drop(proxy_stream);
++                let mut service = service.lock().map_err(|_| denied())?;
++                check(service.proxy.as_mut().is_some_and(|proxy| !proxy.active() && !proxy.pending()),
++                      "native SystemProxy owner or journal survived")?;
++                let state = service.state.as_mut().ok_or_else(denied)?;
++                check(state.state().is_none() && state.backend().receipts().is_none()
++                    && state.backend_mut().preflight()? == physical, "proxy interval changed physical network baseline")?;
++            }
+             }
+             let deadline = Instant::now() + Duration::from_secs(10);
+             loop {
+@@ -1580,14 +1684,23 @@
+         })();
+         drop(child);
+         let mut service = service.into_inner().map_err(|_| denied())?;
+-        let state = service.state.as_mut().ok_or_else(denied)?;
+-        if let Err(error) = run {
+-            state.recover_as_administrator().map_err(|recover| io::Error::other(format!(
++        if let Err(error) = run {
++            // Even a failed mixed test must attempt both independent owned
++            // journals; never skip TUN recovery when proxy restore fails.
++            let proxy = if mixed {
++                service.proxy.as_mut().ok_or_else(denied)?.restore().map_err(|e| io::Error::other(format!("proxy recovery: {e:?}")))
++            } else { Ok(()) };
++            let native = service.state.as_mut().ok_or_else(denied)?.recover_as_administrator();
++            proxy.and(native).map_err(|recover| io::Error::other(format!(
+                 "Engine fixture failed: {error}; administrator recovery incomplete: {recover}"
+             )))?;
+             return Err(error);
+         }
+-        check(state.backend_mut().preflight()? == physical, "network snapshot differs after disconnect")?;
++        let state = service.state.as_mut().ok_or_else(denied)?;
++        check(state.backend_mut().preflight()? == physical, "network snapshot differs after disconnect")?;
++        if let Some(baseline) = proxy_baseline {
++            check(proxy_snapshot()? == baseline, "final native SystemProxy baseline differs")?;
++        }
+         eprintln!("root Agent actual dispatcher and Engine authenticated packet closure verified");
+         Ok(())
+     }
