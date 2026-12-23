@@ -1,0 +1,41 @@
+diff --git a/crates/usque-transport/src/socket.rs b/crates/usque-transport/src/socket.rs
+--- a/crates/usque-transport/src/socket.rs
++++ b/crates/usque-transport/src/socket.rs
+@@ -510,3 +510,37 @@
++    // The importer accepts provider auth metadata, but the production adapter
++    // must refuse it until an operation-scoped credential owner is wired.
++    #[tokio::test]
++    async fn standalone_password_required_refuses_before_native_dial() {
++        let server = UdpSocket::bind("192.0.2.42:0").await.unwrap();
++        let endpoint = server.local_addr().unwrap();
++        let socket = UdpSocket::bind("192.0.2.42:0").await.unwrap();
++        let caller = socket.local_addr().unwrap();
++        socket.connect(endpoint).await.unwrap();
++        let dropped = Arc::new(AtomicBool::new(false));
++        let lease = DirectEgressLease::hold_for_generation(DropFlag(Arc::clone(&dropped)), 23);
++        let io = OpenVpnEndpointUdp::from_prepared(socket, lease, endpoint, 23).unwrap();
++        const CA: &str = include_str!("../../usque-openvpn/tests/fixtures/ca.crt");
++        let profile = format!(
++            "client\ndev tun\nproto udp\nremote {} {}\nauth-user-pass\n<ca>\n{CA}</ca>\n",
++            endpoint.ip(), endpoint.port()
++        );
++        let parsed = usque_core::chain_exit::StandaloneOpenVpnProfile::prepare(
++            &usque_core::chain_exit::ImportSecrets::new(profile),
++            endpoint,
++        ).unwrap();
++        let error = io.start_imported_session(parsed).err().expect("missing credential denied");
++        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
++        assert_eq!(error.to_string(), "OpenVPN standalone credentials are not configured");
++        let mut bytes = [0u8; 128];
++        assert!(tokio::time::timeout(
++            std::time::Duration::from_millis(150), server.recv_from(&mut bytes)
++        ).await.is_err());
++        assert!(!dropped.load(Ordering::SeqCst));
++        drop(io);
++        assert!(dropped.load(Ordering::SeqCst));
++        drop(UdpSocket::bind(caller).await.unwrap());
++    }
++
+     #[tokio::test]
+     async fn openvpn_endpoint_udp_exact_peer_and_generation() {
+         for local in ["127.0.0.1:0", "[::1]:0"] {
