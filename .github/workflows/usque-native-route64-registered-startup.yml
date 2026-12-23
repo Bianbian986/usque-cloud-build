@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/usque-native-route64-registered-startup.yml'
       - 'patches/macos-route64-registered-startup-closure.patch'
+      - 'patches/macos-route64-vault-startup-closure.patch'
   workflow_dispatch:
 permissions:
   contents: read
@@ -81,6 +82,7 @@ jobs:
           apply_patch macos-route64-root-engine.patch
           apply_patch route64-startup-selection.patch
           apply_patch macos-route64-registered-startup-closure.patch
+          apply_patch macos-route64-vault-startup-closure.patch
           git diff --check
           python3 "$GITHUB_WORKSPACE/tools/prepare_macos_agent_namespace.py" .
           rustup toolchain install 1.97.1 --profile minimal
@@ -123,6 +125,7 @@ jobs:
           sudo -n /usr/bin/install -o root -g wheel -m 0755 target/debug/usque-agent "$helper/usque-agent"
           name=macos::server::tests::route64_real_root_agent_engine_dispatch
           python3 tool/macos_tun_deadline.py sudo -n env USQUE_DISPOSABLE_MAC=1 GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted USQUE_REAL_ENGINE_TEST_BINARY="$engine" "$agent" --ignored --exact "$name" --test-threads=1 --nocapture --color=never 2>&1 | tee "$RUNNER_TEMP/root-agent-engine.txt"
+          grep -F 'actual selected identity loaded from vault; wrong team, missing pin, locked and cancelled denied before root grant' "$RUNNER_TEMP/root-agent-engine.txt"
           grep -F 'registered team import pinned exact endpoints; stale, override and cancellation rejected; product gate unchanged' "$RUNNER_TEMP/root-agent-engine.txt"
           grep -F 'ordinary Engine verified authenticated Route64 WG/H3 IP roundtrip and real Agent cleanup' "$RUNNER_TEMP/root-agent-engine.txt"
           grep -F 'root Agent actual dispatcher and Engine Route64 closure verified' "$RUNNER_TEMP/root-agent-engine.txt"
