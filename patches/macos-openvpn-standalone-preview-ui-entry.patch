@@ -209,7 +209,7 @@ diff --git a/apps/usque_gui/test/native_standalone_openvpn_entry_test.dart b/app
 new file mode 100644
 --- /dev/null
 +++ b/apps/usque_gui/test/native_standalone_openvpn_entry_test.dart
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,102 @@
 +import 'dart:typed_data';
 +
 +import 'package:flutter/foundation.dart';
@@ -235,6 +235,8 @@ new file mode 100644
 +  TestWidgetsFlutterBinding.ensureInitialized();
 +
 +  test('real desktop client and controller use exact Rust fixture command wire, shared Stop', () async {
++    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
++    addTearDown(() => debugDefaultTargetPlatformOverride = null);
 +    final requests = <List<int>>[];
 +    final client = DesktopEngineClient.forTest(
 +      transport: DesktopEngineTransport.forTest(
