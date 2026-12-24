@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Extended TEST-ONLY combination of pending and independently checked patch stacks.
+
+The base 72-patch plan remains unchanged. Apply 19 exact additional patch
+blobs in dependency order; no native or external-service acceptance implied.
+Never run a system helper or install a package.
+"""
+from pathlib import Path
+import argparse
+import json
+import os
+import platform
+import subprocess
+import sys
+import tempfile
+
+from check_native_combination_plan import (
+    ROOT, MANIFEST, PINNED, git, validate, checked_file,
+)
+
+ROUTE_PATCH = "macos-route64-root-engine.patch"
+REMOVE_BEFORE = "macos-openvpn-real-utun-closure.patch"
+RESTORE_AFTER = "macos-openvpn-shared-darwin-pump.patch"
+SOURCE = "crates/usque-engine/src/macos_agent/request_tests.rs"
+OPENVPN_PENDING = (
+    ("macos-openvpn-owned-endpoint-receipt.patch", "a6829b2616eb7c644f1651f9105a86a0d477103b"),
+    ("macos-openvpn-owned-startup-cleanup.patch", "5a82fb24787bac05b3176c289a473f1e31ae5eea"),
+    ("macos-openvpn-retained-attempt-typed-cleanup.patch", "1bba27a5aa9ff0f826bf1861143b3a111e678a84"),
+    ("macos-openvpn-provider-auth-failclosed.patch", "d62edcab5bbe388e46fb24672e5d1d5ac1a26db3"),
+    ("macos-openvpn-synthetic-password-owner.patch", "2288333f982383b491efd47a24c128cd34fdb02f"),
+    ("standalone-openvpn-vault-snapshot.patch", "f7d8b8bae12cf437fd725c4d9f84ed47882c703e"),
+    ("standalone-openvpn-vault-revalidate.patch", "2a732daa61d09cc557078499c3a64b69335025c8"),
+    ("standalone-openvpn-vault-native-entry.patch", "ea3408684c265179f94ae5bdb463be97b05eb550"),
+    ("standalone-openvpn-vault-control-selection.patch", "b5f439e83b242fbb3964fa2327c5284fd38ba99e"),
+    ("standalone-openvpn-vault-fence-stress.patch", "ccef536ec6c20cb1fc9b403b8f70b4ff1e58e194"),
+    ("standalone-openvpn-vault-unix-fixture.patch", "3cd56a0c331fd70c97963da0fa9ee1da1da54ee9"),
+    ("standalone-openvpn-vault-owner-publication.patch", "0ec811d3a91476bbdefea32e9c26f8941c6b3411"),
+)
+ROUTE64_PENDING = (
+    ("macos-route64-registered-startup-closure.patch", "735d61cfaf2038c43bf7d41f97f2d3d98bc601ed"),
+    ("macos-route64-vault-startup-closure.patch", "e119eefa10d25ff042c32d4e28171ab48d244d2f"),
+    ("macos-route64-owned-data-plane-fixture.patch", "08f0838d0ad0495e1764c7db47a89eb9a802b36f"),
+    ("macos-route64-reverse-udp-fixture-vectors.patch", "bd781dc91c33869d30660cfa72446700c7646b30"),
+    ("macos-route64-reverse-peer-mode.patch", "7dbb277dee846303acea323dcb147f91e44f9fa7"),
+    ("route64-immutable-profile-fence.patch", "a61564904d5264324496ba7c12da700431c6af9e"),
+    ("macos-route64-owned-mux-fence-regression.patch", "9548e0176b61445d2f206a1631267901d751b2d1"),
+)
+MARKER = (
+    '+\n+#[cfg(all(feature = "macos-test-tun", feature = "wireguard"))]\n'
+    '+#[tokio::test]\n'
+    '+#[ignore = "spawned solely by root-owned hosted Route64 Agent fixture"]\n'
+)
+
+
+def exact_suffix(patches):
+    patch = next(p for p in patches if p.name == ROUTE_PATCH)
+    raw = patch.read_text(encoding="utf-8")
+    if raw.count(MARKER) != 1:
+        raise ValueError("unexpected Route64 suffix marker")
+    start = raw.index(MARKER)
+    end = raw.find("\ndiff --git ", start)
+    lines = raw[start:end if end >= 0 else len(raw)].splitlines()
+    if not lines or any(not line.startswith("+") for line in lines):
+        raise ValueError("Route64 suffix is not an exact pure insertion")
+    return ("\n".join(line[1:] for line in lines) + "\n").encode()
+
+
+def run(upstream, compile_candidate=False, compile_linux_portable=False):
+    if compile_candidate and compile_linux_portable:
+        raise ValueError("choose exactly one compile platform")
+    if compile_linux_portable and (os.getenv("GITHUB_ACTIONS") != "true" or
+                                    os.getenv("RUNNER_ENVIRONMENT") != "github-hosted" or
+                                    platform.system() != "Linux" or os.getuid() == 0):
+        raise ValueError("portable compile is restricted to ordinary user on hosted Linux")
+    if compile_candidate and (os.getenv("GITHUB_ACTIONS") != "true" or
+                              os.getenv("RUNNER_ENVIRONMENT") != "github-hosted" or
+                              platform.system() != "Darwin" or platform.machine() != "arm64" or
+                              os.getuid() == 0):
+        raise ValueError("compile is restricted to ordinary user on hosted Apple Silicon Mac")
+    patches, prepare = validate(ROOT, json.loads(MANIFEST.read_text()))
+    extra_openvpn = [checked_file(ROOT, "patches/" + name, sha) for name, sha in OPENVPN_PENDING]
+    extra_route64 = [checked_file(ROOT, "patches/" + name, sha) for name, sha in ROUTE64_PENDING]
+    all_names = [p.name for p in patches + extra_openvpn + extra_route64]
+    if len(all_names) != len(set(all_names)):
+        raise ValueError("unexpected duplicate base/extension patch")
+    source = upstream.resolve(strict=True)
+    if git("rev-parse", "HEAD", cwd=source, capture=True) != PINNED or git("status", "--porcelain", cwd=source, capture=True):
+        raise ValueError("upstream must be clean and pinned")
+    suffix = exact_suffix(patches)
+    projected = restored = False
+    with tempfile.TemporaryDirectory(prefix="native-combination-reconciled-") as tmp:
+        clone = Path(tmp) / "upstream"
+        git("clone", "--local", "--no-hardlinks", "--no-checkout", "--", source, clone)
+        git("checkout", "--detach", PINNED, cwd=clone)
+        target = clone / SOURCE
+        for patch in patches:
+            if patch.name == REMOVE_BEFORE:
+                data = target.read_bytes()
+                if projected or not data.endswith(suffix) or data.count(suffix) != 1:
+                    raise ValueError("exact Route64 suffix not present once at EOF")
+                target.write_bytes(data[:-len(suffix)])
+                projected = True
+                print("PROJECT exact Route64 suffix before OpenVPN EOF append stack", flush=True)
+            print(f"CHECK+APPLY {patch.name}", flush=True)
+            git("apply", "--check", patch, cwd=clone)
+            git("apply", patch, cwd=clone)
+            if patch.name == RESTORE_AFTER:
+                for extra in extra_openvpn:
+                    print(f"EXTENSION CHECK+APPLY OPENVPN {extra.name}", flush=True)
+                    git("apply", "--check", extra, cwd=clone)
+                    git("apply", extra, cwd=clone)
+                data = target.read_bytes()
+                if not projected or restored or suffix in data or not data.endswith(b"\n"):
+                    raise ValueError("unexpected projection state at restore")
+                target.write_bytes(data + suffix)
+                if not target.read_bytes().endswith(suffix):
+                    raise ValueError("Route64 suffix restoration failed")
+                restored = True
+                print("RESTORE identical Route64 suffix after OpenVPN extension stack", flush=True)
+                if target.read_bytes().count(suffix) != 1:
+                    raise ValueError("duplicate restored Route64 suffix")
+                for extra in extra_route64:
+                    print(f"EXTENSION CHECK+APPLY ROUTE64 {extra.name}", flush=True)
+                    git("apply", "--check", extra, cwd=clone)
+                    git("apply", extra, cwd=clone)
+        if not restored:
+            raise ValueError("missing or modified Route64 suffix")
+        for script in prepare:
+            subprocess.run([sys.executable, str(script), str(clone)], check=True)
+        git("add", "-N", ".", cwd=clone)
+        git("diff", "--check", cwd=clone)
+        print(f"Extended candidate: {len(patches)} base + {len(extra_openvpn)+len(extra_route64)} exact extension blobs applied. No production gate change.", flush=True)
+        if compile_candidate:
+            # Same restricted ordinary check as the original combination plan.
+            subprocess.run(["cargo", "+1.97.1", "check", "--locked",
+                            "-p", "usque-engine", "-p", "usque-agent"], cwd=clone, check=True)
+            print("Combined ordinary Rust check passed; no runtime, installation, package or release acceptance.", flush=True)
+        elif compile_linux_portable:
+            subprocess.run(["cargo", "+1.97.1", "check", "--locked",
+                            "-p", "usque-engine", "-p", "usque-agent"], cwd=clone, check=True)
+            print("Combined portable Linux ordinary Rust check passed; Mac-only code and runtime NOT verified.", flush=True)
+        else:
+            print("No combined compilation or runtime acceptance.", flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("upstream", type=Path)
+    parser.add_argument("--compile", action="store_true", help="hosted Mac CI ordinary Rust check only")
+    parser.add_argument("--compile-linux-portable", action="store_true", help="hosted Linux CI ordinary Rust check only; no Mac acceptance")
+    args = parser.parse_args()
+    run(args.upstream, compile_candidate=args.compile, compile_linux_portable=args.compile_linux_portable)
