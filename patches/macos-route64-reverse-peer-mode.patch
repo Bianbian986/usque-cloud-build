@@ -1,0 +1,57 @@
+diff --git a/crates/usque-transport/src/route64_fixture.rs b/crates/usque-transport/src/route64_fixture.rs
+--- a/crates/usque-transport/src/route64_fixture.rs
++++ b/crates/usque-transport/src/route64_fixture.rs
+@@ -48,9 +48,34 @@
+ // This actor is reachable solely through the two connected local sockets.
+ // It independently decrypts outer WireGuard packets, reassembles inner
+ // IPv6 UDP, performs pinned QUIC CONNECT-IP, and returns authenticated IP.
+ pub async fn controlled_peer(
+     socket: UdpSocket, local: SocketAddrV6, remote: SocketAddrV6,
+     identity: MasqueTlsIdentity, stop: CancellationToken,
+ ) -> usize {
++    controlled_peer_mode(socket, local, remote, identity, stop, PeerReplyMode::Echo).await
++}
++
++/// Fixed reverse-reply fixture only. A distinct mode retains the older
++/// byte-echo test exactly and never interprets packet-supplied destinations.
++pub async fn controlled_reverse_udp_peer(
++    socket: UdpSocket, local: SocketAddrV6, remote: SocketAddrV6,
++    identity: MasqueTlsIdentity, stop: CancellationToken,
++) -> usize {
++    controlled_peer_mode(socket, local, remote, identity, stop, PeerReplyMode::ReverseUdp).await
++}
++
++#[derive(Clone, Copy)]
++enum PeerReplyMode { Echo, ReverseUdp }
++
++async fn controlled_peer_mode(
++    socket: UdpSocket, local: SocketAddrV6, remote: SocketAddrV6,
++    identity: MasqueTlsIdentity, stop: CancellationToken, mode: PeerReplyMode,
++) -> usize {
++    for (name, value) in [("USQUE_DISPOSABLE_MAC", "1"),
++        ("GITHUB_ACTIONS", "true"), ("RUNNER_ENVIRONMENT", "github-hosted")] {
++        assert_eq!(std::env::var(name).as_deref(), Ok(value));
++    }
++    // The fixture reuses a previously connected local descriptor only.
++    assert!(socket.peer_addr().is_ok());
+     let mut peer = Tunn::new(StaticSecret::from([2u8; 32]),
+         PublicKey::from(&StaticSecret::from([1u8; 32])), None, None, 2, None);
+@@ -92,9 +117,17 @@
+             }
+             loop {
+                 match server.dgram_recv_buf() {
+                     Ok(datagram) => {
+-                        server.dgram_send(datagram.as_ref()).unwrap();
++                        match mode {
++                            PeerReplyMode::Echo => { server.dgram_send(datagram.as_ref()).unwrap(); }
++                            PeerReplyMode::ReverseUdp => {
++                                let Some(reply) = reverse_udp_fixture_datagram(datagram.as_ref()) else {
++                                    continue; // no echo or response for unrelated/malformed input
++                                };
++                                server.dgram_send(&reply).unwrap();
++                            }
++                        }
+                         datagrams += 1;
+                     }
+                     Err(quiche::Error::Done) => break,
+                     Err(error) => panic!("controlled datagram receive: {error:?}"),
