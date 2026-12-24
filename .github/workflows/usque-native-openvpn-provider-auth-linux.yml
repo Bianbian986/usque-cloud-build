@@ -83,9 +83,19 @@ jobs:
           apply_patch macos-openvpn-retained-attempt-typed-cleanup.patch
           apply_patch macos-openvpn-provider-auth-failclosed.patch
           apply_patch macos-openvpn-synthetic-password-owner.patch
+          apply_patch standalone-openvpn-vault-snapshot.patch
+          apply_patch standalone-openvpn-vault-revalidate.patch
+          apply_patch standalone-openvpn-vault-native-entry.patch
           git diff --check
           python3 "$GITHUB_WORKSPACE/tools/prepare_macos_agent_namespace.py" .
           rustup toolchain install 1.97.1 --profile minimal
+      - name: Verify immutable selection and held mutation lock through startup
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.97.1 test --locked -p usque-core --lib standalone_password_snapshot_binds_encrypted_record_and_operation -- --test-threads=1 | tee "$RUNNER_TEMP/ordinary-vault.txt"
+          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/ordinary-vault.txt"
       - name: Native synthetic password acceptance and refusal
         working-directory: upstream
         shell: bash
