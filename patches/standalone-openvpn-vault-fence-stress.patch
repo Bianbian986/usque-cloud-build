@@ -1,0 +1,65 @@
+diff --git a/crates/usque-engine/src/standalone_openvpn_selection.rs b/crates/usque-engine/src/standalone_openvpn_selection.rs
+--- a/crates/usque-engine/src/standalone_openvpn_selection.rs
++++ b/crates/usque-engine/src/standalone_openvpn_selection.rs
+@@ -232,7 +232,61 @@
+         command.confirmed = true;
+         command.edit_revision = Uuid::from_u128(43).to_string();
+         assert!(registered.authorize(&command).is_err());
++
++        // Every identity field must independently fail after an actual IPC
++        // encode/decode, including malformed strings and nil UUIDs. Refusal
++        // must not mutate the registration or consume its valid authorization.
++        for field in 0..4 {
++            for invalid in ["", "not-a-uuid", "00000000-0000-0000-0000-000000000000"] {
++                let mut rejected = decoded.clone();
++                match field {
++                    0 => rejected.fixture_id = invalid.to_owned(),
++                    1 => rejected.profile_id = invalid.to_owned(),
++                    2 => rejected.revision = invalid.to_owned(),
++                    _ => rejected.edit_revision = invalid.to_owned(),
++                }
++                let frame = usque_ipc::encode_frame(&usque_ipc::v1::ControlRequest {
++                    request_id: "standalone-vault-refusal".into(),
++                    payload: Some(usque_ipc::v1::control_request::Payload::StandaloneOpenvpnVault(rejected)),
++                }).unwrap();
++                let wire: usque_ipc::v1::ControlRequest = usque_ipc::decode_frame(frame).unwrap();
++                let Some(usque_ipc::v1::control_request::Payload::StandaloneOpenvpnVault(rejected)) = wire.payload else {
++                    panic!("unexpected encrypted request");
++                };
++                assert!(registered.authorize(&rejected).is_err());
++                assert!(registered.authorize(&decoded).is_ok());
++            }
++        }
++
++        // Simultaneous operations can issue unique generations, but exactly
++        // one may remain current. Cancellation and counter exhaustion must
++        // never restore the authority of an earlier operation.
++        use std::sync::atomic::Ordering;
++        let race_clock = Arc::new(AtomicU64::new(0));
++        let mut threads = Vec::new();
++        for _ in 0..16 {
++            let clock = race_clock.clone();
++            threads.push(std::thread::spawn(move || {
++                StandaloneStartupFence::issue(clock, CancellationToken::new()).unwrap()
++            }));
++        }
++        let fences: Vec<_> = threads.into_iter().map(|thread| thread.join().unwrap()).collect();
++        let mut issued: Vec<_> = fences.iter().map(|fence| fence.generation).collect();
++        issued.sort_unstable();
++        assert_eq!(issued, (1..=16).collect::<Vec<u64>>());
++        assert_eq!(fences.iter().filter(|fence| fence.is_current(fence.generation)).count(), 1);
++        let winner = fences.iter().find(|fence| fence.is_current(fence.generation)).unwrap();
++        winner.cancel.cancel();
++        assert!(fences.iter().all(|fence| !fence.is_current(fence.generation)));
++        let exhausted = Arc::new(AtomicU64::new(u64::MAX - 1));
++        let last = StandaloneStartupFence::issue(exhausted.clone(), CancellationToken::new()).unwrap();
++        assert!(last.is_current(u64::MAX));
++        assert!(StandaloneStartupFence::issue(exhausted.clone(), CancellationToken::new()).is_err());
++        assert_eq!(exhausted.load(Ordering::Acquire), u64::MAX);
++        last.cancel.cancel();
++        assert!(!last.is_current(u64::MAX));
++        eprintln!("encrypted IPC malformed identities, concurrent operation fencing and exhaustion verified");
+ 
+         let clock = Arc::new(AtomicU64::new(0));
+         let cancel = CancellationToken::new();
+         let stale = StandaloneStartupFence::issue(clock.clone(), cancel.clone()).unwrap();
