@@ -45,3 +45,25 @@ fixture:
    separately scoped test on disposable hosted Mac. Never interpret Linux
    portable compilation or helper tests as Mac owner, live provider, or
    production release acceptance.
+
+### Portable proof and staged next Mac gate
+
+- Linux CI 51473804801, job 159069330125, completed success: the exact
+  41-patch stack (including `macos-route64-reverse-udp-fixture-vectors.patch`),
+  ordinary and WireGuard-enabled portable transport compilation, and the pure
+  callback test extracted from the *actual patched source*. The step requires
+  the Rust test's one-pass/zero-failure result. It covers both checksums, the
+  reversed payload and endpoints, all 8,415 one-byte substitutions, every
+  truncation, trailing bytes and overlong stream/context encodings. It is not a
+  macOS owner or packet-mux result; no physical socket or service was contacted.
+- The separate `macos-route64-reverse-peer-mode.patch` stages the fixed callback
+  in the existing hosted-only QUIC fixture. It leaves the original echo
+  wrapper intact, provides an explicit reverse-only wrapper, rejects unrelated
+  datagrams without a response, and checks the existing hosted environment and
+  connected descriptor. Static reconstruction verified its two exact hunks;
+  this patch has not been compiled/run on macOS.
+- The manual-only owned data-plane compile workflow now applies both patches,
+  but is still deferred until the registered identity/Agent Mac gate succeeds.
+  No production guard, authorization, routing, external provider or release
+  status was changed. The subsequent separate root-owned actual packet mux
+  and then ordinary kernel UDP socket regression are still required.
