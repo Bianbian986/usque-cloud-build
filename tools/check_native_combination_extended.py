@@ -162,7 +162,34 @@ def run(upstream, compile_candidate=False, compile_linux_portable=False):
             # This catches cross-stack test-only symbols and signatures while remaining unprivileged.
             subprocess.run(["cargo", "+1.97.1", "check", "--locked", "--tests",
                             "-p", "usque-engine", "-p", "usque-agent"], cwd=clone, check=True)
-            print("Combined portable Linux test-target typecheck passed; no test execution or Mac acceptance.", flush=True)
+            print("Combined portable Linux test-target typecheck passed; running explicit safe synthetic allowlist.", flush=True)
+            # Run a strict allowlist of existing synthetic, non-privileged regression
+            # tests against the *same* temporary 91-patch tree. Never run the
+            # whole suite or ignored hosted root/TUN/provider tests.
+            portable_tests = (
+                ("usque-core", "standalone_password_snapshot_binds_encrypted_record_and_operation", ()),
+                ("usque-core", "route64_registered_profile_snapshot_rejects_mutated_effective_configuration", ()),
+                ("usque-core", "route64_bound_profile_rejects_mixed_generations_before_handoff", ()),
+                ("usque-engine", "standalone_vault_registration_owns_current_operation_and_exact_profile",
+                 ("immutable encrypted standalone IPC registration and worker-owned operation fence verified",
+                  "encrypted IPC malformed identities, concurrent operation fencing and exhaustion verified")),
+                ("usque-engine", "standalone_vault_ipc_release_gate_refuses_before_mutation",
+                 ("encrypted standalone IPC production release gate remained closed",)),
+            )
+            for package, name, markers in portable_tests:
+                print(f"RUN PORTABLE SYNTHETIC REGRESSION {package}::{name}", flush=True)
+                result = subprocess.run(
+                    ["cargo", "+1.97.1", "test", "--locked", "-p", package,
+                     "--lib", name, "--", "--test-threads=1", "--nocapture"],
+                    cwd=clone, text=True, stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT, timeout=900,
+                )
+                print(result.stdout, end="", flush=True)
+                if (result.returncode != 0 or
+                        result.stdout.count("test result: ok. 1 passed; 0 failed;") != 1 or
+                        any(marker not in result.stdout for marker in markers)):
+                    raise RuntimeError(f"portable regression did not prove exactly one pass: {name}")
+            print("Five combined synthetic portable regressions passed; Mac-native and external/provider acceptance NOT verified.", flush=True)
         else:
             print("No combined compilation or runtime acceptance.", flush=True)
 
@@ -171,6 +198,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("upstream", type=Path)
     parser.add_argument("--compile", action="store_true", help="hosted Mac CI ordinary Rust check only")
-    parser.add_argument("--compile-linux-portable", action="store_true", help="hosted Linux CI ordinary Rust check only; no Mac acceptance")
+    parser.add_argument("--compile-linux-portable", action="store_true", help="hosted Linux CI ordinary Rust check and bounded synthetic regressions; no Mac acceptance")
     args = parser.parse_args()
     run(args.upstream, compile_candidate=args.compile, compile_linux_portable=args.compile_linux_portable)
