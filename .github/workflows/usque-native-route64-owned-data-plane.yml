@@ -73,6 +73,8 @@ jobs:
           apply_patch macos-route64-owned-data-plane-fixture.patch
           apply_patch macos-route64-reverse-udp-fixture-vectors.patch
           apply_patch macos-route64-reverse-peer-mode.patch
+          apply_patch route64-immutable-profile-fence.patch
+          apply_patch macos-route64-owned-mux-fence-regression.patch
           git diff --check
           rustup toolchain install 1.97.1 --profile minimal
       - name: Compile fixture and ordinary transport without dialing
@@ -82,3 +84,11 @@ jobs:
           set -euo pipefail
           cargo +1.97.1 check --locked -p usque-transport --features route64-fixture,wireguard
           cargo +1.97.1 check --locked -p usque-transport
+      - name: Typecheck only the staged ordinary Engine and root Agent fixture
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.97.1 check --locked -p usque-engine --features macos-test-tun,wireguard --tests
+          cargo +1.97.1 check --locked -p usque-agent --features macos-test-tun --tests
+          echo 'Compile only: no root service, external provider, TUN or installation.'
