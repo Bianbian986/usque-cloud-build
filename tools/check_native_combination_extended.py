@@ -149,6 +149,26 @@ def run(upstream, compile_candidate=False, compile_linux_portable=False, compile
                     git("apply", extra, cwd=clone)
         if not restored:
             raise ValueError("missing or modified Route64 suffix")
+        # The Intel macOS feature-gated compile exposed E0277 in the
+        # Route64 test fixture: the pinned constructor returns Arc<Self>,
+        # so the original fixture's extra Arc::new creates Arc<Arc<Self>>.
+        # Keep all exact patch blobs intact and normalize only this test
+        # fixture constructor, with an exact single-occurrence guard.
+        nested_protector = (
+            b"    let protector = std::sync::Arc::new(crate::macos_socket::MacSocketProtector::new(\n"
+            b"        client.clone(), fence.clone(), &network, vec![], None,\n"
+            b"    ).unwrap());\n"
+        )
+        single_protector = (
+            b"    let protector = crate::macos_socket::MacSocketProtector::new(\n"
+            b"        client.clone(), fence.clone(), &network, vec![], None,\n"
+            b"    ).unwrap();\n"
+        )
+        fixture_bytes = target.read_bytes()
+        if fixture_bytes.count(nested_protector) != 1:
+            raise ValueError("exact Route64 test fixture nested Arc changed")
+        target.write_bytes(fixture_bytes.replace(nested_protector, single_protector, 1))
+        print("RECONCILE Route64 test fixture constructor already returns Arc<Self>", flush=True)
         for script in prepare:
             subprocess.run([sys.executable, str(script), str(clone)], check=True)
         git("add", "-N", ".", cwd=clone)
