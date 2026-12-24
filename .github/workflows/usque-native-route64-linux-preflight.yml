@@ -80,6 +80,7 @@ jobs:
           apply_patch macos-route64-reverse-udp-fixture-vectors.patch
           apply_patch macos-route64-reverse-peer-mode.patch
           apply_patch route64-immutable-profile-fence.patch
+          apply_patch macos-route64-owned-mux-fence-regression.patch
           git diff --check
           rustup toolchain install 1.97.1 --profile minimal
       - name: Test immutable exact registered profile and operation fence without dialing
@@ -114,6 +115,7 @@ jobs:
           assert suffix.startswith(marker)
           assert suffix.count('fn route64_reverse_peer_exact_reply_and_rejection()') == 1
           assert suffix.count('pub fn reverse_udp_fixture_datagram(') == 1
+          assert suffix.count('pub fn reverse_udp_reject_probe(') == 1
           Path(os.environ['RUNNER_TEMP'], 'route64-vector-test.rs').write_text(suffix, encoding='utf-8')
           PY
           rustc +1.97.1 --edition=2021 --test --crate-name route64_vector_test "$RUNNER_TEMP/route64-vector-test.rs" -o "$RUNNER_TEMP/route64-vector-test"
