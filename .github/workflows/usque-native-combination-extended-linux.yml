@@ -4,6 +4,7 @@ on:
     branches: [dev/usque-native-edition]
     paths:
       - '.github/workflows/usque-native-combination-extended-linux.yml'
+      - 'tools/check_native_combination_extended.py'
   workflow_dispatch:
 permissions:
   contents: read
