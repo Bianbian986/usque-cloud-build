@@ -78,8 +78,18 @@ jobs:
           apply_patch macos-route64-vault-startup-closure.patch
           apply_patch macos-route64-owned-data-plane-fixture.patch
           apply_patch macos-route64-reverse-udp-fixture-vectors.patch
+          apply_patch macos-route64-reverse-peer-mode.patch
+          apply_patch route64-immutable-profile-fence.patch
           git diff --check
           rustup toolchain install 1.97.1 --profile minimal
+      - name: Test immutable exact registered profile and operation fence without dialing
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.97.1 test --locked -p usque-core --lib route64_selection::tests:: -- --nocapture | tee "$RUNNER_TEMP/route64-snapshot-result.txt"
+          grep -F 'test result: ok. 2 passed; 0 failed;' "$RUNNER_TEMP/route64-snapshot-result.txt"
+          echo 'Core selection and local fence equality only; not Agent authorization or Mac runtime.'
       - name: Compile portable WireGuard transport without dialing
         working-directory: upstream
         shell: bash
