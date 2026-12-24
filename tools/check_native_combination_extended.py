@@ -158,6 +158,11 @@ def run(upstream, compile_candidate=False, compile_linux_portable=False):
             subprocess.run(["cargo", "+1.97.1", "check", "--locked",
                             "-p", "usque-engine", "-p", "usque-agent"], cwd=clone, check=True)
             print("Combined portable Linux ordinary Rust check passed; Mac-only code and runtime NOT verified.", flush=True)
+            # Compile all portable test targets on the exact combined tree, without running them.
+            # This catches cross-stack test-only symbols and signatures while remaining unprivileged.
+            subprocess.run(["cargo", "+1.97.1", "check", "--locked", "--tests",
+                            "-p", "usque-engine", "-p", "usque-agent"], cwd=clone, check=True)
+            print("Combined portable Linux test-target typecheck passed; no test execution or Mac acceptance.", flush=True)
         else:
             print("No combined compilation or runtime acceptance.", flush=True)
 
