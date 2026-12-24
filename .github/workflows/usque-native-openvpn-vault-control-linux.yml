@@ -87,6 +87,7 @@ jobs:
           apply_patch standalone-openvpn-vault-revalidate.patch
           apply_patch standalone-openvpn-vault-native-entry.patch
           apply_patch standalone-openvpn-vault-control-selection.patch
+          apply_patch standalone-openvpn-vault-fence-stress.patch
           git diff --check
           python3 "$GITHUB_WORKSPACE/tools/prepare_macos_agent_namespace.py" .
           rustup toolchain install 1.97.1 --profile minimal
@@ -99,6 +100,7 @@ jobs:
           cargo +1.97.1 test --locked -p usque-engine --lib standalone_vault_registration_owns_current_operation_and_exact_profile -- --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/vault-registration.txt"
           grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/vault-registration.txt"
           grep -F 'immutable encrypted standalone IPC registration and worker-owned operation fence verified' "$RUNNER_TEMP/vault-registration.txt"
+          grep -F 'encrypted IPC malformed identities, concurrent operation fencing and exhaustion verified' "$RUNNER_TEMP/vault-registration.txt"
           cargo +1.97.1 test --locked -p usque-engine --lib standalone_vault_ipc_release_gate_refuses_before_mutation -- --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/vault-release.txt"
           grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/vault-release.txt"
           grep -F 'encrypted standalone IPC production release gate remained closed' "$RUNNER_TEMP/vault-release.txt"
