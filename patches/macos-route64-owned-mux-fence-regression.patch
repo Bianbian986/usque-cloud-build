@@ -110,7 +110,7 @@ diff --git a/crates/usque-engine/src/macos_agent/request_tests.rs b/crates/usque
      let prepared = client.status().await.unwrap();
      assert_eq!(prepared.fence.as_ref(), Some(&fence));
      assert!(prepared.caller_owns_transaction);
-@@ -930,27 +941,98 @@
+@@ -930,30 +941,101 @@
      let generation = fence.network;
      let stop = CancellationToken::new();
      let halt_peer = CancellationToken::new();
@@ -230,6 +230,9 @@ diff --git a/crates/usque-engine/src/macos_agent/request_tests.rs b/crates/usque
      halt_peer.cancel();
 -    assert_eq!(timeout(Duration::from_secs(2), actor).await.unwrap().unwrap(), 1);
 +    assert_eq!(timeout(Duration::from_secs(2), actor).await.unwrap().unwrap(), if reverse { (1, 1) } else { (1, 0) });
+     client.empty(Operation::Disconnect(fence)).await.unwrap();
+     assert!(clean(&client.status().await.unwrap()));
+     client.abandon();
 diff --git a/crates/usque-agent/src/macos/server.rs b/crates/usque-agent/src/macos/server.rs
 --- a/crates/usque-agent/src/macos/server.rs
 +++ b/crates/usque-agent/src/macos/server.rs
