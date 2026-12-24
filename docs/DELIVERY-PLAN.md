@@ -59,3 +59,7 @@ T 是全部 P0 确实通过的交付日，不是承诺日期。签名授权、Gi
 - OpenVPN [51509957790](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51509957790)：普通 Linux Engine 编译和加密 IPC 选择/操作 fence 的全部 job/steps 成功；仍不是 Mac Agent/TUN 或真实第三方连接验收。
 - [Mac26 实际 Agent/Engine](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51493448738)、[Mac15 注册配置](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51383228198) 与 [Mac26 组合](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51432291999) 均为零步骤取消。优先一项必要的 Mac 验证，保持其余发布门控；暂不重复排队。
 - Windows/Mac 长连接验收矩阵补充：分别记录 TUN off/off、on/off、off/on、on/on；分别验证被控主机注册/可见、控制端发现、实际会话建立、长连接保持与重连。观察 IPv4/IPv6 有效路由、DNS、系统代理和恢复所有权；用户实验表明手机可发现主机而 Mac 控制端尚可能无法连接，不可将可见性等同于连通。先受控实验，真实云服务验收仅在支持及授权范围内执行，不改使用中的机器。
+
+## 2026-12-24 18:30 验收增量（非发布）
+- OpenVPN 使用已通过 Linux 的 malformed identity / concurrent operation fence / cancellation / exhaustion 回归，合入同一套原生认证 Mac 工作流；未改变 root Agent、实际 kernel utun、密码握手、共享 Stop、资源回收和原版命名空间断言。
+- Mac26 原任务在调度阶段取消；为完成单一必要验收，切换同一工作流到 Mac15 Apple Silicon，加入精确测试输出断言。[e16e37f2](https://github.com/Bianbian986/usque-cloud-build/commit/e16e37f2a4fa3d05b04ab0f9048f24fc0f6a82a1)，[51565496188](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51565496188) 已注册 queued，尚无新 Mac 成功证据；下一次核对该任务实际步骤与日志，再决定是否继续 Route64 gate。Mac26 验收仍保留，不把 Mac15 或 Linux 验证等同于 Mac26 或真实第三方服务。
