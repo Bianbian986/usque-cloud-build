@@ -1,0 +1,173 @@
+diff --git a/crates/usque-engine/src/macos_agent/request_tests.rs b/crates/usque-engine/src/macos_agent/request_tests.rs
+--- a/crates/usque-engine/src/macos_agent/request_tests.rs
++++ b/crates/usque-engine/src/macos_agent/request_tests.rs
+@@ -768,12 +768,12 @@
+     let imported = ImportSecrets::new(raw);
+     let profile = || StandaloneOpenVpnProfile::prepare(&imported, endpoint).unwrap();
+     let profile_id = Uuid::parse_str(&std::env::var("USQUE_REAL_ENGINE_PROFILE").unwrap()).unwrap();
+     let directory = tempfile::tempdir().unwrap();
+-    let service = crate::ControlService::open_with_vault(
+-        crate::ConfigStore::new(directory.path().join("config.json")),
+-        Arc::new(crate::tests::MemoryVault::default()),
+-    ).unwrap();
++    let service = Arc::new(crate::ControlService::open_with_vault(
++        crate::ConfigStore::new(directory.path().join("config.json")),
++        Arc::new(crate::tests::MemoryVault::default()),
++    ).unwrap());
+     let phase = service.state.lock().await.snapshot().phase;
+     async fn observed(service: &crate::ControlService) -> usque_ipc::v1::ConnectionSnapshot {
+         use usque_ipc::v1::{self, control_request, control_response};
+         let reply = service.handle(v1::ControlRequest {
+@@ -864,9 +864,8 @@
+             })
+         } else { None };
+         let socket = path.join("engine.sock");
+         let server = MacOsIpcServer::bind(socket.clone()).await.unwrap();
+-        let service = Arc::new(service);
+         let serving = service.clone();
+         let task = tokio::spawn(async move { server.serve(serving).await });
+         // The App starts only after both real sockets have been bound.
+         // A real local, private synthetic .ovpn is handed to the App's native
+@@ -935,35 +934,66 @@
+         let request = usque_ipc::decode_frame(usque_ipc::encode_frame(&request).unwrap()).unwrap();
+         let reply = service.handle(request).await;
+         usque_ipc::decode_frame(usque_ipc::encode_frame(&reply).unwrap()).unwrap()
+     }
+-    let result = if let Some(summary) = vault_summary {
+-        use usque_core::chain_exit::store::ChainProfileStore;
+-        use crate::standalone_openvpn_selection::StandaloneVaultRegistration;
+-        async fn encrypted_command(service: &crate::ControlService, request: v1::StandaloneOpenVpnVaultRequest) -> v1::ControlResponse {
+-            let request = v1::ControlRequest {
+-                request_id: "encrypted-standalone-command".into(),
+-                payload: Some(control_request::Payload::StandaloneOpenvpnVault(request)),
+-            };
+-            let request = usque_ipc::decode_frame(usque_ipc::encode_frame(&request).unwrap()).unwrap();
+-            let reply = service.handle(request).await;
+-            usque_ipc::decode_frame(usque_ipc::encode_frame(&reply).unwrap()).unwrap()
+-        }
++    // The encrypted mode drives the separate append-only request over the
++    // actual authenticated current-user Unix control socket, not a direct
++    // Rust handler or a mocked reply. The fixture directory is disposable.
++    let vault_ipc = if vault_mode {
++        let directory = tempfile::Builder::new().prefix("aether-vault-ipc.")
++            .tempdir_in("/private/tmp").unwrap();
++        let socket = directory.path().join("engine.sock");
++        let server = crate::macos_ipc::MacOsIpcServer::bind(socket.clone()).await.unwrap();
++        let serving = service.clone();
++        let task = tokio::spawn(async move { server.serve(serving).await });
++        Some((directory, socket, task))
++    } else { None };
++    async fn vault_exchange(socket: &std::path::Path, request: v1::ControlRequest) -> v1::ControlResponse {
++        use tokio::io::{AsyncReadExt, AsyncWriteExt};
++        let id = request.request_id.clone();
++        let response: v1::ControlResponse = tokio::time::timeout(Duration::from_secs(30), async {
++            let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
++            let encoded = usque_ipc::encode_frame(&request).unwrap();
++            stream.write_all(&encoded).await.unwrap();
++            let mut buffer = bytes::BytesMut::new();
++            let mut chunk = [0u8; 4096];
++            loop {
++                let length = stream.read(&mut chunk).await.unwrap();
++                assert_ne!(length, 0, "encrypted standalone IPC response closed early");
++                buffer.extend_from_slice(&chunk[..length]);
++                if let Some(frame) = usque_ipc::split_frame(&mut buffer).unwrap() {
++                    break usque_ipc::decode_frame(frame).unwrap();
++                }
++            }
++        }).await.expect("encrypted standalone actual IPC deadline");
++        assert_eq!(response.request_id, id);
++        response
++    }
++    let result = if let Some(summary) = vault_summary {
++        use usque_core::chain_exit::store::ChainProfileStore;
++        use crate::standalone_openvpn_selection::StandaloneVaultRegistration;
++        async fn encrypted_command(socket: &std::path::Path, request: v1::StandaloneOpenVpnVaultRequest) -> v1::ControlResponse {
++            vault_exchange(socket, v1::ControlRequest {
++                request_id: "encrypted-standalone-command".into(),
++                payload: Some(control_request::Payload::StandaloneOpenvpnVault(request)),
++            }).await
++        }
++        let socket = &vault_ipc.as_ref().unwrap().1;
+         let mut request = v1::StandaloneOpenVpnVaultRequest {
+             fixture_id: profile_id.to_string(),
+             profile_id: summary.id.to_string(),
+             revision: summary.revision.to_string(),
+             edit_revision: summary.edit_revision.to_string(),
+             confirmed: true,
+         };
+         request.confirmed = false;
+-        assert!(encrypted_command(&service, request.clone()).await.error.is_some());
+-        request.confirmed = true;
+-        request.profile_id = profile_id.to_string();
+-        assert!(encrypted_command(&service, request.clone()).await.error.is_some());
+-        request.profile_id = summary.id.to_string();
+-        request.revision = Uuid::from_u128(0).to_string();
+-        assert!(encrypted_command(&service, request.clone()).await.error.is_some());
++        assert!(encrypted_command(socket, request.clone()).await.error.is_some());
++        request.confirmed = true;
++        request.profile_id = profile_id.to_string();
++        assert!(encrypted_command(socket, request.clone()).await.error.is_some());
++        request.profile_id = summary.id.to_string();
++        request.revision = Uuid::from_u128(0).to_string();
++        assert!(encrypted_command(socket, request.clone()).await.error.is_some());
+         request.revision = summary.revision.to_string();
+         // A legitimate credential edit invalidates a previously registered
+         // exact edit revision before any privileged Agent traffic.
+         let cipher = service.chain_cipher.as_ref().unwrap().clone();
+@@ -971,9 +1001,9 @@
+         let mut replacement = ImportSecrets::default();
+         replacement.username = "fixture-user".into();
+         replacement.password = "fixture-password".into();
+         let edited = store.update_credentials(summary.id, summary.edit_revision, replacement).unwrap();
+-        assert!(encrypted_command(&service, request.clone()).await.error.is_some());
++        assert!(encrypted_command(socket, request.clone()).await.error.is_some());
+         assert_eq!(observed(&service).await.standalone_openvpn_phase, 0);
+         assert!(service.standalone_fixture_owner.lock().await.is_none());
+         {
+             let mut slot = service.standalone_vault_fixture.lock().await;
+@@ -981,9 +1011,9 @@
+             registered.registration = StandaloneVaultRegistration::new(profile_id, &edited, endpoint).unwrap();
+         }
+         request.edit_revision = edited.edit_revision.to_string();
+         eprintln!("encrypted record ID and stale edit revision rejected before Agent Prepare");
+-        encrypted_command(&service, request).await
++        encrypted_command(socket, request).await
+     } else {
+         assert!(command(&service, Uuid::from_u128(0), Action::Import, false).await.error.is_some());
+         assert!(command(&service, profile_id, Action::Connect, true).await.error.is_some());
+         assert!(command(&service, profile_id, Action::Import, false).await.error.is_none());
+@@ -1025,11 +1055,15 @@
+     let stop_request = v1::ControlRequest {
+         request_id: "preview-stop".into(),
+         payload: Some(control_request::Payload::Disconnect(Default::default())),
+     };
+-    let stop_request = usque_ipc::decode_frame(usque_ipc::encode_frame(&stop_request).unwrap()).unwrap();
+-    let stopped = service.handle(stop_request).await;
+-    let stopped: v1::ControlResponse = usque_ipc::decode_frame(usque_ipc::encode_frame(&stopped).unwrap()).unwrap();
++    let stopped: v1::ControlResponse = if let Some((_, socket, _)) = vault_ipc.as_ref() {
++        vault_exchange(socket, stop_request).await
++    } else {
++        let stop_request = usque_ipc::decode_frame(usque_ipc::encode_frame(&stop_request).unwrap()).unwrap();
++        let stopped = service.handle(stop_request).await;
++        usque_ipc::decode_frame(usque_ipc::encode_frame(&stopped).unwrap()).unwrap()
++    };
+     assert!(stopped.error.is_none());
+     let Some(control_response::Payload::Status(stopped)) = stopped.payload else { panic!("stop status absent") };
+     assert!(cancel.is_cancelled());
+     assert_eq!(stopped.phase, v1::ConnectionPhase::Disconnected as i32);
+@@ -1040,8 +1074,15 @@
+     assert!(service.data_plane.lock().await.is_none());
+     eprintln!("ControlService shared Disconnect confirmed exact standalone worker and Agent cleanup");
+     assert_eq!(service.config_snapshot().await, config);
+     assert_eq!(service.session_generation.load(Ordering::SeqCst), generation);
++    if let Some((_directory, socket, task)) = vault_ipc {
++        task.abort();
++        let _ = task.await;
++        assert!(!socket.exists());
++        assert!(!crate::macos_ipc::event_socket_path(&socket).exists());
++        eprintln!("encrypted standalone actual authenticated Unix IPC and shared Stop retired cleanly");
++    }
+     eprintln!("ControlService standalone selection executed real scoped Agent/TUN lifecycle without WARP identity");
+ }
+ 
+ #[cfg(feature = "macos-test-tun")]
