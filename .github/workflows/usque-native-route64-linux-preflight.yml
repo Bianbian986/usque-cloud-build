@@ -77,6 +77,7 @@ jobs:
           apply_patch macos-route64-registered-startup-closure.patch
           apply_patch macos-route64-vault-startup-closure.patch
           apply_patch macos-route64-owned-data-plane-fixture.patch
+          apply_patch macos-route64-reverse-udp-fixture-vectors.patch
           git diff --check
           rustup toolchain install 1.97.1 --profile minimal
       - name: Compile portable WireGuard transport without dialing
@@ -87,3 +88,25 @@ jobs:
           echo 'Linux does not compile macOS-gated data-plane owner or privileged Agent fixture.'
           cargo +1.97.1 check --locked -p usque-transport --features wireguard
           cargo +1.97.1 check --locked -p usque-transport
+      - name: Test exact synthetic reverse datagram callback (portable only)
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo 'Extract only the pure fixture suffix from the actual patched Rust source. No macOS gates are changed.'
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          src = Path('crates/usque-transport/src/route64_fixture.rs').read_text(encoding='utf-8')
+          marker = '// Exact, independently checksum-constructed IPv4/UDP fixture vectors.'
+          assert src.count(marker) == 1, 'expected a unique fixture boundary'
+          suffix = src[src.index(marker):]
+          assert suffix.startswith(marker)
+          assert suffix.count('fn route64_reverse_peer_exact_reply_and_rejection()') == 1
+          assert suffix.count('pub fn reverse_udp_fixture_datagram(') == 1
+          Path(os.environ['RUNNER_TEMP'], 'route64-vector-test.rs').write_text(suffix, encoding='utf-8')
+          PY
+          rustc +1.97.1 --edition=2021 --test --crate-name route64_vector_test "$RUNNER_TEMP/route64-vector-test.rs" -o "$RUNNER_TEMP/route64-vector-test"
+          "$RUNNER_TEMP/route64-vector-test" --exact reverse_udp_fixture_tests::route64_reverse_peer_exact_reply_and_rejection --nocapture | tee "$RUNNER_TEMP/route64-vector-result.txt"
+          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/route64-vector-result.txt"
+          echo 'Verified pure fixed reverse-UDP fixture only; not the macOS owner/Agent, packet mux, live provider or product acceptance.'
