@@ -1,0 +1,373 @@
+diff --git a/crates/usque-engine/src/route64_startup_selection.rs b/crates/usque-engine/src/route64_startup_selection.rs
+--- a/crates/usque-engine/src/route64_startup_selection.rs
++++ b/crates/usque-engine/src/route64_startup_selection.rs
+@@ -2,97 +2,56 @@
+ //! the selected account's existing inner WARP endpoint; neither is rewritten.
+ #![allow(dead_code, reason = "product startup remains release-gated")]
+ 
+-use std::net::{SocketAddr, SocketAddrV6};
+-use tokio_util::sync::CancellationToken;
+-use usque_core::{AppConfig, ConnectionSnapshot, EndpointSettings, EndpointSelection, IdentityProvider, IpPolicy, TransportPolicy};
+-use usque_core::chain_exit::WireGuardIpv6Front;
+-use uuid::Uuid;
+-
+-use crate::{ControlService, ControlServiceError};
+-
+-const NOT_READY: &str = "Route64 front runtime is not ready in this build";
+-
+-/// A validated, in-memory selection, not a saved account/credential record.
+-/// Import material is held only by WireGuardIpv6Front and is never serialized.
+-pub(crate) struct PreparedRoute64Selection {
+-    account: Uuid,
+-    provider: IdentityProvider,
+-    endpoint: EndpointSettings,
+-    front: WireGuardIpv6Front,
+-}
+-
+-fn invalid() -> ControlServiceError {
+-    ControlServiceError::InvalidRequest("Route64 selection no longer matches the exact account or endpoints".into())
+-}
+-
+-impl PreparedRoute64Selection {
+-    /// The initial staged path supports only an existing explicitly selected
+-    /// numeric IPv6 H3 endpoint, with no automatic, preset or subscription
+-    /// fallback. Dynamic selections need their own authorized snapshot.
+-    pub(crate) fn prepare(config: &AppConfig, account: Uuid, raw: &str,
+-        approved_outer_peer: SocketAddr, approved_inner_peer: SocketAddrV6) -> Result<Self, ControlServiceError> {
+-        let (provider, endpoint) = Self::current(config, account)?;
+-        let inner = SocketAddrV6::new(endpoint.ipv6, endpoint.port, 0, 0);
+-        if inner != approved_inner_peer || approved_outer_peer.port() == 0
+-            || approved_outer_peer.ip().is_unspecified() || approved_outer_peer.ip().is_loopback()
+-            || approved_outer_peer.ip().is_multicast() {
+-            return Err(invalid());
+-        }
+-        // Underlying parser errors are not forwarded; import text can contain
+-        // private keys. Never report raw config or input contents to the UI.
+-        let front = WireGuardIpv6Front::prepare(raw, inner).map_err(|_| invalid())?;
+-        if front.endpoints() != (approved_outer_peer, inner) {
+-            return Err(invalid());
+-        }
+-        Ok(Self { account, provider, endpoint, front })
+-    }
+-
+-    fn current(config: &AppConfig, account: Uuid) -> Result<(IdentityProvider, EndpointSettings), ControlServiceError> {
+-        if config.active_profile_id != Some(account)
+-            || config.initial_identity_operation.is_some()
+-            || config.pending_identity_replacements.contains_key(&account)
+-            || config.pending_identity_creations.contains(&account)
+-            || config.pending_identity_deletions.contains(&account)
+-            || config.pending_identity_local_deletions.contains(&account)
+-            || config.zero_trust_endpoint_needs_reauthentication(account) {
+-            return Err(invalid());
+-        }
+-        let profile = config.runtime_profile(account).ok_or_else(invalid)?;
+-        let provider = config.identity_bindings.get(&account).cloned().ok_or_else(invalid)?;
+-        if profile.transport != TransportPolicy::Http3 || profile.ip_policy != IpPolicy::Ipv6Only
+-            || profile.endpoint.selection != EndpointSelection::Custom
+-            || profile.endpoint.preset_region.is_some() || profile.endpoint.subscription_id.is_some()
+-            || profile.subscription_endpoint.is_some() {
+-            return Err(invalid());
+-        }
+-        // For this staged team path, only registration-owned endpoints are
+-        // recognized. An override or subscription is a distinct selection
+-        // and cannot inherit the registration's approval.
+-        if config.is_zero_trust_account(account) {
+-            let account = config.account(account).ok_or_else(invalid)?;
+-            let managed = account.managed_endpoint_ips.as_ref().ok_or_else(invalid)?;
+-            if !managed.matches_zero_trust_contract()
+-                || account.zero_trust_endpoint_override.is_some()
+-                || account.zero_trust_subscription_id.is_some()
+-                || managed.ipv4 != profile.endpoint.ipv4
+-                || managed.ipv6 != profile.endpoint.ipv6 {
+-                return Err(invalid());
+-            }
+-        }
+-        Ok((provider, profile.endpoint))
+-    }
+-
+-    fn revalidate(&self, config: &AppConfig, requested_account: Uuid,
+-        approved_outer_peer: SocketAddr, approved_inner_peer: SocketAddrV6) -> Result<(), ControlServiceError> {
+-        let (provider, endpoint) = Self::current(config, requested_account)?;
+-        if requested_account != self.account || provider != self.provider || endpoint != self.endpoint
+-            || self.front.endpoints() != (approved_outer_peer, approved_inner_peer)
+-            || approved_inner_peer != SocketAddrV6::new(endpoint.ipv6, endpoint.port, 0, 0) {
+-            return Err(invalid());
+-        }
+-        Ok(())
+-    }
+-}
++use std::net::{SocketAddr, SocketAddrV6};
++use tokio_util::sync::CancellationToken;
++use usque_core::{AppConfig, ConnectionSnapshot};
++#[cfg(test)]
++use usque_core::{EndpointSelection, IdentityProvider, IpPolicy, TransportPolicy};
++use usque_core::chain_exit::WireGuardIpv6Front;
++use usque_core::route64_selection::Route64SelectionSnapshot;
++use uuid::Uuid;
++
++use crate::{ControlService, ControlServiceError};
++
++const NOT_READY: &str = "Route64 front runtime is not ready in this build";
++
++/// A validated, in-memory selection, not a saved account/credential record.
++/// Import material is held only by WireGuardIpv6Front and is never serialized.
++pub(crate) struct PreparedRoute64Selection {
++    snapshot: Route64SelectionSnapshot,
++    front: WireGuardIpv6Front,
++}
++
++fn invalid() -> ControlServiceError {
++    ControlServiceError::InvalidRequest("Route64 selection no longer matches the exact account or profile".into())
++}
++
++impl PreparedRoute64Selection {
++    /// The initial staged path supports only an existing explicitly selected
++    /// numeric IPv6 H3 endpoint, with no automatic, preset or subscription
++    /// fallback. Dynamic selections need their own authorized snapshot.
++    pub(crate) fn prepare(config: &AppConfig, account: Uuid, raw: &str,
++        approved_outer_peer: SocketAddr, approved_inner_peer: SocketAddrV6) -> Result<Self, ControlServiceError> {
++        let snapshot = Route64SelectionSnapshot::capture(config, account, approved_outer_peer, approved_inner_peer)
++            .ok_or_else(invalid)?;
++        // Underlying parser errors are not forwarded; import text can contain
++        // private keys. Never report raw config or input contents to the UI.
++        let front = WireGuardIpv6Front::prepare(raw, approved_inner_peer).map_err(|_| invalid())?;
++        if front.endpoints() != (approved_outer_peer, approved_inner_peer) {
++            return Err(invalid());
++        }
++        Ok(Self { snapshot, front })
++    }
++
++    fn revalidate(&self, config: &AppConfig, requested_account: Uuid,
++        approved_outer_peer: SocketAddr, approved_inner_peer: SocketAddrV6) -> Result<(), ControlServiceError> {
++        if !self.snapshot.matches(config, requested_account, approved_outer_peer, approved_inner_peer)
++            || self.front.endpoints() != (approved_outer_peer, approved_inner_peer) {
++            return Err(invalid());
++        }
++        Ok(())
++    }
++}
+ 
+ impl ControlService {
+     /// A distinct staged startup entry. Never falls through to ordinary WARP
+@@ -253,7 +212,7 @@
+         };
+         if cancel.is_cancelled() { return Ok(None); }
+         selected.revalidate(&*self.config.read().await, id, outer, inner)?;
+-        if identity.provider() != &selected.provider { return Err(invalid()); }
++        if identity.provider() != selected.snapshot.provider() { return Err(invalid()); }
+         Ok(Some(usque_transport::MasqueTlsIdentity::from_warp_identity(&identity).map_err(ControlServiceError::Transport)?))
+     }
+ }
+@@ -299,6 +258,17 @@
+         assert!(matches!(result, Err(ControlServiceError::FeatureUnavailable(NOT_READY))));
+         assert!(matches!(service.connect_prepared_route64(&selected, id, "192.0.2.9:51821".parse().unwrap(), inner, cancel.clone()).await,
+             Err(ControlServiceError::InvalidRequest(_))));
++        // A mutation of the live effective profile invalidates the same prepared request
++        // at the existing ControlService gate, before anything acquires a descriptor.
++        {
++            let mut changed = service.config.write().await;
++            changed.network.kill_switch = !changed.network.kill_switch;
++        }
++        assert!(matches!(service.connect_prepared_route64(&selected, id, outer, inner, cancel.clone()).await,
++            Err(ControlServiceError::InvalidRequest(_))));
++        *service.config.write().await = config.clone();
++        assert!(matches!(service.connect_prepared_route64(&selected, id, outer, inner, cancel.clone()).await,
++            Err(ControlServiceError::FeatureUnavailable(NOT_READY))));
+         // Revalidation protects against stale UI selection and provider change.
+         let mut changed = config.clone();
+         changed.network.endpoint.sni = "other.invalid".into();
+diff --git a/crates/usque-core/src/lib.rs b/crates/usque-core/src/lib.rs
+--- a/crates/usque-core/src/lib.rs
++++ b/crates/usque-core/src/lib.rs
+@@ -16,5 +16,6 @@
+ pub mod recovery;
+ pub mod redaction;
+ pub mod registration;
++pub mod route64_selection;
+ pub mod scenarios;
+ pub mod state;
+diff --git a/crates/usque-core/src/route64_selection.rs b/crates/usque-core/src/route64_selection.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/usque-core/src/route64_selection.rs
+@@ -0,0 +1,180 @@
++//! Pure, non-authorizing selection snapshot for the staged Route64 front.
++//! It deliberately contains no key, vault, descriptor or networking API.
++use std::net::{SocketAddr, SocketAddrV6};
++use uuid::Uuid;
++use crate::{Account, AppConfig, EndpointSelection, IdentityProvider, IpPolicy, Profile, TransportPolicy};
++
++/// Frozen effective account and profile, including DNS, routing, MTU and
++/// frontend settings, not merely endpoint metadata. Not serializable or
++/// Debug: the snapshot is for equality checks only, not diagnostics.
++#[derive(PartialEq, Eq)]
++pub struct Route64SelectionSnapshot {
++    account: Account,
++    provider: IdentityProvider,
++    profile: Profile,
++    outer: SocketAddr,
++    inner: SocketAddrV6,
++}
++
++/// A local comparison token; constructing this value does not authorize a
++/// physical socket. The platform Agent must independently authenticate it.
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub struct Route64OperationFence {
++    session: Uuid,
++    configuration: u64,
++    network: u64,
++}
++impl Route64OperationFence {
++    pub fn new(session: Uuid, configuration: u64, network: u64) -> Option<Self> {
++        if session.is_nil() || configuration == 0 || network == 0 { return None; }
++        Some(Self { session, configuration, network })
++    }
++}
++
++/// Non-cloneable, immutable selection bound to one exact operation. This
++/// proves matching only; it cannot create a session, grant or lease.
++pub struct BoundRoute64Selection {
++    selection: Route64SelectionSnapshot,
++    fence: Route64OperationFence,
++}
++
++impl Route64SelectionSnapshot {
++    pub fn capture(config: &AppConfig, account: Uuid, outer: SocketAddr, inner: SocketAddrV6) -> Option<Self> {
++        if config.active_profile_id != Some(account)
++            || config.initial_identity_operation.is_some()
++            || config.pending_identity_replacements.contains_key(&account)
++            || config.pending_identity_creations.contains(&account)
++            || config.pending_identity_deletions.contains(&account)
++            || config.pending_identity_local_deletions.contains(&account)
++            || config.zero_trust_endpoint_needs_reauthentication(account) {
++            return None;
++        }
++        let profile = config.runtime_profile(account)?;
++        let provider = config.identity_bindings.get(&account)?.clone();
++        let account_metadata = config.account(account)?.clone();
++        if profile.transport != TransportPolicy::Http3 || profile.ip_policy != IpPolicy::Ipv6Only
++            || profile.endpoint.selection != EndpointSelection::Custom
++            || profile.endpoint.preset_region.is_some() || profile.endpoint.subscription_id.is_some()
++            || profile.subscription_endpoint.is_some()
++            || inner != SocketAddrV6::new(profile.endpoint.ipv6, profile.endpoint.port, 0, 0)
++            || outer.port() == 0 || outer.ip().is_unspecified() || outer.ip().is_loopback()
++            || outer.ip().is_multicast() {
++            return None;
++        }
++        if config.is_zero_trust_account(account) {
++            let managed = account_metadata.managed_endpoint_ips.as_ref()?;
++            if !managed.matches_zero_trust_contract()
++                || account_metadata.zero_trust_endpoint_override.is_some()
++                || account_metadata.zero_trust_subscription_id.is_some()
++                || managed.ipv4 != profile.endpoint.ipv4 || managed.ipv6 != profile.endpoint.ipv6 {
++                return None;
++            }
++        }
++        Some(Self { account: account_metadata, provider, profile, outer, inner })
++    }
++
++    pub fn matches(&self, config: &AppConfig, account: Uuid, outer: SocketAddr, inner: SocketAddrV6) -> bool {
++        Self::capture(config, account, outer, inner).is_some_and(|fresh| &fresh == self)
++    }
++
++    pub fn provider(&self) -> &IdentityProvider { &self.provider }
++
++    /// Consume the immutable snapshot only after exact revalidation, binding
++    /// all subsequent local phases to the same operation. No I/O occurs.
++    pub fn bind(self, config: &AppConfig, account: Uuid, outer: SocketAddr, inner: SocketAddrV6,
++        fence: Route64OperationFence) -> Option<BoundRoute64Selection> {
++        if !self.matches(config, account, outer, inner) { return None; }
++        Some(BoundRoute64Selection { selection: self, fence })
++    }
++}
++
++impl BoundRoute64Selection {
++    /// Any change to the session UUID, configuration/network generation, or
++    /// selected effective profile retires this snapshot for further use.
++    pub fn verified_profile(&self, config: &AppConfig, account: Uuid, outer: SocketAddr, inner: SocketAddrV6,
++        fence: Route64OperationFence) -> Option<&Profile> {
++        (self.fence == fence && self.selection.matches(config, account, outer, inner))
++            .then_some(&self.selection.profile)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::ManagedEndpointIps;
++
++    fn fixture() -> (AppConfig, Uuid, SocketAddr, SocketAddrV6) {
++        let mut cfg = AppConfig::default();
++        let id = cfg.active_profile_id.unwrap();
++        let inner = "[2606:4700:102::2]:443".parse::<SocketAddrV6>().unwrap();
++        cfg.identity_bindings.insert(id, IdentityProvider::zero_trust("fixture-team").unwrap());
++        cfg.account_mut(id).unwrap().managed_endpoint_ips = Some(ManagedEndpointIps {
++            ipv4: "162.159.197.2".parse().unwrap(), ipv6: *inner.ip(),
++        });
++        cfg.network.endpoint.selection = EndpointSelection::Custom;
++        cfg.network.endpoint.port = inner.port();
++        cfg.network.endpoint.sni = "fixture.invalid".into();
++        cfg.network.ip_policy = IpPolicy::Ipv6Only;
++        cfg.network.transport = TransportPolicy::Http3;
++        (cfg, id, "192.0.2.9:51820".parse().unwrap(), inner)
++    }
++
++    #[test]
++    fn route64_registered_profile_snapshot_rejects_mutated_effective_configuration() {
++        let (cfg, id, outer, inner) = fixture();
++        let selected = Route64SelectionSnapshot::capture(&cfg, id, outer, inner).unwrap();
++        assert!(selected.matches(&cfg, id, outer, inner));
++        // A caller may not substitute peers, account or endpoint scope.
++        assert!(!selected.matches(&cfg, Uuid::new_v4(), outer, inner));
++        assert!(!selected.matches(&cfg, id, "192.0.2.9:51821".parse().unwrap(), inner));
++        assert!(!selected.matches(&cfg, id, outer, SocketAddrV6::new(*inner.ip(), inner.port(), 1, 0)));
++        let changes: [fn(&mut AppConfig, Uuid); 13] = [
++            |c, _| c.active_profile_id = None,
++            |c, i| { c.pending_identity_creations.push(i); },
++            |c, i| { c.identity_bindings.insert(i, IdentityProvider::zero_trust("other-fixture-team").unwrap()); },
++            |c, i| c.account_mut(i).unwrap().managed_endpoint_ips.as_mut().unwrap().ipv4 = "162.159.197.3".parse().unwrap(),
++            |c, i| { let a = c.account_mut(i).unwrap(); a.zero_trust_endpoint_override = a.managed_endpoint_ips.clone(); },
++            |c, i| c.account_mut(i).unwrap().zero_trust_subscription_id = Some(Uuid::new_v4()),
++            |c, _| c.network.mtu ^= 1,
++            |c, _| c.network.frontends.tunnel = !c.network.frontends.tunnel,
++            |c, _| c.network.dns_servers.clear(),
++            |c, _| c.network.allow_lan = !c.network.allow_lan,
++            |c, _| c.network.kill_switch = !c.network.kill_switch,
++            |c, _| c.network.bypass_domains.push("fixture.invalid".into()),
++            |c, _| c.network.endpoint.sni = "other.invalid".into(),
++        ];
++        for (i, mutate) in changes.into_iter().enumerate() {
++            let mut changed = cfg.clone();
++            mutate(&mut changed, id);
++            assert!(!selected.matches(&changed, id, outer, inner), "mutation {i}");
++        }
++        assert!(selected.matches(&cfg, id, outer, inner), "rejections do not mutate original snapshot");
++    }
++
++    #[test]
++    fn route64_bound_profile_rejects_mixed_generations_before_handoff() {
++        let (cfg, id, outer, inner) = fixture();
++        let session = Uuid::new_v4();
++        assert!(Route64OperationFence::new(Uuid::nil(), 1, 1).is_none());
++        assert!(Route64OperationFence::new(session, 0, 1).is_none());
++        assert!(Route64OperationFence::new(session, 1, 0).is_none());
++        let fence = Route64OperationFence::new(session, 7, 11).unwrap();
++        let selected = Route64SelectionSnapshot::capture(&cfg, id, outer, inner).unwrap();
++        let bound = selected.bind(&cfg, id, outer, inner, fence).unwrap();
++        assert!(bound.verified_profile(&cfg, id, outer, inner, fence) == cfg.runtime_profile(id).as_ref());
++        for stale in [
++            Route64OperationFence::new(Uuid::new_v4(), 7, 11).unwrap(),
++            Route64OperationFence::new(session, 6, 11).unwrap(),
++            Route64OperationFence::new(session, 8, 11).unwrap(),
++            Route64OperationFence::new(session, 7, 10).unwrap(),
++            Route64OperationFence::new(session, 7, 12).unwrap(),
++        ] {
++            assert!(bound.verified_profile(&cfg, id, outer, inner, stale).is_none());
++        }
++        let mut changed = cfg.clone();
++        changed.network.disable_quic = !changed.network.disable_quic;
++        assert!(bound.verified_profile(&changed, id, outer, inner, fence).is_none());
++        let selected = Route64SelectionSnapshot::capture(&cfg, id, outer, inner).unwrap();
++        assert!(selected.bind(&changed, id, outer, inner, fence).is_none());
++    }
++}
