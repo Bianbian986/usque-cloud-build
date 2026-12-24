@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
       - name: Install pinned Rust toolchain
         run: rustup toolchain install 1.97.1 --profile minimal
-      - name: Apply 91 exact blobs and typecheck macOS ordinary and feature-gated test targets
+      - name: Apply 91 exact blobs, reconcile test constructor and typecheck macOS targets
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         shell: bash
