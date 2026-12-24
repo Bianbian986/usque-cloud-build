@@ -49,3 +49,8 @@ T 是全部 P0 确实通过的交付日，不是承诺日期。签名授权、Gi
 | UI/智能分流 | 已有独立 Flutter UI 测试、已授权本机系统代理成功经验 | 组合版实际用户入口、真实 Gemini 客户端使用、微信/钉钉流量和切换恢复验收 |
 
 发布判定：以上任何 P0 “尚不可宣称通过”仍未闭合时，保留 production gate，禁止把构建产物标记为可交付。零步骤取消仅记录调度现象，未获得 GitHub 调度/账单证据时不推断原因；仅在有新证据或新代码后安排一次合适的 Mac 验证，不进行批量盲重试。真实提供方测试须保持既有授权与安全边界，使用受控配置，不将真实账号、证件、原始私人日志或凭据写进仓库。
+
+## 2026-12-24 12:30 验收增量（非发布）
+- OpenVPN [51492861042](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51492861042)：Linux 普通 Engine 编译与加密 IPC 选择拒绝/操作代次防护，GitHub job 和全部步骤成功。对应 Mac26 [51493448738](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51493448738) 零步骤取消，未执行测试。
+- Route64 [51493343317](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51493343317)：Linux 精确前置补丁、不可变注册配置和操作代次、便携 WireGuard 编译及受控反向 datagram callback 的全部步骤成功。不等于 Mac TUN/实际提供商验证。
+- 因执行环境未启动，优先做可在 Linux 验证的不依赖系统网卡的所有权、取消、故障收尾回归；保留独立的 Apple Silicon 验收门槛，不因排队取消重复提交同一任务。真实外部连接、合格安装包、生产启用门槛均未通过。
