@@ -63,3 +63,7 @@ T 是全部 P0 确实通过的交付日，不是承诺日期。签名授权、Gi
 ## 2026-12-24 18:30 验收增量（非发布）
 - OpenVPN 使用已通过 Linux 的 malformed identity / concurrent operation fence / cancellation / exhaustion 回归，合入同一套原生认证 Mac 工作流；未改变 root Agent、实际 kernel utun、密码握手、共享 Stop、资源回收和原版命名空间断言。
 - Mac26 原任务在调度阶段取消；为完成单一必要验收，切换同一工作流到 Mac15 Apple Silicon，加入精确测试输出断言。[e16e37f2](https://github.com/Bianbian986/usque-cloud-build/commit/e16e37f2a4fa3d05b04ab0f9048f24fc0f6a82a1)，[51565496188](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51565496188) 已注册 queued，尚无新 Mac 成功证据；下一次核对该任务实际步骤与日志，再决定是否继续 Route64 gate。Mac26 验收仍保留，不把 Mac15 或 Linux 验证等同于 Mac26 或真实第三方服务。
+
+## 2026-12-24 20:30 验收增量（非发布）
+- Mac15 原生认证 [51565496188](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51565496188/job/159370978505) 零步骤取消，公开作业注释明确 hosted runner 未取得、内部服务器错误与 ARM64 capacity constraints；这是执行资源问题，不是编译或测试结论。不重复触发相同 Mac 作业。
+- 新增独立 [19项扩展补丁组合预检](https://github.com/Bianbian986/usque-cloud-build/commit/8ee0487acffa44f5294528c244a30daab05170ab)，保留原72项组合验证与产品门控；将最新 OpenVPN 私有凭据、启动/回收、Route64 注册/反向数据/代次补丁分别按明确依赖叠加，逐个验证 Git blob、git apply --check 与普通 Linux Engine/Agent 编译（能走到该步骤才执行）。[51585101082](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51585101082) 已排队，未宣称组合编译或 Mac 实测成功。
