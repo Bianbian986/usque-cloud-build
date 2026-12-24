@@ -2,7 +2,10 @@ name: Native edition - Route64 Linux exact patch and transport preflight
 on:
   push:
     branches: [dev/usque-native-edition]
-    paths: ['.github/workflows/usque-native-route64-linux-preflight.yml']
+    paths:
+      - '.github/workflows/usque-native-route64-linux-preflight.yml'
+      - 'patches/route64-immutable-profile-fence.patch'
+      - 'patches/macos-route64-owned-mux-fence-regression.patch'
 concurrency:
   group: native-route64-linux-preflight
   cancel-in-progress: false
