@@ -1,0 +1,375 @@
+diff --git a/crates/usque-engine/src/route64_startup_selection.rs b/crates/usque-engine/src/route64_startup_selection.rs
+--- a/crates/usque-engine/src/route64_startup_selection.rs
++++ b/crates/usque-engine/src/route64_startup_selection.rs
+@@ -95,7 +95,7 @@
+ pub(crate) async fn fixture_prepare_registered_front(
+     raw: &str, outer: SocketAddr, inner: SocketAddrV6,
+     identity: &usque_core::WarpIdentity,
+-) -> (WireGuardIpv6Front, usque_transport::MasqueTlsIdentity) {
++) -> (WireGuardIpv6Front, usque_transport::MasqueTlsIdentity, FixtureRoute64Approval) {
+     use crate::tests::{MemoryVault, test_identity};
+     use crate::{SecretVault, SecretRecord};
+     use std::sync::Arc;
+@@ -126,7 +126,11 @@
+     config.network.endpoint.port = inner.port();
+     config.network.endpoint.sni = "owned-path.test".into();
+     config.network.ip_policy = IpPolicy::Ipv6Only;
+-    config.network.transport = TransportPolicy::Http3;
++    config.network.transport = TransportPolicy::Http3;
++    // Use the immutable selected logical TUN profile when the owned mux fixture runs.
++    config.network.frontends = usque_core::FrontendSettings { tunnel: true, socks5: false, http: false };
++    config.network.mtu = 1280;
++    config.network.allow_lan = false;
+     store.save(&config).unwrap();
+     let vault = Arc::new(MemoryVault::default());
+     let service = ControlService::open_with_vault(store, vault.clone()).unwrap();
+@@ -191,8 +195,39 @@
+     eprintln!("registered team import pinned exact endpoints; stale, override and cancellation rejected; product gate unchanged");
+     // Consume rather than reparse the very same imported front in the
+     // separately authorized root fixture. No production caller can do this.
+-    (selected.front, tls)
+-}
++    let approved_config = service.config.read().await.clone();
++    selected.revalidate(&approved_config, id, outer, inner).unwrap();
++    let approval = FixtureRoute64Approval { config: approved_config, account: id, outer, inner, snapshot: selected.snapshot };
++    (selected.front, tls, approval)
++}
++
++// The disposable fixture transports the same verified selection to the actual
++// Agent fence after Status. No production caller, vault or mutable config
++// reference escapes this isolated test service.
++#[cfg(all(test, feature = "macos-test-tun"))]
++pub(crate) struct FixtureRoute64Approval {
++    config: AppConfig, account: Uuid, outer: SocketAddr, inner: SocketAddrV6,
++    snapshot: Route64SelectionSnapshot,
++}
++#[cfg(all(test, feature = "macos-test-tun"))]
++pub(crate) struct FixtureRoute64Operation {
++    config: AppConfig, account: Uuid, outer: SocketAddr, inner: SocketAddrV6,
++    bound: usque_core::route64_selection::BoundRoute64Selection,
++}
++#[cfg(all(test, feature = "macos-test-tun"))]
++impl FixtureRoute64Approval {
++    pub(crate) fn bind(self, fence: usque_core::route64_selection::Route64OperationFence) -> Option<FixtureRoute64Operation> {
++        let Self {config, account, outer, inner, snapshot} = self;
++        let bound = snapshot.bind(&config, account, outer, inner, fence)?;
++        Some(FixtureRoute64Operation {config, account, outer, inner, bound})
++    }
++}
++#[cfg(all(test, feature = "macos-test-tun"))]
++impl FixtureRoute64Operation {
++    pub(crate) fn profile(&self, fence: usque_core::route64_selection::Route64OperationFence) -> Option<&usque_core::Profile> {
++        self.bound.verified_profile(&self.config, self.account, self.outer, self.inner, fence)
++    }
++}
+ 
+ #[cfg(all(test, feature = "macos-test-tun"))]
+ impl ControlService {
+diff --git a/crates/usque-engine/src/macos_agent/request_tests.rs b/crates/usque-engine/src/macos_agent/request_tests.rs
+--- a/crates/usque-engine/src/macos_agent/request_tests.rs
++++ b/crates/usque-engine/src/macos_agent/request_tests.rs
+@@ -886,7 +886,11 @@
+     assert_eq!(metadata.mode() & 0o777, 0o660);
+     trusted_socket().expect("fixture socket and root-parent trust preflight");
+     use std::os::fd::{FromRawFd, OwnedFd};
+-    use usque_transport::{PhysicalSocketPurpose, SocketProtector, Route64FrontSession};
++    use usque_transport::{PhysicalSocketPurpose, SocketProtector, Route64FrontSession, Route64DataPlaneFixture};
++    use usque_core::route64_selection::Route64OperationFence;
++    let mode = std::env::var("USQUE_ROUTE64_PEER_MODE").unwrap_or_else(|_| "echo".to_owned());
++    assert!(matches!(mode.as_str(), "echo" | "reverse"));
++    let reverse = mode == "reverse";
+     let peer_fd: i32 = std::env::var("USQUE_ROUTE64_PEER_FD").unwrap().parse().unwrap();
+     // SAFETY: root fixture passes only the dedicated UDP descriptor through exec.
+     let peer = std::net::UdpSocket::from(unsafe { OwnedFd::from_raw_fd(peer_fd) });
+@@ -898,7 +902,7 @@
+     // root fixture sees its first Status and stages any physical authorization.
+     let (raw, registered_identity, server_identity, inner_local, inner_remote) =
+         usque_transport::route64_fixture::prepare(endpoint);
+-    let (profile, identity) = crate::route64_startup_selection::fixture_prepare_registered_front(
++    let (profile, identity, approval) = crate::route64_startup_selection::fixture_prepare_registered_front(
+         &raw, endpoint, inner_remote, &registered_identity).await;
+     drop(registered_identity);
+     drop(raw);
+@@ -913,9 +917,16 @@
+         configuration: 1,
+         network: network.generation,
+     };
+-    let protector = crate::macos_socket::MacSocketProtector::new(
+-        client.clone(), fence.clone(), &network, vec![], None,
+-    ).unwrap();
++    let operation = Route64OperationFence::new(uuid::Uuid::parse_str(&fence.session_id).unwrap(),
++        fence.configuration, fence.network).unwrap();
++    let stale = Route64OperationFence::new(uuid::Uuid::parse_str(&fence.session_id).unwrap(),
++        fence.configuration, fence.network.checked_add(1).unwrap()).unwrap();
++    let approved = approval.bind(operation).unwrap();
++    assert!(approved.profile(stale).is_none());
++    assert!(approved.profile(operation).is_some());
++    let protector = std::sync::Arc::new(crate::macos_socket::MacSocketProtector::new(
++        client.clone(), fence.clone(), &network, vec![], None,
++    ).unwrap());
+     let prepared = client.status().await.unwrap();
+     assert_eq!(prepared.fence.as_ref(), Some(&fence));
+     assert!(prepared.caller_owns_transaction);
+@@ -930,27 +941,98 @@
+     let generation = fence.network;
+     let stop = CancellationToken::new();
+     let halt_peer = CancellationToken::new();
+-    let actor = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+-        usque_transport::route64_fixture::controlled_peer(peer, inner_local,
+-            inner_remote, server_identity, halt_peer.clone())));
+-    let mut slot = crate::route64_front_slot::FrontSlot::default();
+-    let owner = Route64FrontSession::start(profile, socket, lease, generation,
+-        inner_local.port(), stop.clone()).await.unwrap();
+-    assert!(slot.publish(owner, generation).is_ok());
+-    assert!(slot.active(generation + 1).is_none());
+-    let owner = slot.active(generation).unwrap();
+-    timeout(Duration::from_secs(8), owner.attach_h3(generation, "owned-path.test", &identity,
+-        1280, usque_core::CongestionControlAlgorithm::default(), stop.clone())).await.unwrap().unwrap();
+-    let packet = usque_transport::route64_fixture::sample_packet();
+-    assert!(owner.send_packet(generation + 1, &packet).await.is_err());
+-    timeout(Duration::from_secs(3), owner.send_packet(generation, &packet)).await.unwrap().unwrap();
+-    let response = timeout(Duration::from_secs(3), owner.receive_packet(generation)).await.unwrap().unwrap();
+-    assert_eq!(response.as_ref(), packet.as_slice());
+-    assert!(slot.stop(generation + 1).await.is_err());
+-    timeout(Duration::from_secs(5), slot.stop(generation)).await.unwrap().unwrap();
+-    assert!(slot.is_empty());
+-    slot.stop(generation).await.unwrap();
++    let peer_cancel = halt_peer.clone();
++    let actor = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
++        if reverse {
++            usque_transport::route64_fixture::controlled_reverse_udp_peer(peer, inner_local,
++                inner_remote, server_identity, peer_cancel).await
++        } else {
++            (usque_transport::route64_fixture::controlled_peer(peer, inner_local,
++                inner_remote, server_identity, peer_cancel).await, 0)
++        }
++    }));
++    // The actor owns the local peer and nothing else. Bind the handoff to
++    // the real Agent fence again before attaching the existing H3 owner.
++    let selected_profile = approved.profile(operation).unwrap();
++    assert_eq!(selected_profile.endpoint.sni, "owned-path.test");
++    assert_eq!(selected_profile.endpoint.port, inner_remote.port());
++    assert_eq!(selected_profile.mtu, 1280);
++    let mut owner = Route64FrontSession::start(profile, socket, lease, generation,
++        inner_local.port(), stop.clone()).await.unwrap();
++    if reverse {
++        assert!(!selected_profile.chain_enabled());
++        assert!(selected_profile.frontends.tunnel && !selected_profile.frontends.socks5 && !selected_profile.frontends.http);
++        timeout(Duration::from_secs(8), owner.attach_h3(generation, &selected_profile.endpoint.sni, &identity,
++            usize::from(selected_profile.mtu), selected_profile.congestion_control, stop.clone())).await.unwrap().unwrap();
++        let scoped: std::sync::Arc<dyn SocketProtector> = protector.clone();
++        // Stale startup returns the still-owned carrier without starting a
++        // packet pump or consuming the authorized descriptor.
++        owner = match Route64DataPlaneFixture::start(owner, generation + 1, selected_profile, &identity, scoped.clone()).await {
++            Err((returned, error)) => {
++                assert!(matches!(error, usque_transport::TransportError::TunnelClosed));
++                assert_eq!(returned.generation(), generation);
++                returned
++            }
++            Ok(mut unexpected) => {
++                let _ = unexpected.shutdown(generation).await;
++                panic!("stale Route64 mux unexpectedly started");
++            }
++        };
++        let mut owned = match Route64DataPlaneFixture::start(owner, generation, selected_profile, &identity, scoped).await {
++            Ok(runtime) => runtime,
++            Err((mut returned, _)) => {
++                let _ = returned.stop().await;
++                panic!("exact Route64 mux failed to start");
++            }
++        };
++        assert!(owned.shutdown(generation + 1).await.is_err());
++        assert!(approved.profile(stale).is_none());
++        assert!(approved.profile(operation).is_some());
++        let mut io = owned.runtime.attach_tun().unwrap();
++        let request = usque_transport::route64_fixture::reverse_udp_request();
++        let expected = usque_transport::route64_fixture::reverse_udp_reply();
++        timeout(Duration::from_secs(3), io.send_packet(request)).await.unwrap().unwrap();
++        let reply = timeout(Duration::from_secs(3), io.receive_packet()).await.unwrap().unwrap();
++        assert_eq!(reply.as_ref(), expected);
++        assert_ne!(reply.as_ref(), request);
++        timeout(Duration::from_secs(1), async {
++            loop {
++                let stats = owned.runtime.statistics();
++                if stats.bytes_sent >= request.len() as u64 && stats.bytes_received >= expected.len() as u64 {
++                    break;
++                }
++                tokio::task::yield_now().await;
++            }
++        }).await.unwrap();
++        // A non-exact datagram must never receive an echo or arbitrary reply.
++        let invalid = usque_transport::route64_fixture::reverse_udp_reject_probe();
++        assert_ne!(invalid, request); // deliberately valid checksums, different bytes
++        timeout(Duration::from_secs(1), io.send_packet(invalid)).await.unwrap().unwrap();
++        assert!(timeout(Duration::from_secs(1), io.receive_packet()).await.is_err());
++        drop(io);
++        owned.runtime.detach_tun();
++        assert!(owned.shutdown(generation + 1).await.is_err());
++        timeout(Duration::from_secs(5), owned.shutdown(generation)).await.unwrap().unwrap();
++        owned.shutdown(generation).await.unwrap();
++        eprintln!("ordinary Engine accepted exact reverse UDP through owned logical Route64 packet mux");
++    } else {
++        let mut slot = crate::route64_front_slot::FrontSlot::default();
++        assert!(slot.publish(owner, generation).is_ok());
++        assert!(slot.active(generation + 1).is_none());
++        let owner = slot.active(generation).unwrap();
++        timeout(Duration::from_secs(8), owner.attach_h3(generation, "owned-path.test", &identity,
++            1280, usque_core::CongestionControlAlgorithm::default(), stop.clone())).await.unwrap().unwrap();
++        let packet = usque_transport::route64_fixture::sample_packet();
++        assert!(owner.send_packet(generation + 1, &packet).await.is_err());
++        timeout(Duration::from_secs(3), owner.send_packet(generation, &packet)).await.unwrap().unwrap();
++        let response = timeout(Duration::from_secs(3), owner.receive_packet(generation)).await.unwrap().unwrap();
++        assert_eq!(response.as_ref(), packet.as_slice());
++        assert!(slot.stop(generation + 1).await.is_err());
++        timeout(Duration::from_secs(5), slot.stop(generation)).await.unwrap().unwrap();
++        assert!(slot.is_empty());
++        slot.stop(generation).await.unwrap();
++    }
+     // Await the actual asynchronous root Agent ReleaseSocket acknowledgement.
+     timeout(Duration::from_secs(5), released).await.unwrap().unwrap().unwrap();
+     halt_peer.cancel();
+-    assert_eq!(timeout(Duration::from_secs(2), actor).await.unwrap().unwrap(), 1);
++    assert_eq!(timeout(Duration::from_secs(2), actor).await.unwrap().unwrap(), if reverse { (1, 1) } else { (1, 0) });
+diff --git a/crates/usque-agent/src/macos/server.rs b/crates/usque-agent/src/macos/server.rs
+--- a/crates/usque-agent/src/macos/server.rs
++++ b/crates/usque-agent/src/macos/server.rs
+@@ -1575,6 +1575,8 @@
+             std::env::var(name).ok().and_then(|s| s.parse().ok()).filter(|id| *id != 0)
+                 .ok_or_else(|| io::Error::other("missing ordinary user identity"))
+         };
++        let mode = std::env::var("USQUE_ROUTE64_PEER_MODE").unwrap_or_else(|_| "echo".to_owned());
++        check(matches!(mode.as_str(), "echo" | "reverse"), "unknown Route64 fixture mode")?;
+         let uid = ordinary_id("SUDO_UID")?;
+         let gid = ordinary_id("SUDO_GID")?;
+         let binary = std::env::var_os("USQUE_REAL_ENGINE_TEST_BINARY")
+@@ -1662,6 +1664,7 @@
+             .env("USQUE_REAL_ENGINE_UID", uid.to_string())
+             .env("USQUE_REAL_ENGINE_IP", local_ip.to_string())
+             .env("USQUE_REAL_ENGINE_SESSION", &fence.session_id)
++            .env("USQUE_ROUTE64_PEER_MODE", &mode)
+             .env("USQUE_ROUTE64_PEER_FD", peer_fd.to_string())
+             .spawn()?);
+         drop(controlled_peer);
+diff --git a/crates/usque-transport/src/route64_fixture.rs b/crates/usque-transport/src/route64_fixture.rs
+--- a/crates/usque-transport/src/route64_fixture.rs
++++ b/crates/usque-transport/src/route64_fixture.rs
+@@ -48,29 +48,29 @@
+ // This actor is reachable solely through the two connected local sockets.
+ // It independently decrypts outer WireGuard packets, reassembles inner
+ // IPv6 UDP, performs pinned QUIC CONNECT-IP, and returns authenticated IP.
+-pub async fn controlled_peer(
+-    socket: UdpSocket, local: SocketAddrV6, remote: SocketAddrV6,
+-    identity: MasqueTlsIdentity, stop: CancellationToken,
+-) -> usize {
+-    controlled_peer_mode(socket, local, remote, identity, stop, PeerReplyMode::Echo).await
+-}
+-
+-/// Fixed reverse-reply fixture only. A distinct mode retains the older
+-/// byte-echo test exactly and never interprets packet-supplied destinations.
+-pub async fn controlled_reverse_udp_peer(
+-    socket: UdpSocket, local: SocketAddrV6, remote: SocketAddrV6,
+-    identity: MasqueTlsIdentity, stop: CancellationToken,
+-) -> usize {
+-    controlled_peer_mode(socket, local, remote, identity, stop, PeerReplyMode::ReverseUdp).await
+-}
+-
+-#[derive(Clone, Copy)]
+-enum PeerReplyMode { Echo, ReverseUdp }
+-
+-async fn controlled_peer_mode(
+-    socket: UdpSocket, local: SocketAddrV6, remote: SocketAddrV6,
+-    identity: MasqueTlsIdentity, stop: CancellationToken, mode: PeerReplyMode,
+-) -> usize {
++pub async fn controlled_peer(
++    socket: UdpSocket, local: SocketAddrV6, remote: SocketAddrV6,
++    identity: MasqueTlsIdentity, stop: CancellationToken,
++) -> usize {
++    controlled_peer_mode(socket, local, remote, identity, stop, PeerReplyMode::Echo).await.0
++}
++
++/// Fixed reverse-reply fixture only. A distinct mode retains the older
++/// byte-echo test exactly and never interprets packet-supplied destinations.
++pub async fn controlled_reverse_udp_peer(
++    socket: UdpSocket, local: SocketAddrV6, remote: SocketAddrV6,
++    identity: MasqueTlsIdentity, stop: CancellationToken,
++) -> (usize, usize) {
++    controlled_peer_mode(socket, local, remote, identity, stop, PeerReplyMode::ReverseUdp).await
++}
++
++#[derive(Clone, Copy)]
++enum PeerReplyMode { Echo, ReverseUdp }
++
++async fn controlled_peer_mode(
++    socket: UdpSocket, local: SocketAddrV6, remote: SocketAddrV6,
++    identity: MasqueTlsIdentity, stop: CancellationToken, mode: PeerReplyMode,
++) -> (usize, usize) {
+     for (name, value) in [("USQUE_DISPOSABLE_MAC", "1"),
+         ("GITHUB_ACTIONS", "true"), ("RUNNER_ENVIRONMENT", "github-hosted")] {
+         assert_eq!(std::env::var(name).as_deref(), Ok(value));
+@@ -91,7 +91,8 @@
+     let mut http3 = None;
+     let mut received_initial = false;
+     let mut reassembler = Reassembler::default();
+-    let mut datagrams = 0usize;
++    let mut datagrams = 0usize;
++    let mut rejected_probes = 0usize;
+     let mut fragment_id = 1u32;
+     let mut wire = vec![0u8; MAX_PACKET];
+     let mut outer = vec![0u8; MAX_PACKET + 256];
+@@ -121,8 +122,9 @@
+                         match mode {
+                             PeerReplyMode::Echo => { server.dgram_send(datagram.as_ref()).unwrap(); }
+                             PeerReplyMode::ReverseUdp => {
+-                                let Some(reply) = reverse_udp_fixture_datagram(datagram.as_ref()) else {
+-                                    continue; // no echo or response for unrelated/malformed input
++                                let Some(reply) = reverse_udp_fixture_datagram(datagram.as_ref()) else {
++                                    if is_reverse_udp_reject_probe(datagram.as_ref()) { rejected_probes += 1; }
++                                    continue; // no echo or response for unrelated/malformed input
+                                 };
+                                 server.dgram_send(&reply).unwrap();
+                             }
+@@ -154,7 +156,7 @@
+         let timer = tokio::time::sleep(server.timeout().unwrap_or(Duration::from_secs(60)));
+         tokio::select! {
+             biased;
+-            _ = stop.cancelled() => return datagrams,
++            _ = stop.cancelled() => return (datagrams, rejected_probes),
+             n = socket.recv(&mut outer) => {
+                 let n = n.unwrap();
+                 let mut result = peer.decapsulate(None, &outer[..n], &mut plaintext);
+@@ -196,8 +198,19 @@
+     22,46,4,210,0,11,130,173,4,5,6,
+ ];
+ 
+-pub fn reverse_udp_request() -> &'static [u8] { &REVERSE_REQUEST }
+-pub fn reverse_udp_reply() -> &'static [u8] { &REVERSE_REPLY }
++// Different fixed payload with independently recomputed valid UDP checksum.
++// This is deliberately well-formed but outside the admitted reply vector.
++const REVERSE_REJECT_PROBE: [u8; 31] = [
++    69,0,0,31,0,0,0,0,64,17,34,169,172,16,0,2,172,16,0,3,
++    4,210,22,46,0,11,135,176,1,2,4,
++];
++
++pub fn reverse_udp_request() -> &'static [u8] { &REVERSE_REQUEST }
++pub fn reverse_udp_reply() -> &'static [u8] { &REVERSE_REPLY }
++pub fn reverse_udp_reject_probe() -> &'static [u8] { &REVERSE_REJECT_PROBE }
++fn is_reverse_udp_reject_probe(datagram: &[u8]) -> bool {
++    datagram.starts_with(&[0, 0]) && datagram.get(2..) == Some(reverse_udp_reject_probe())
++}
+ 
+ /// Only the first CONNECT-IP request's quarter-stream 0 and context 0
+ /// with precisely the authorized synthetic request may obtain a response.
+@@ -238,7 +251,12 @@
+     #[test]
+     fn route64_reverse_peer_exact_reply_and_rejection() {
+         assert_valid(reverse_udp_request());
+-        assert_valid(reverse_udp_reply());
++        assert_valid(reverse_udp_reply());
++        assert_valid(reverse_udp_reject_probe());
++        let mut rejected = vec![0, 0];
++        rejected.extend_from_slice(reverse_udp_reject_probe());
++        assert!(is_reverse_udp_reject_probe(&rejected));
++        assert!(reverse_udp_fixture_datagram(&rejected).is_none());
+         let mut request = vec![0, 0];
+         request.extend_from_slice(reverse_udp_request());
+         let reply = reverse_udp_fixture_datagram(&request).unwrap();
