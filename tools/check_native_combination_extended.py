@@ -181,8 +181,8 @@ def run(upstream, compile_candidate=False, compile_linux_portable=False, compile
             print("Combined ordinary Rust check passed; no runtime, installation, package or release acceptance.", flush=True)
         elif compile_mac_intel:
             # Different GitHub-hosted capacity pool: compile the actual macOS
-            # branches and fixtures only. Never run a binary, use sudo, install,
-            # or promote the Intel result to Apple Silicon acceptance.
+            # branches and fixtures, then allowlisted ordinary-user IPC tests.
+            # Never use sudo, install, or promote this to Apple Silicon acceptance.
             subprocess.run(["cargo", "+1.97.1", "check", "--locked",
                             "-p", "usque-engine", "-p", "usque-agent"], cwd=clone, check=True)
             print("Intel macOS ordinary Engine and Agent typecheck passed.", flush=True)
@@ -190,7 +190,30 @@ def run(upstream, compile_candidate=False, compile_linux_portable=False, compile
                             "-p", "usque-engine", "--features", "macos-test-tun,wireguard"], cwd=clone, check=True)
             subprocess.run(["cargo", "+1.97.1", "check", "--locked", "--tests",
                             "-p", "usque-agent", "--features", "macos-test-tun"], cwd=clone, check=True)
-            print("Intel macOS feature-gated test targets typechecked; no tests executed, no Apple Silicon/native runtime acceptance.", flush=True)
+            print("Intel macOS feature-gated test targets typechecked; no Apple Silicon/native runtime acceptance.", flush=True)
+            # Only disposable current-user Unix sockets and a transient
+            # accept error simulation. These are normal non-ignored upstream
+            # tests; no helper, external provider, TUN, or sudo is used.
+            ipc_tests = (
+                "event_socket_failure_rolls_back_only_the_new_control_socket",
+                "transient_accept_failures_skip_one_client_without_ending_the_service",
+                "owned_socket_round_trips_events_and_rejects_a_second_engine",
+                "stale_recovery_never_replaces_a_regular_file_or_live_listener",
+            )
+            for name in ipc_tests:
+                qualified = "macos_ipc::tests::" + name
+                print(f"RUN INTEL MACOS CURRENT-USER IPC {qualified}", flush=True)
+                result = subprocess.run(
+                    ["cargo", "+1.97.1", "test", "--locked", "-p", "usque-engine",
+                     "--lib", qualified, "--", "--exact", "--test-threads=1", "--nocapture"],
+                    cwd=clone, text=True, stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT, timeout=900,
+                )
+                print(result.stdout, end="", flush=True)
+                if (result.returncode != 0 or
+                        result.stdout.count("test result: ok. 1 passed; 0 failed;") != 1):
+                    raise RuntimeError(f"Intel current-user IPC regression did not prove exactly one pass: {qualified}")
+            print("Four Intel macOS ordinary current-user IPC regressions passed; no root Agent, TUN, ARM or provider acceptance.", flush=True)
         elif compile_linux_portable:
             subprocess.run(["cargo", "+1.97.1", "check", "--locked",
                             "-p", "usque-engine", "-p", "usque-agent"], cwd=clone, check=True)
@@ -236,6 +259,6 @@ if __name__ == "__main__":
     parser.add_argument("upstream", type=Path)
     parser.add_argument("--compile", action="store_true", help="hosted Mac CI ordinary Rust check only")
     parser.add_argument("--compile-linux-portable", action="store_true", help="hosted Linux CI ordinary Rust check and bounded synthetic regressions; no Mac acceptance")
-    parser.add_argument("--compile-mac-intel", action="store_true", help="hosted Intel macOS feature-gated compilation only; no execution or ARM acceptance")
+    parser.add_argument("--compile-mac-intel", action="store_true", help="hosted Intel macOS compilation and four current-user IPC tests; no ARM or TUN acceptance")
     args = parser.parse_args()
     run(args.upstream, compile_candidate=args.compile, compile_linux_portable=args.compile_linux_portable, compile_mac_intel=args.compile_mac_intel)
