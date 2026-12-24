@@ -1,0 +1,869 @@
+diff --git a/proto/usque/v1/control.proto b/proto/usque/v1/control.proto
+--- a/proto/usque/v1/control.proto
++++ b/proto/usque/v1/control.proto
+@@ -1438,8 +1438,19 @@
+   bool confirmed = 3;
+   bytes configuration_utf8 = 4;
+ }
+ 
++// A separate append-only fixture-only connection request. The ordinary
++// Engine owns the encrypted library; this command cannot carry raw secrets or
++// authorize an unregistered endpoint. Product engines still reject it.
++message StandaloneOpenVpnVaultRequest {
++  string fixture_id = 1;
++  string profile_id = 2;
++  string revision = 3;
++  string edit_revision = 4;
++  bool confirmed = 5;
++}
++
+ message ControlRequest {
+   string request_id = 1;
+   // 19 was PauseCaptivePortalRequest (removed).
+   reserved 19;
+@@ -1488,8 +1499,9 @@
+     ProtonVpnRequest proton_vpn = 52;
+     ScenarioRequest scenario = 53;
+     EndpointSubscriptionRequest endpoint_subscription = 54;
+     StandaloneOpenVpnPreviewRequest standalone_openvpn_preview = 55;
++    StandaloneOpenVpnVaultRequest standalone_openvpn_vault = 56;
+   }
+ }
+ 
+ message ProfileList {
+diff --git a/crates/usque-engine/src/standalone_openvpn_selection.rs b/crates/usque-engine/src/standalone_openvpn_selection.rs
+--- a/crates/usque-engine/src/standalone_openvpn_selection.rs
++++ b/crates/usque-engine/src/standalone_openvpn_selection.rs
+@@ -55,11 +55,207 @@
+     #[cfg(test)]
+     pub(crate) fn is_staged(&self) -> bool { self.prepared.is_some() }
+ }
+ 
+-#[cfg(test)]
+-mod tests {
+-    use super::*;
++/// A distinct encrypted registration binds the root fixture registration ID
++/// (not an encrypted record ID) to the exact ordinary library record and peer.
++/// Nothing from IPC may choose a new endpoint or supply configuration bytes.
++pub(crate) struct StandaloneVaultRegistration {
++    registration_id: Uuid,
++    profile_id: Uuid,
++    revision: Uuid,
++    edit_revision: Uuid,
++    peer: SocketAddr,
++    selection: usque_core::chain_exit::store::StandalonePasswordSelection,
++}
++impl StandaloneVaultRegistration {
++    pub(crate) fn new(
++        registration_id: Uuid,
++        summary: &usque_core::chain_exit::ChainProfileSummary,
++        peer: SocketAddr,
++    ) -> Result<Self, ControlServiceError> {
++        let selection = usque_core::chain_exit::store::StandalonePasswordSelection::new(
++            summary.selection(), summary.edit_revision, peer,
++        ).map_err(|_| ControlServiceError::InvalidRequest("encrypted standalone selection rejected".into()))?;
++        Ok(Self {
++            registration_id, profile_id: summary.id, revision: summary.revision,
++            edit_revision: summary.edit_revision, peer, selection,
++        })
++    }
++
++    pub(crate) fn authorize(&self, request: &usque_ipc::v1::StandaloneOpenVpnVaultRequest) -> Result<(), ControlServiceError> {
++        if !request.confirmed
++            || Uuid::parse_str(&request.fixture_id).ok() != Some(self.registration_id)
++            || Uuid::parse_str(&request.profile_id).ok() != Some(self.profile_id)
++            || Uuid::parse_str(&request.revision).ok() != Some(self.revision)
++            || Uuid::parse_str(&request.edit_revision).ok() != Some(self.edit_revision)
++        {
++            return Err(ControlServiceError::InvalidRequest("encrypted standalone registration mismatch or not confirmed".into()));
++        }
++        Ok(())
++    }
++
++    pub(crate) fn registration_id(&self) -> Uuid { self.registration_id }
++    pub(crate) fn peer(&self) -> SocketAddr { self.peer }
++
++    pub(crate) fn prepare(
++        &self, parent: std::path::PathBuf,
++        cipher: std::sync::Arc<dyn usque_core::chain_exit::store::ProfileCipher>,
++        fence: StandaloneStartupFence,
++    ) -> Result<StandaloneNativeSelection, ControlServiceError> {
++        // Preflight opens only the ordinary encrypted store. The resulting
++        // owner is metadata-only; no plaintext can cross Agent acquisition.
++        let store = usque_core::chain_exit::store::ChainProfileStore::new(&parent, cipher.as_ref());
++        let owner = self.selection.snapshot(&store, fence.generation, |operation| fence.is_current(operation))
++            .map_err(|_| ControlServiceError::InvalidRequest("encrypted standalone credential owner rejected".into()))?;
++        Ok(StandaloneNativeSelection::Vault(StandaloneVaultStartup {
++            parent, cipher, peer: self.peer, owner, fence,
++        }))
++    }
++}
++
++/// One private monotonically increasing startup operation identity; deliberately
++/// separate from the Agent physical-network generation/native dial generation.
++pub(crate) struct StandaloneStartupFence {
++    clock: std::sync::Arc<std::sync::atomic::AtomicU64>,
++    generation: u64,
++    cancel: tokio_util::sync::CancellationToken,
++}
++impl StandaloneStartupFence {
++    pub(crate) fn issue(
++        clock: std::sync::Arc<std::sync::atomic::AtomicU64>,
++        cancel: tokio_util::sync::CancellationToken,
++    ) -> Result<Self, ControlServiceError> {
++        use std::sync::atomic::Ordering;
++        if cancel.is_cancelled() {
++            return Err(ControlServiceError::InvalidRequest("standalone startup cancelled".into()));
++        }
++        let previous = clock.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_add(1))
++            .map_err(|_| ControlServiceError::InvalidRequest("standalone startup generation exhausted".into()))?;
++        Ok(Self { clock, generation: previous + 1, cancel })
++    }
++    fn is_current(&self, operation: u64) -> bool {
++        operation == self.generation
++            && self.clock.load(std::sync::atomic::Ordering::Acquire) == operation
++            && !self.cancel.is_cancelled()
++    }
++}
++
++pub(crate) struct StandaloneVaultStartup {
++    parent: std::path::PathBuf,
++    cipher: std::sync::Arc<dyn usque_core::chain_exit::store::ProfileCipher>,
++    peer: SocketAddr,
++    owner: usque_core::chain_exit::store::StandalonePasswordSnapshot,
++    fence: StandaloneStartupFence,
++}
++pub(crate) enum StandaloneNativeSelection {
++    Raw(StandaloneOpenVpnProfile),
++    Vault(StandaloneVaultStartup),
++}
++impl From<StandaloneOpenVpnProfile> for StandaloneNativeSelection {
++    fn from(profile: StandaloneOpenVpnProfile) -> Self { Self::Raw(profile) }
++}
++impl StandaloneNativeSelection {
++    pub(crate) fn peer(&self) -> SocketAddr {
++        match self {
++            Self::Raw(profile) => profile.peer(),
++            Self::Vault(startup) => startup.peer,
++        }
++    }
++    pub(crate) fn password_only(&self) -> bool { matches!(self, Self::Vault(_)) }
++    #[cfg(target_os = "macos")]
++    pub(crate) fn start(
++        self, io: &usque_transport::OpenVpnEndpointUdp, lease_generation: u64,
++    ) -> std::io::Result<usque_openvpn::Session> {
++        match self {
++            Self::Raw(profile) => io.start_imported_session(profile),
++            Self::Vault(startup) => {
++                let work = || {
++                    let store = usque_core::chain_exit::store::ChainProfileStore::new(
++                        &startup.parent, startup.cipher.as_ref(),
++                    );
++                    io.start_imported_vault_session(
++                        &store, startup.owner, startup.peer, lease_generation,
++                        startup.fence.generation, |operation| startup.fence.is_current(operation),
++                    )
++                };
++                // Never prompt from a background native worker.
++                #[cfg(target_os = "macos")]
++                let work = || usque_platform::macos_keychain::INTERACTIVE.sync_scope(false, work);
++                work()
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[cfg(any(target_os = "macos", target_os = "linux"))]
++    #[test]
++    fn standalone_vault_registration_owns_current_operation_and_exact_profile() {
++        use std::sync::{Arc, atomic::AtomicU64};
++        use usque_core::chain_exit::{ChainSource, ImportSecrets, store::{ChainProfileStore, ProfileCipher}};
++        use tokio_util::sync::CancellationToken;
++        let directory = tempfile::tempdir().unwrap();
++        let cipher: Arc<dyn ProfileCipher> = Arc::new(crate::desktop_chain::DesktopProfileCipher::new(
++            Arc::new(crate::tests::MemoryVault::default()),
++        ));
++        let store = ChainProfileStore::new(directory.path(), cipher.as_ref());
++        let mut imported = ImportSecrets::new(
++            String::from_utf8(VALID.to_vec()).unwrap(),
++        );
++        imported.username = "fixture-user".into();
++        imported.password = "fixture-password".into();
++        let summary = store.import(ChainSource::OpenvpnCustom, "Synthetic", imported).unwrap();
++        let fixture = Uuid::from_u128(42);
++        let peer: SocketAddr = "192.0.2.42:1194".parse().unwrap();
++        let registered = StandaloneVaultRegistration::new(fixture, &summary, peer).unwrap();
++        let mut command = usque_ipc::v1::StandaloneOpenVpnVaultRequest {
++            fixture_id: fixture.to_string(), profile_id: summary.id.to_string(),
++            revision: summary.revision.to_string(), edit_revision: summary.edit_revision.to_string(),
++            confirmed: true,
++        };
++        let encoded = usque_ipc::encode_frame(&usque_ipc::v1::ControlRequest {
++            request_id: "standalone-vault".into(),
++            payload: Some(usque_ipc::v1::control_request::Payload::StandaloneOpenvpnVault(command.clone())),
++        }).unwrap();
++        let decoded: usque_ipc::v1::ControlRequest = usque_ipc::decode_frame(encoded).unwrap();
++        let Some(usque_ipc::v1::control_request::Payload::StandaloneOpenvpnVault(decoded)) = decoded.payload else {
++            panic!("standalone vault append-only request not decoded");
++        };
++        assert!(registered.authorize(&decoded).is_ok());
++        command.profile_id = fixture.to_string();
++        assert!(registered.authorize(&command).is_err());
++        command.profile_id = summary.id.to_string();
++        command.confirmed = false;
++        assert!(registered.authorize(&command).is_err());
++        command.confirmed = true;
++        command.edit_revision = Uuid::from_u128(43).to_string();
++        assert!(registered.authorize(&command).is_err());
++
++        let clock = Arc::new(AtomicU64::new(0));
++        let cancel = CancellationToken::new();
++        let stale = StandaloneStartupFence::issue(clock.clone(), cancel.clone()).unwrap();
++        let current = StandaloneStartupFence::issue(clock.clone(), cancel.clone()).unwrap();
++        assert!(!stale.is_current(stale.generation));
++        assert!(registered.prepare(directory.path().to_owned(), cipher.clone(), stale).is_err());
++        let prepared = registered.prepare(directory.path().to_owned(), cipher.clone(), current).unwrap();
++        assert_eq!(prepared.peer(), peer);
++        assert!(prepared.password_only());
++        let StandaloneNativeSelection::Vault(owned) = prepared else { panic!("wrong selection kind"); };
++        cancel.cancel();
++        assert!(!owned.fence.is_current(owned.fence.generation));
++        assert!(StandaloneStartupFence::issue(clock.clone(), cancel).is_err());
++        let mut update = ImportSecrets::default();
++        update.username = "fixture-user".into();
++        update.password = "fixture-edited".into();
++        store.update_credentials(summary.id, summary.edit_revision, update).unwrap();
++        let next = StandaloneStartupFence::issue(clock, CancellationToken::new()).unwrap();
++        assert!(registered.prepare(directory.path().to_owned(), cipher, next).is_err());
++        eprintln!("immutable encrypted standalone IPC registration and worker-owned operation fence verified");
++    }
++
+     const VALID: &[u8] = b"client\ndev tun\nproto udp\nremote 192.0.2.42 1194\nauth-user-pass\n<ca>\nTEST\n</ca>\n";
+     #[test]
+     fn standalone_selection_consumes_only_confirmed_exact_profile() {
+         let id = Uuid::from_u128(1);
+diff --git a/crates/usque-engine/src/lib.rs b/crates/usque-engine/src/lib.rs
+--- a/crates/usque-engine/src/lib.rs
++++ b/crates/usque-engine/src/lib.rs
+@@ -104,9 +104,9 @@
+ mod disconnect_cleanup;
+ #[cfg(target_os = "macos")]
+ #[allow(dead_code)] // Runtime remains unexposed until production acceptance.
+ mod standalone_openvpn_owner;
+-#[cfg(target_os = "macos")]
++#[cfg(any(target_os = "macos", test))]
+ #[allow(dead_code)] // Constrained selector remains unexposed until release acceptance.
+ mod standalone_openvpn_selection;
+ 
+ #[cfg(target_os = "macos")]
+@@ -188,8 +188,12 @@
+     #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
+     standalone_fixture_phase: standalone_openvpn_owner::StandaloneHealth,
+     #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
+     standalone_preview_fixture: Mutex<Option<macos_agent::request_tests::StandalonePreviewFixture>>,
++    #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
++    standalone_vault_fixture: Mutex<Option<macos_agent::request_tests::StandaloneVaultFixture>>,
++    #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
++    standalone_startup_generation: Arc<AtomicU64>,
+     disconnect_cleanup: Mutex<Option<tokio::task::JoinHandle<Result<(), ControlServiceError>>>>,
+     disconnect_owners: Arc<Mutex<std::collections::VecDeque<disconnect_cleanup::ShutdownOwner>>>,
+     disconnect_cleanup_failed: std::sync::atomic::AtomicBool,
+     continuous_retirement: Mutex<Option<tokio::task::JoinHandle<()>>>,
+@@ -708,8 +712,12 @@
+                 #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
+                 standalone_fixture_phase: standalone_openvpn_owner::StandaloneHealth::default(),
+                 #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
+                 standalone_preview_fixture: Mutex::new(None),
++                #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
++                standalone_vault_fixture: Mutex::new(None),
++                #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
++                standalone_startup_generation: Arc::new(AtomicU64::new(0)),
+                 disconnect_cleanup: Mutex::new(None),
+                 disconnect_owners: Arc::default(),
+                 disconnect_cleanup_failed: std::sync::atomic::AtomicBool::new(false),
+                 continuous_retirement: Mutex::new(None),
+@@ -1201,8 +1209,14 @@
+         };
+         // Keep the large configuration/maintenance dispatch frame off the
+         // worker stack while polling a live connection or its cleanup.
+         match payload {
++            control_request::Payload::StandaloneOpenvpnVault(request) => {
++                #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
++                return Box::pin(self.standalone_vault_command(request)).await;
++                #[cfg(not(all(target_os = "macos", test, feature = "macos-test-tun")))]
++                { let _ = request; Err(ControlServiceError::FeatureUnavailable("standalone encrypted OpenVPN unavailable in this build")) }
++            }
+             control_request::Payload::StandaloneOpenvpnPreview(request) => {
+                 #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
+                 return Box::pin(self.standalone_preview_command(request)).await;
+                 #[cfg(not(all(target_os = "macos", test, feature = "macos-test-tun")))]
+@@ -1291,9 +1305,9 @@
+             Some(self.gate_connection_request().await)
+         } else { None };
+         let mutation = self.mutation_lock.clone().lock_owned().await;
+         if self.standalone_fixture_owner.lock().await.is_some() || self.data_plane.lock().await.is_some()
+-            || !self.disconnect_owners.lock().await.is_empty() {
++            || !self.disconnect_owners.lock().await.is_empty() || self.standalone_vault_fixture.lock().await.is_some() {
+             return Err(ControlServiceError::InvalidRequest("an existing owner must be disconnected first".into()));
+         }
+         if action == Action::VerifyLocalProxy {
+             let original = std::env::var("USQUE_REAL_ENGINE_PROFILE").ok().and_then(|id| Uuid::parse_str(&id).ok());
+@@ -1339,9 +1353,9 @@
+                 // Release the unconsumed import slot before the worker starts.
+                 slot.take();
+                 drop(slot);
+                 let snapshot = Box::pin(self.connect_selected_with_startup_lock(
+-                    id, cancel, false, Some(mutation), None, Some(prepared), Some(peer),
++                    id, cancel, false, Some(mutation), None, Some(prepared.into()), Some(peer),
+                 )).await?;
+                 return Ok(control_response::Payload::Status(Box::new(self.snapshot_with_quality_to_proto(&snapshot))));
+             }
+             Action::Unspecified | Action::VerifyLocalProxy => return Err(ControlServiceError::InvalidRequest("preview operation required".into())),
+@@ -1351,8 +1365,58 @@
+         let snapshot = self.status_snapshot().await;
+         Ok(control_response::Payload::Status(Box::new(self.snapshot_with_quality_to_proto(&snapshot))))
+     }
+ 
++    /// A distinct private fixture command: the root registration and the
++    /// ordinary encrypted-library identity must both match. No raw profile,
++    /// credential, endpoint, or arbitrary provider can come from this request.
++    #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
++    async fn standalone_vault_command(
++        &self, request: v1::StandaloneOpenVpnVaultRequest,
++    ) -> Result<control_response::Payload, ControlServiceError> {
++        use standalone_openvpn_selection::StandaloneStartupFence;
++        if std::env::var("USQUE_REAL_ENGINE_TEST").as_deref() != Ok("1")
++            || std::env::var("USQUE_REAL_ENGINE_VAULT").as_deref() != Ok("1")
++            || std::env::var("USQUE_DISPOSABLE_MAC").as_deref() != Ok("1")
++            || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
++            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
++        {
++            return Err(ControlServiceError::FeatureUnavailable("encrypted standalone requires a disposable registered fixture"));
++        }
++        let cancel = self.gate_connection_request().await;
++        let mutation = self.mutation_lock.clone().lock_owned().await;
++        if cancel.is_cancelled() || self.standalone_fixture_owner.lock().await.is_some()
++            || self.data_plane.lock().await.is_some() || !self.disconnect_owners.lock().await.is_empty()
++            || self.standalone_preview_fixture.lock().await.is_some()
++        {
++            return Err(ControlServiceError::InvalidRequest("standalone startup is cancelled or another owner is retained".into()));
++        }
++        let mut slot = self.standalone_vault_fixture.lock().await;
++        let registered = slot.as_mut().ok_or_else(|| ControlServiceError::InvalidRequest("encrypted standalone fixture not registered".into()))?;
++        registered.registration.authorize(&request)?;
++        let exact = registered.peer.as_ref().ok_or_else(|| ControlServiceError::InvalidRequest("encrypted standalone fixture consumed".into()))?
++            .local_addr().map_err(|_| ControlServiceError::InvalidRequest("encrypted standalone peer unavailable".into()))?;
++        if exact != registered.registration.peer() {
++            return Err(ControlServiceError::InvalidRequest("encrypted standalone peer mismatch".into()));
++        }
++        let id = registered.registration.registration_id();
++        let fence = StandaloneStartupFence::issue(self.standalone_startup_generation.clone(), cancel.clone())?;
++        let cipher = self.chain_cipher.clone().ok_or(ControlServiceError::FeatureUnavailable("chain credential storage is unavailable"))?;
++        let selected = usque_platform::macos_keychain::INTERACTIVE.sync_scope(false, || {
++            registered.registration.prepare(self.profile_dir.clone(), cipher, fence)
++        })?;
++        // Encrypted record was verified before any Agent mutation. Consume
++        // only this exact registered peer, then transfer private startup owner
++        // and mutation guard to the same one retained cleanup worker.
++        let peer = registered.peer.take().expect("validated registered peer");
++        slot.take();
++        drop(slot);
++        let snapshot = Box::pin(self.connect_selected_with_startup_lock(
++            id, cancel, false, Some(mutation), None, Some(selected), Some(peer),
++        )).await?;
++        Ok(control_response::Payload::Status(Box::new(self.snapshot_with_quality_to_proto(&snapshot))))
++    }
++
+     #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
+     async fn verify_controlled_proxy_transition(&self) -> Result<(), ControlServiceError> {
+         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await
+@@ -1406,8 +1470,9 @@
+         match payload {
+             control_request::Payload::Connect(_)
+             | control_request::Payload::Disconnect(_)
+             | control_request::Payload::StandaloneOpenvpnPreview(_)
++            | control_request::Payload::StandaloneOpenvpnVault(_)
+             | control_request::Payload::Retry(_) => unreachable!("handled in connection dispatch"),
+             control_request::Payload::Scenario(request) => Ok(control_response::Payload::Scenario(
+                 Box::pin(self.scenario_command(request)).await?,
+             )),
+@@ -2788,9 +2853,9 @@
+         startup_cancel: tokio_util::sync::CancellationToken,
+         restart_exhausted_recovery: bool,
+         startup_lock: Option<tokio::sync::OwnedMutexGuard<()>>,
+         #[cfg(target_os = "macos")] startup_wake: Option<&tokio::sync::Notify>,
+-        #[cfg(target_os = "macos")] standalone_profile: Option<usque_core::chain_exit::StandaloneOpenVpnProfile>,
++        #[cfg(target_os = "macos")] standalone_profile: Option<standalone_openvpn_selection::StandaloneNativeSelection>,
+         #[cfg(all(target_os = "macos", test, feature = "macos-test-tun"))]
+         standalone_fixture: Option<tokio::net::UdpSocket>,
+     ) -> Result<ConnectionSnapshot, ControlServiceError> {
+         if startup_cancel.is_cancelled() {
+@@ -2924,26 +2989,36 @@
+                     return Err(ControlServiceError::InvalidRequest("standalone health already owned".into()));
+                 }
+                 let attempt = standalone_openvpn_owner::StandaloneAttempt::default();
+                 let driver_attempt = attempt.clone();
++                // Acquire the exact owner slot before spawning (no await after
++                // spawn until registered). Moving the guard into the retained
++                // worker also protects native construction if the startup RPC
++                // future itself is cancelled while the worker is still alive.
++                let mut owner_slot = self.standalone_fixture_owner.lock().await;
++                if owner_slot.is_some() {
++                    return Err(ControlServiceError::InvalidRequest("standalone owner already registered".into()));
++                }
++                let mutation = startup_lock.expect("validated standalone mutation owner");
+                 let worker = tokio::task::spawn_blocking(move || {
+                     let _exit = phase.worker_exit_guard();
+                     let runtime = tokio::runtime::Builder::new_current_thread()
+                         .enable_all().build().expect("fixture local runtime");
+                     runtime.block_on(async move {
+                         let peer = tokio::net::UdpSocket::from_std(peer).unwrap();
+                         macos_agent::request_tests::run_controlled_standalone_fixture(
+-                            profile_id, prepared, peer, driver_cancel, ready, phase, driver_attempt,
++                            profile_id, prepared, peer, driver_cancel, ready, phase, driver_attempt, mutation,
+                         ).await
+                     })
+                 });
+                 // Register the only exact owner before awaiting readiness;
+                 // a cancelled startup waiter cannot drop or replace it.
+-                *self.standalone_fixture_owner.lock().await = Some(
++                *owner_slot = Some(
+                     macos_agent::request_tests::StandaloneFixtureOwner::with_attempt(
+                         profile_id, startup_cancel.clone(), worker, attempt,
+                     )
+                 );
++                drop(owner_slot);
+                 let ready = tokio::select! {
+                     biased;
+                     _ = startup_cancel.cancelled() => false,
+                     result = readiness => result.is_ok(),
+@@ -7513,17 +7588,43 @@
+ }
+ 
+ #[cfg(test)]
+ mod tests {
+-    #[cfg(target_os = "macos")]
+-    #[tokio::test]
+-    async fn standalone_selection_reaches_release_gate_without_warp_identity() {
+-        use usque_core::chain_exit::{ImportSecrets, StandaloneOpenVpnProfile};
++    #[cfg(not(all(target_os = "macos", feature = "macos-test-tun")))]
++    #[tokio::test]
++    async fn standalone_vault_ipc_release_gate_refuses_before_mutation() {
+         let directory = tempfile::tempdir().unwrap();
+         let service = ControlService::open_with_vault(
+             ConfigStore::new(directory.path().join("config.json")),
+             Arc::new(MemoryVault::default()),
+         ).unwrap();
++        let before = service.config_snapshot().await;
++        let reply = service.handle(v1::ControlRequest {
++            request_id: "encrypted-standalone-release-gate".into(),
++            payload: Some(control_request::Payload::StandaloneOpenvpnVault(v1::StandaloneOpenVpnVaultRequest {
++                fixture_id: Uuid::from_u128(1).to_string(),
++                profile_id: Uuid::from_u128(2).to_string(),
++                revision: Uuid::from_u128(3).to_string(),
++                edit_revision: Uuid::from_u128(4).to_string(),
++                confirmed: true,
++            })),
++        }).await;
++        assert!(reply.error.is_some());
++        assert!(service.data_plane.lock().await.is_none());
++        assert!(service.disconnect_owners.lock().await.is_empty());
++        assert_eq!(service.config_snapshot().await, before);
++        eprintln!("encrypted standalone IPC production release gate remained closed");
++    }
++
++    #[cfg(target_os = "macos")]
++    #[tokio::test]
++    async fn standalone_selection_reaches_release_gate_without_warp_identity() {
++        use usque_core::chain_exit::{ImportSecrets, StandaloneOpenVpnProfile};
++        let directory = tempfile::tempdir().unwrap();
++        let service = ControlService::open_with_vault(
++            ConfigStore::new(directory.path().join("config.json")),
++            Arc::new(MemoryVault::default()),
++        ).unwrap();
+         let id = Uuid::from_u128(42);
+         let imported = ImportSecrets::new(
+             "client\ndev tun\nproto udp\nremote 192.0.2.42 1194\nauth-user-pass\n<ca>\nTEST\n</ca>\n".to_string()
+         );
+@@ -7532,9 +7633,9 @@
+         let config = service.config_snapshot().await;
+         let generation = service.session_generation.load(Ordering::SeqCst);
+         let cancel = tokio_util::sync::CancellationToken::new();
+         let result = service.connect_selected_with_startup_lock(
+-            id, cancel.clone(), false, None, None, Some(profile()),
++            id, cancel.clone(), false, None, None, Some(profile().into()),
+             #[cfg(feature = "macos-test-tun")]
+             None,
+         ).await;
+         assert!(matches!(result, Err(ControlServiceError::FeatureUnavailable("standalone OpenVPN runtime is not ready in this build"))));
+@@ -7544,9 +7645,9 @@
+         assert_eq!(service.session_generation.load(Ordering::SeqCst), generation);
+         assert!(service.connect_with_startup_lock(id, cancel.clone(), false, None, None).await.is_err());
+         cancel.cancel();
+         assert!(service.connect_selected_with_startup_lock(
+-            id, cancel, false, None, None, Some(profile()),
++            id, cancel, false, None, None, Some(profile().into()),
+             #[cfg(feature = "macos-test-tun")]
+             None,
+         ).await.is_ok());
+         assert!(service.data_plane.lock().await.is_none());
+diff --git a/crates/usque-engine/src/macos_agent.rs b/crates/usque-engine/src/macos_agent.rs
+--- a/crates/usque-engine/src/macos_agent.rs
++++ b/crates/usque-engine/src/macos_agent.rs
+@@ -55,12 +55,20 @@
+     fence: p::MacosFence,
+     profile_id: Uuid,
+     profile: &usque_core::chain_exit::StandaloneOpenVpnProfile,
+ ) -> Operation {
+-    Operation::PrepareStandaloneOpenVpn(p::MacosStandaloneOpenVpnPrepare {
+-        fence: Some(fence),
+-        profile_id: profile_id.to_string(),
+-        udp_endpoint: profile.peer().to_string(),
++    standalone_openvpn_prepare_endpoint(fence, profile_id, profile.peer())
++}
++
++fn standalone_openvpn_prepare_endpoint(
++    fence: p::MacosFence, profile_id: Uuid, peer: std::net::SocketAddr,
++) -> Operation {
++    // Only a peer from an ordinary validated selection is supplied here.
++    // The root Agent independently checks registration and exact transaction.
++    Operation::PrepareStandaloneOpenVpn(p::MacosStandaloneOpenVpnPrepare {
++        fence: Some(fence),
++        profile_id: profile_id.to_string(),
++        udp_endpoint: peer.to_string(),
+     })
+ }
+ 
+ type StandaloneOwnedDial = (
+@@ -127,8 +135,23 @@
+     profile: &usque_core::chain_exit::StandaloneOpenVpnProfile,
+     cancel: &tokio_util::sync::CancellationToken,
+     attempt: &crate::standalone_openvpn_owner::StandaloneAttempt,
+ ) -> Result<StandaloneOwnedDial, StandaloneStartFailure> {
++    prepare_owned_standalone_dial_peer(client, before, fence, profile_id, profile.peer(), cancel, attempt).await
++}
++
++// An encrypted selection holds only an exact numeric peer across Agent Prepare;
++// no parsed configuration or secret needs to be retained for this operation.
++#[allow(dead_code)]
++async fn prepare_owned_standalone_dial_peer(
++    client: &MacAgentClient,
++    before: &p::MacosPlatformStatus,
++    fence: &p::MacosFence,
++    profile_id: Uuid,
++    peer: std::net::SocketAddr,
++    cancel: &tokio_util::sync::CancellationToken,
++    attempt: &crate::standalone_openvpn_owner::StandaloneAttempt,
++) -> Result<StandaloneOwnedDial, StandaloneStartFailure> {
+     if !clean(before) || !before.preflight_passed
+         || before.physical_network.as_ref().map(|network| network.generation) != Some(fence.network) {
+         return Err(StandaloneStartFailure::RejectedBeforeMutation);
+     }
+@@ -138,18 +161,18 @@
+         .map_err(|_| StandaloneStartFailure::RejectedBeforeMutation)?;
+     // Record exact ownership *before* sending Prepare. Do not lose it on
+     // cancellation, response error or later worker termination.
+     attempt.register(client.clone(), fence.clone()).await.map_err(|_| StandaloneStartFailure::CleanupUnconfirmed)?;
+-    let prepare = client.empty(standalone_openvpn_prepare_operation(fence.clone(), profile_id, profile)).await;
++    let prepare = client.empty(standalone_openvpn_prepare_endpoint(fence.clone(), profile_id, peer)).await;
+     let observed = client.status().await;
+     let valid = observed.as_ref().is_ok_and(|status| {
+         status.fence.as_ref() == Some(fence) && status.caller_owns_transaction
+             && status.phase == p::AgentPhase::Preparing as i32 && status.failure == 0 && !status.recovery_pending
+     });
+     if prepare.is_err() || cancel.is_cancelled() || !valid {
+         return Err(failed_owned_start(attempt, client, fence, observed, cancel.is_cancelled()).await);
+     }
+-    match protector.prepare_standalone_openvpn_owned(profile, fence.network).await {
++    match protector.prepare_standalone_openvpn_owned_peer(peer, fence.network).await {
+         Ok((io, released)) if !cancel.is_cancelled() => Ok((io, released)),
+         Ok((io, released)) => {
+             drop(io);
+             let release = tokio::time::timeout(Duration::from_secs(5), released).await;
+diff --git a/crates/usque-engine/src/macos_socket.rs b/crates/usque-engine/src/macos_socket.rs
+--- a/crates/usque-engine/src/macos_socket.rs
++++ b/crates/usque-engine/src/macos_socket.rs
+@@ -146,9 +146,17 @@
+         &self,
+         imported: &usque_core::chain_exit::StandaloneOpenVpnProfile,
+         generation: u64,
+     ) -> Result<(usque_transport::OpenVpnEndpointUdp, tokio::sync::oneshot::Receiver<io::Result<()>>), String> {
+-        let peer = imported.peer();
++        self.prepare_standalone_openvpn_owned_peer(imported.peer(), generation).await
++    }
++
++    /// Private bridge used only with a validated ordinary selection. The root
++    /// transaction and generation remain the independent authority for the
++    /// exact peer, and we still require the operation-local release receipt.
++    pub(super) async fn prepare_standalone_openvpn_owned_peer(
++        &self, peer: SocketAddr, generation: u64,
++    ) -> Result<(usque_transport::OpenVpnEndpointUdp, tokio::sync::oneshot::Receiver<io::Result<()>>), String> {
+         let (completion, receipt) = tokio::sync::oneshot::channel();
+         let (fd, lease, local) = self.open_with_purpose_receipt(
+             peer, 17, p::MacosSocketPurpose::OpenVpnEndpoint, generation, Some(completion),
+         ).await?;
+diff --git a/crates/usque-engine/src/macos_agent/request_tests.rs b/crates/usque-engine/src/macos_agent/request_tests.rs
+--- a/crates/usque-engine/src/macos_agent/request_tests.rs
++++ b/crates/usque-engine/src/macos_agent/request_tests.rs
+@@ -755,8 +755,17 @@
+     let raw = format!(
+         "client\ndev tun\nproto udp\nremote {} {}\ncipher AES-128-CBC\ndata-ciphers AES-128-CBC\nauth SHA1\ntls-version-min 1.2\nremote-cert-tls server\n<ca>\n{CA}</ca>\n<cert>\n{CERT}</cert>\n<key>\n{KEY}</key>\n",
+         endpoint.ip(), endpoint.port(),
+     );
++    let vault_mode = std::env::var("USQUE_REAL_ENGINE_VAULT").as_deref() == Ok("1");
++    if vault_mode { assert!(std::env::var_os("USQUE_APP_ENGINE_IPC_DIR").is_none()); }
++    let raw = if vault_mode {
++        const TLS: &str = include_str!("../../../usque-openvpn/tests/fixtures/tls-crypt.key");
++        format!(
++            "client\ndev tun\nproto udp\nremote {} {}\ncipher AES-128-CBC\ndata-ciphers AES-128-CBC\nauth SHA1\ntls-version-min 1.2\nremote-cert-tls server\nauth-user-pass\n<ca>\n{CA}</ca>\n<tls-crypt>\n{TLS}</tls-crypt>\n",
++            endpoint.ip(), endpoint.port(),
++        )
++    } else { raw };
+     let imported = ImportSecrets::new(raw);
+     let profile = || StandaloneOpenVpnProfile::prepare(&imported, endpoint).unwrap();
+     let profile_id = Uuid::parse_str(&std::env::var("USQUE_REAL_ENGINE_PROFILE").unwrap()).unwrap();
+     let directory = tempfile::tempdir().unwrap();
+@@ -787,24 +796,42 @@
+     let cancelled = CancellationToken::new();
+     cancelled.cancel();
+     let already_cancelled = service.connect_selected_with_startup_lock(
+         profile_id, cancelled, false, Some(service.mutation_lock.clone().lock_owned().await),
+-        None, Some(profile()), None,
++        None, Some(profile().into()), None,
+     ).await.unwrap();
+     assert_eq!(already_cancelled.phase, phase);
+     assert_eq!(observed(&service).await.standalone_openvpn_phase, 0);
+     let wrong_peer = tokio::net::UdpSocket::bind((local_ip, 0)).await.unwrap();
+     let wrong = service.connect_selected_with_startup_lock(
+         profile_id, CancellationToken::new(), false,
+-        Some(service.mutation_lock.clone().lock_owned().await), None, Some(profile()), Some(wrong_peer),
++        Some(service.mutation_lock.clone().lock_owned().await), None, Some(profile().into()), Some(wrong_peer),
+     ).await;
+     assert!(matches!(wrong, Err(crate::ControlServiceError::InvalidRequest(_))));
+     assert_eq!(observed(&service).await.standalone_openvpn_phase, 0);
+     // The scoped root fixture accepts exactly one audited ordinary Engine
+     // connection, only after actual framed import, confirmation and selection.
+-    *service.standalone_preview_fixture.lock().await = Some(StandalonePreviewFixture {
+-        profile_id, raw: imported.clone(), peer: Some(peer), selection: crate::standalone_openvpn_selection::StandaloneSelection::new(profile_id, endpoint),
+-    });
++    let vault_summary = if vault_mode {
++        use usque_core::chain_exit::{ChainSource, store::ChainProfileStore};
++        use crate::standalone_openvpn_selection::StandaloneVaultRegistration;
++        let cipher = service.chain_cipher.as_ref().unwrap().clone();
++        let store = ChainProfileStore::new(&service.profile_dir, cipher.as_ref());
++        let mut protected = imported.clone();
++        protected.username = "fixture-user".into();
++        protected.password = "fixture-password".into();
++        let summary = store.import(ChainSource::OpenvpnCustom, "Controlled encrypted standalone", protected).unwrap();
++        assert_ne!(profile_id, summary.id);
++        *service.standalone_vault_fixture.lock().await = Some(StandaloneVaultFixture {
++            registration: StandaloneVaultRegistration::new(profile_id, &summary, endpoint).unwrap(),
++            peer: Some(peer),
++        });
++        Some(summary)
++    } else {
++        *service.standalone_preview_fixture.lock().await = Some(StandalonePreviewFixture {
++            profile_id, raw: imported.clone(), peer: Some(peer), selection: crate::standalone_openvpn_selection::StandaloneSelection::new(profile_id, endpoint),
++        });
++        None
++    };
+     // A single-run integration uses the production authenticated Mac IPC
+     // listener and an independently running Flutter App test. No mock reply.
+     // The other (in-process) root fixture is unchanged when this variable is absent.
+     if let Some(path) = std::env::var_os("USQUE_APP_ENGINE_IPC_DIR") {
+@@ -908,26 +935,80 @@
+         let request = usque_ipc::decode_frame(usque_ipc::encode_frame(&request).unwrap()).unwrap();
+         let reply = service.handle(request).await;
+         usque_ipc::decode_frame(usque_ipc::encode_frame(&reply).unwrap()).unwrap()
+     }
+-    assert!(command(&service, Uuid::from_u128(0), Action::Import, false).await.error.is_some());
+-    assert!(command(&service, profile_id, Action::Connect, true).await.error.is_some());
+-    assert!(command(&service, profile_id, Action::Import, false).await.error.is_none());
+-    assert!(service.standalone_preview_fixture.lock().await.as_ref().unwrap().selection.is_staged());
+-    assert!(command(&service, profile_id, Action::Connect, false).await.error.is_some());
+-    assert!(command(&service, profile_id, Action::CancelImport, false).await.error.is_none());
+-    assert!(!service.standalone_preview_fixture.lock().await.as_ref().unwrap().selection.is_staged());
+-    assert!(command(&service, profile_id, Action::Connect, true).await.error.is_some());
+-    assert_eq!(observed(&service).await.standalone_openvpn_phase, 0);
+-    assert!(command(&service, profile_id, Action::Import, false).await.error.is_none());
+-    let result = command(&service, profile_id, Action::Connect, true).await;
++    let result = if let Some(summary) = vault_summary {
++        use usque_core::chain_exit::store::ChainProfileStore;
++        use crate::standalone_openvpn_selection::StandaloneVaultRegistration;
++        async fn encrypted_command(service: &crate::ControlService, request: v1::StandaloneOpenVpnVaultRequest) -> v1::ControlResponse {
++            let request = v1::ControlRequest {
++                request_id: "encrypted-standalone-command".into(),
++                payload: Some(control_request::Payload::StandaloneOpenvpnVault(request)),
++            };
++            let request = usque_ipc::decode_frame(usque_ipc::encode_frame(&request).unwrap()).unwrap();
++            let reply = service.handle(request).await;
++            usque_ipc::decode_frame(usque_ipc::encode_frame(&reply).unwrap()).unwrap()
++        }
++        let mut request = v1::StandaloneOpenVpnVaultRequest {
++            fixture_id: profile_id.to_string(),
++            profile_id: summary.id.to_string(),
++            revision: summary.revision.to_string(),
++            edit_revision: summary.edit_revision.to_string(),
++            confirmed: true,
++        };
++        request.confirmed = false;
++        assert!(encrypted_command(&service, request.clone()).await.error.is_some());
++        request.confirmed = true;
++        request.profile_id = profile_id.to_string();
++        assert!(encrypted_command(&service, request.clone()).await.error.is_some());
++        request.profile_id = summary.id.to_string();
++        request.revision = Uuid::from_u128(0).to_string();
++        assert!(encrypted_command(&service, request.clone()).await.error.is_some());
++        request.revision = summary.revision.to_string();
++        // A legitimate credential edit invalidates a previously registered
++        // exact edit revision before any privileged Agent traffic.
++        let cipher = service.chain_cipher.as_ref().unwrap().clone();
++        let store = ChainProfileStore::new(&service.profile_dir, cipher.as_ref());
++        let mut replacement = ImportSecrets::default();
++        replacement.username = "fixture-user".into();
++        replacement.password = "fixture-password".into();
++        let edited = store.update_credentials(summary.id, summary.edit_revision, replacement).unwrap();
++        assert!(encrypted_command(&service, request.clone()).await.error.is_some());
++        assert_eq!(observed(&service).await.standalone_openvpn_phase, 0);
++        assert!(service.standalone_fixture_owner.lock().await.is_none());
++        {
++            let mut slot = service.standalone_vault_fixture.lock().await;
++            let registered = slot.as_mut().unwrap();
++            registered.registration = StandaloneVaultRegistration::new(profile_id, &edited, endpoint).unwrap();
++        }
++        request.edit_revision = edited.edit_revision.to_string();
++        eprintln!("encrypted record ID and stale edit revision rejected before Agent Prepare");
++        encrypted_command(&service, request).await
++    } else {
++        assert!(command(&service, Uuid::from_u128(0), Action::Import, false).await.error.is_some());
++        assert!(command(&service, profile_id, Action::Connect, true).await.error.is_some());
++        assert!(command(&service, profile_id, Action::Import, false).await.error.is_none());
++        assert!(service.standalone_preview_fixture.lock().await.as_ref().unwrap().selection.is_staged());
++        assert!(command(&service, profile_id, Action::Connect, false).await.error.is_some());
++        assert!(command(&service, profile_id, Action::CancelImport, false).await.error.is_none());
++        assert!(!service.standalone_preview_fixture.lock().await.as_ref().unwrap().selection.is_staged());
++        assert!(command(&service, profile_id, Action::Connect, true).await.error.is_some());
++        assert_eq!(observed(&service).await.standalone_openvpn_phase, 0);
++        assert!(command(&service, profile_id, Action::Import, false).await.error.is_none());
++        command(&service, profile_id, Action::Connect, true).await
++    };
+     assert!(result.error.is_none());
+     let Some(control_response::Payload::Status(result)) = result.payload else { panic!("preview status absent") };
+     assert_eq!(result.standalone_openvpn_phase, StandaloneOpenVpnPhase::Connected as i32);
+     let cancel = service.gate_startup_cancel.lock().await.clone();
+     assert!(!cancel.is_cancelled());
+     assert!(service.standalone_preview_fixture.lock().await.is_none());
+-    eprintln!("framed standalone preview import, cancel, confirmation and explicit IPC Connect verified");
++    assert!(service.standalone_vault_fixture.lock().await.is_none());
++    if vault_mode {
++        eprintln!("framed encrypted standalone IPC connected via actual ordinary record owner");
++    } else {
++        eprintln!("framed standalone preview import, cancel, confirmation and explicit IPC Connect verified");
++    }
+     let status = observed(&service).await;
+     assert_eq!(status.standalone_openvpn_phase, StandaloneOpenVpnPhase::Connected as i32);
+     assert!(status.transport.is_empty());
+     assert_eq!(service.event_snapshot().await.standalone_openvpn_phase, status.standalone_openvpn_phase);
+@@ -935,9 +1016,9 @@
+     assert_eq!(service.standalone_fixture_owner.lock().await.as_ref().unwrap().profile_id, profile_id);
+     assert!(service.data_plane.lock().await.is_none());
+     let conflicting = service.connect_selected_with_startup_lock(
+         profile_id, CancellationToken::new(), false,
+-        Some(service.mutation_lock.clone().lock_owned().await), None, Some(profile()), None,
++        Some(service.mutation_lock.clone().lock_owned().await), None, Some(profile().into()), None,
+     ).await;
+     assert!(matches!(conflicting, Err(crate::ControlServiceError::AlreadyConnected(id)) if id == profile_id));
+     // Exercise the actual shared Stop and retained-owner cleanup queue, not a
+     // fixture-side direct teardown call after returning from startup.
+@@ -965,20 +1046,22 @@
+ 
+ #[cfg(feature = "macos-test-tun")]
+ pub(crate) async fn run_controlled_standalone_fixture(
+     profile_id: Uuid,
+-    profile: usque_core::chain_exit::StandaloneOpenVpnProfile,
++    profile: crate::standalone_openvpn_selection::StandaloneNativeSelection,
+     peer: tokio::net::UdpSocket,
+     startup_cancel: tokio_util::sync::CancellationToken,
+     ready: tokio::sync::oneshot::Sender<()>,
+     health: crate::standalone_openvpn_owner::StandaloneHealth,
+     attempt: crate::standalone_openvpn_owner::StandaloneAttempt,
++    startup_mutation: tokio::sync::OwnedMutexGuard<()>,
+ ) -> Result<(), String> {
+     use std::net::SocketAddr;
+     use usque_openvpn::{Event, interop_tests::UdpFixture};
+     use tokio::time::timeout;
+ 
+     let endpoint = profile.peer();
++    let password_only = profile.password_only();
+     assert_eq!(peer.local_addr().unwrap(), endpoint);
+     if startup_cancel.is_cancelled() { return Ok(()); }
+     // Use the actual Engine's socket checks and Darwin connection, not local_pair
+     // or a simulated descriptor reply.
+@@ -996,19 +1079,19 @@
+     };
+     let protector = crate::macos_socket::MacSocketProtector::new(
+         client.clone(), fence.clone(), &network, vec![], None,
+     ).unwrap();
+-    assert!(protector.prepare_standalone_openvpn_owned(&profile, fence.network - 1)
+-        .await.is_err());
+-    let (io, released) = match prepare_owned_standalone_dial(
+-        &client, &before, &fence, profile_id, &profile, &startup_cancel, &attempt,
++    assert!(protector.prepare_standalone_openvpn_owned_peer(endpoint, fence.network - 1)
++        .await.is_err());
++    let (io, released) = match prepare_owned_standalone_dial_peer(
++        &client, &before, &fence, profile_id, endpoint, &startup_cancel, &attempt,
+     ).await {
+         Ok(value) => value,
+         Err(StandaloneStartFailure::CancelledClean | StandaloneStartFailure::FailedClean) => return Ok(()),
+         Err(_) => return Err("standalone startup rejected or exact cleanup unconfirmed".into()),
+     };
+     eprintln!("exact standalone endpoint descriptor and operation-local release receipt acquired together");
+-    let mut session = match io.start_imported_session(profile) {
++    let mut session = match profile.start(&io, fence.network) {
+         Ok(session) => session,
+         Err(_) => {
+             drop(io);
+             let release = timeout(Duration::from_secs(5), released).await;
+@@ -1046,9 +1129,9 @@
+         }
+     };
+     let stop = startup_cancel.child_token();
+     let task = tokio::spawn(io.drive(session.input(), transport, generation, stop.clone()));
+-    let fixture = UdpFixture::new();
++    let fixture = if password_only { UdpFixture::password_only_tls_crypt() } else { UdpFixture::new() };
+     use std::os::fd::AsRawFd;
+     let mut expected = Vec::new();
+     let mut tun: Option<std::os::fd::OwnedFd> = None;
+     let mut app_socket: Option<tokio::net::UdpSocket> = None;
+@@ -1209,8 +1292,12 @@
+     let pump = crate::macos_tun_io::spawn_with(
+         packet_io, tun.take().expect("exact retained utun"), pump_cancel.clone(), failure,
+     ).await.expect("register retained OpenVPN packet bridge");
+     eprintln!("shared bounded Darwin TUN pump owns authenticated standalone OpenVPN generation");
++    // Retain ordinary mutation ownership through all authenticated readiness
++    // checks and release before the connected runtime starts accepting edits.
++    drop(startup_mutation);
++    if password_only { eprintln!("encrypted selected profile reached native worker, authenticated UDP and exact kernel utun"); }
+     let readiness_delivered = ready.send(()).is_ok();
+     // Keep this exact authenticated connection active after Connected, not
+     // merely its descriptor. Only the isolated ordinary App's known local
+     // IPv4 UDP service traffic is accepted by the synthetic server.
+@@ -1390,8 +1477,14 @@
+     pub(crate) selection: crate::standalone_openvpn_selection::StandaloneSelection,
+ }
+ 
+ #[cfg(feature = "macos-test-tun")]
++pub(crate) struct StandaloneVaultFixture {
++    pub(crate) registration: crate::standalone_openvpn_selection::StandaloneVaultRegistration,
++    pub(crate) peer: Option<tokio::net::UdpSocket>,
++}
++
++#[cfg(feature = "macos-test-tun")]
+ pub(crate) use crate::standalone_openvpn_owner::StandaloneOwner as StandaloneFixtureOwner;
+ 
+ #[cfg(feature = "macos-test-tun")]
+ #[tokio::test]
