@@ -71,6 +71,8 @@ jobs:
           apply_patch macos-route64-registered-startup-closure.patch
           apply_patch macos-route64-vault-startup-closure.patch
           apply_patch macos-route64-owned-data-plane-fixture.patch
+          apply_patch macos-route64-reverse-udp-fixture-vectors.patch
+          apply_patch macos-route64-reverse-peer-mode.patch
           git diff --check
           rustup toolchain install 1.97.1 --profile minimal
       - name: Compile fixture and ordinary transport without dialing
