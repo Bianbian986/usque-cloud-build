@@ -1,0 +1,375 @@
+diff --git a/crates/usque-core/src/chain_exit/store.rs b/crates/usque-core/src/chain_exit/store.rs
+--- a/crates/usque-core/src/chain_exit/store.rs
++++ b/crates/usque-core/src/chain_exit/store.rs
+@@ -68,33 +68,80 @@
+     secrets: ImportSecrets,
+ }
+ 
+-/// Non-cloneable, non-serializable credential owner. ImportSecrets zeroizes
+-/// on drop. Consumption repeats the peer and operation checks.
++/// A registration record for an ordinary standalone password startup. Only
++/// opaque encrypted-library identifiers, the exact selected peer, and the
++/// edit revision may persist across a privileged Prepare. No raw .ovpn or
++/// credentials are retained or accepted by this value.
++pub struct StandalonePasswordSelection {
++    settings: ChainExitSettings,
++    edit_revision: Uuid,
++    peer: SocketAddr,
++}
++impl StandalonePasswordSelection {
++    pub fn new(
++        settings: ChainExitSettings, edit_revision: Uuid, peer: SocketAddr,
++    ) -> Result<Self, ImportError> {
++        settings.validate()?;
++        if !settings.enabled || settings.source != ChainSource::OpenvpnCustom
++            || settings.profile_id.is_none() || settings.revision.is_none()
++        {
++            return Err(ImportError::new(0, "selection", "credential_binding_invalid"));
++        }
++        Ok(Self { settings, edit_revision, peer })
++    }
++
++    pub fn snapshot(
++        &self, store: &ChainProfileStore<'_>, operation: u64,
++        is_current: impl Fn(u64) -> bool,
++    ) -> Result<StandalonePasswordSnapshot, ImportError> {
++        store.standalone_password_snapshot(
++            &self.settings, self.edit_revision, self.peer, operation, is_current,
++        )
++    }
++}
++
++/// Single-use, non-cloneable, non-serializable operation owner. Preflight
++/// validates and drops all decrypted data. The ordinary worker must re-read
++/// the exact record while holding the library catalog lock at native startup.
+ pub struct StandalonePasswordSnapshot {
+     peer: SocketAddr,
+     generation: u64,
+     selection: ChainExitSettings,
+     edit_revision: Uuid,
+-    secrets: ImportSecrets,
+ }
+ impl StandalonePasswordSnapshot {
+-    /// Called under the ordinary service's mutation/startup lock immediately
+-    /// before native construction. Refresh the encrypted record so a credential
+-    /// edit or locked vault never starts with an earlier snapshot.
+-    pub fn consume_current(
++    /// Keep the cross-process library lock through synchronous native
++    /// construction, not just through the record read. The independently
++    /// supplied startup operation fence must still be current immediately
++    /// before the constructor. Do not await or mutate the library in start.
++    pub fn with_current_profile<T>(
+         self, store: &ChainProfileStore<'_>, peer: SocketAddr, generation: u64,
+         is_current: impl Fn(u64) -> bool,
+-    ) -> Result<ImportSecrets, ImportError> {
++        start: impl FnOnce(StandaloneOpenVpnProfile, ImportSecrets) -> T,
++    ) -> Result<T, ImportError> {
++        let denied = || ImportError::new(0, "selection", "credential_binding_invalid");
+         if self.peer != peer || self.generation != generation || !is_current(generation) {
+-            return Err(ImportError::new(0, "selection", "credential_binding_invalid"));
++            return Err(denied());
+         }
+-        let next = store.standalone_password_snapshot(
+-            &self.selection, self.edit_revision, peer, generation, is_current,
++        let _guard = store.lock()?;
++        let (profile, secrets) = store.load_standalone_password_locked(
++            &self.selection, self.edit_revision, peer,
+         )?;
+-        // The first snapshot is dropped/zeroized here; only the current record
+-        // is supplied to the native constructor.
+-        Ok(next.secrets)
++        if !is_current(generation) {
++            return Err(denied());
++        }
++        Ok(start(profile, secrets))
+     }
++
++    /// Preserve the ordinary core preflight API. Transport startup instead
++    /// uses with_current_profile to consume the prepared profile from the
++    /// same record under the catalog lock.
++    pub fn consume_current(
++        self, store: &ChainProfileStore<'_>, peer: SocketAddr, generation: u64,
++        is_current: impl Fn(u64) -> bool,
++    ) -> Result<ImportSecrets, ImportError> {
++        self.with_current_profile(store, peer, generation, is_current, |_, secrets| secrets)
++    }
+ }
+ 
+ pub struct ChainProfileStore<'a> {
+@@ -358,34 +405,47 @@
+         is_current: impl Fn(u64) -> bool,
+     ) -> Result<StandalonePasswordSnapshot, ImportError> {
+         let denied = || ImportError::new(0, "selection", "credential_binding_invalid");
+-        if !settings.enabled || settings.source != ChainSource::OpenvpnCustom
+-            || !is_current(generation)
+-        {
++        if !is_current(generation) {
+             return Err(denied());
+         }
+-        let (summary, parsed, secrets) = {
+-            let _guard = self.lock()?;
+-            self.load(settings)?
+-        };
++        let _guard = self.lock()?;
++        // Do not keep a decrypted snapshot during the asynchronous platform
++        // Prepare. Both parsed profile and secrets are zeroizing owners.
++        let (_prepared, _secrets) =
++            self.load_standalone_password_locked(settings, expected_edit_revision, peer)?;
++        if !is_current(generation) {
++            return Err(denied());
++        }
++        Ok(StandalonePasswordSnapshot {
++            peer, generation, selection: settings.clone(),
++            edit_revision: expected_edit_revision,
++        })
++    }
++
++    // Only called under the exclusive catalog lock. The native input and
++    // credentials must both derive from the same authenticated record.
++    fn load_standalone_password_locked(
++        &self, settings: &ChainExitSettings, expected_edit_revision: Uuid,
++        peer: SocketAddr,
++    ) -> Result<(StandaloneOpenVpnProfile, ImportSecrets), ImportError> {
++        let denied = || ImportError::new(0, "selection", "credential_binding_invalid");
++        if !settings.enabled || settings.source != ChainSource::OpenvpnCustom {
++            return Err(denied());
++        }
++        let (summary, parsed, secrets) = self.load(settings)?;
+         let ValidatedProfile::OpenVpn(profile) = parsed else {
+             return Err(denied());
+         };
+         if summary.edit_revision != expected_edit_revision
+-            || profile.protocol != ChainProtocol::OpenvpnUdp
+-            || !profile.candidates.iter().any(|candidate| candidate.endpoint.address() == Some(peer))
+-            || !profile.requires_auth
+-            || profile.requires_key_password
+-            || secrets.username.is_empty()
+-            || secrets.password.is_empty()
++            || !profile.requires_auth || profile.requires_key_password
++            || profile.client_certificate != ClientCertificateMode::Disabled
++            || secrets.username.is_empty() || secrets.password.is_empty()
+             || !secrets.private_key_password.is_empty()
+-            || !is_current(generation)
+         {
+             return Err(denied());
+         }
+-        Ok(StandalonePasswordSnapshot {
+-            peer, generation, selection: settings.clone(),
+-            edit_revision: expected_edit_revision, secrets,
+-        })
++        let prepared = StandaloneOpenVpnProfile::prepare(&secrets, peer)?;
++        Ok((prepared, secrets))
+     }
+ 
+     pub fn rename(
+diff --git a/crates/usque-core/src/chain_exit/tests.rs b/crates/usque-core/src/chain_exit/tests.rs
+--- a/crates/usque-core/src/chain_exit/tests.rs
++++ b/crates/usque-core/src/chain_exit/tests.rs
+@@ -503,6 +503,38 @@
+     assert!(stale.consume_current(&store, peer, 23, current).is_err());
+     let next = store.standalone_password_snapshot(&selected, updated.edit_revision, peer, 23, current).unwrap();
+     assert_eq!(next.consume_current(&store, peer, 23, current).unwrap().password, "new-synthetic-password");
++    // A cooperative mutation in a second store handle cannot replace the
++    // authenticated profile while the synchronous native constructor owns it.
++    let selection = store::StandalonePasswordSelection::new(selected, updated.edit_revision, peer).unwrap();
++    let candidate = selection.snapshot(&store, 23, current).unwrap();
++    std::thread::scope(|scope| {
++        let (start_tx, start_rx) = std::sync::mpsc::channel::<()>();
++        let (attempt_tx, attempt_rx) = std::sync::mpsc::channel::<()>();
++        let (done_tx, done_rx) = std::sync::mpsc::channel::<bool>();
++        let second = store::ChainProfileStore::new(directory.path(), &TestCipher);
++        let id = imported.id;
++        let revision = updated.edit_revision;
++        let writer = scope.spawn(move || {
++            start_rx.recv().unwrap();
++            attempt_tx.send(()).unwrap();
++            let mut replacement = ImportSecrets::default();
++            replacement.username = "fixture-user".into();
++            replacement.password = "test-replacement".into();
++            done_tx.send(second.update_credentials(id, revision, replacement).is_ok()).unwrap();
++        });
++        candidate.with_current_profile(&store, peer, 23, current, |profile, credentials| {
++            assert_eq!(profile.peer(), peer);
++            assert_eq!(credentials.password, "new-synthetic-password");
++            start_tx.send(()).unwrap();
++            attempt_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
++            assert_eq!(
++                done_rx.recv_timeout(std::time::Duration::from_millis(100)),
++                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
++            );
++        }).unwrap();
++        assert!(done_rx.recv_timeout(std::time::Duration::from_secs(3)).unwrap());
++        writer.join().unwrap();
++    });
+ }
+ 
+ #[test]
+diff --git a/crates/usque-transport/src/socket.rs b/crates/usque-transport/src/socket.rs
+--- a/crates/usque-transport/src/socket.rs
++++ b/crates/usque-transport/src/socket.rs
+@@ -321,6 +321,39 @@
+         usque_openvpn::Session::start(profile.content.as_str(), peer).map_err(std::io::Error::other)
+     }
+ 
++    /// Start password-only native OpenVPN from the ordinary encrypted
++    /// library. No arbitrary username/password or configuration is accepted
++    /// here. The network lease generation and the startup operation generation
++    /// are deliberately separate; both must match, and the current startup
++    /// fence is checked under the catalog mutation lock.
++    pub fn start_imported_vault_session(
++        &self,
++        store: &usque_core::chain_exit::store::ChainProfileStore<'_>,
++        owner: usque_core::chain_exit::store::StandalonePasswordSnapshot,
++        expected_peer: SocketAddr,
++        lease_generation: u64,
++        startup_generation: u64,
++        is_current: impl Fn(u64) -> bool,
++    ) -> std::io::Result<usque_openvpn::Session> {
++        if self._lease.generation() != Some(lease_generation)
++            || !connected_peer_matches(self.socket.peer_addr()?, expected_peer)
++            || !is_current(startup_generation)
++        {
++            return Err(std::io::ErrorKind::PermissionDenied.into());
++        }
++        owner.with_current_profile(
++            store, expected_peer, startup_generation, is_current,
++            |imported, secrets| {
++                let peer = imported.peer();
++                let profile = imported.into_profile();
++                usque_openvpn::Session::start_with_options(
++                    profile.content.as_str(), peer, secrets.username.as_str(),
++                    secrets.password.as_str(), "", true,
++                ).map_err(std::io::Error::other)
++            },
++        ).map_err(|_| std::io::Error::from(std::io::ErrorKind::PermissionDenied))?
++    }
++
+     /// Binds one native OpenVPN dial generation to the prepared endpoint.
+     /// Pass the transport-only output from Session::split_packet_outputs.
+     /// The caller still owns the Session, its readiness checks, and shutdown.
+@@ -533,37 +566,33 @@
+         drop(UdpSocket::bind(caller).await.unwrap());
+     }
+ 
+-    // Deliberately test-only. Never expose this argument through public IPC;
+-    // the future production owner must resolve an authorized vault record.
+-    struct FixtureSessionOptions {
+-        peer: SocketAddr,
+-        generation: u64,
+-        username: zeroize::Zeroizing<String>,
+-        password: zeroize::Zeroizing<String>,
+-    }
+-    fn start_fixture_password_session(
+-        io: &OpenVpnEndpointUdp,
+-        imported: usque_core::chain_exit::StandaloneOpenVpnProfile,
+-        options: FixtureSessionOptions,
+-    ) -> std::io::Result<usque_openvpn::Session> {
+-        let peer = imported.peer();
+-        if options.peer != peer
+-            || io._lease.generation() != Some(options.generation)
+-            || !connected_peer_matches(io.socket.peer_addr()?, peer)
++    // Test-only authenticated fixture cipher. Production uses the platform
++    // ProfileCipher; never choose this in an ordinary service.
++    struct FixtureCipher;
++    impl usque_core::chain_exit::store::ProfileCipher for FixtureCipher {
++        fn seal(&self, id: uuid::Uuid, value: &[u8])
++            -> Result<Vec<u8>, usque_core::chain_exit::ImportError>
+         {
+-            return Err(std::io::ErrorKind::PermissionDenied.into());
++            use sha2::{Digest, Sha256};
++            let mut output = id.as_bytes().to_vec();
++            output.extend_from_slice(&Sha256::digest(value));
++            output.extend(value.iter().map(|byte| byte ^ 0xa5));
++            Ok(output)
+         }
+-        let profile = imported.into_profile();
+-        if !profile.requires_auth || profile.requires_key_password
+-            || profile.client_certificate != usque_core::chain_exit::ClientCertificateMode::Disabled
+-            || options.username.is_empty() || options.password.is_empty()
++        fn open(&self, id: uuid::Uuid, value: &[u8])
++            -> Result<zeroize::Zeroizing<Vec<u8>>, usque_core::chain_exit::ImportError>
+         {
+-            return Err(std::io::ErrorKind::InvalidInput.into());
++            use sha2::{Digest, Sha256};
++            let denied = || usque_core::chain_exit::ImportError::new(0, "storage", "invalid_ciphertext");
++            if value.len() < 48 || &value[..16] != id.as_bytes() {
++                return Err(denied());
++            }
++            let plaintext = zeroize::Zeroizing::new(value[48..].iter().map(|b| b ^ 0xa5).collect::<Vec<_>>());
++            if Sha256::digest(&plaintext)[..] != value[16..48] {
++                return Err(denied());
++            }
++            Ok(plaintext)
+         }
+-        usque_openvpn::Session::start_with_options(
+-            profile.content.as_str(), peer, options.username.as_str(),
+-            options.password.as_str(), "", true,
+-        ).map_err(std::io::Error::other)
+     }
+ 
+     #[tokio::test]
+@@ -587,21 +616,52 @@
+                 "client\ndev tun\nproto udp\nremote {} {}\ncipher AES-128-CBC\ndata-ciphers AES-128-CBC\nauth SHA1\ntls-version-min 1.2\nremote-cert-tls server\nauth-user-pass\n<ca>\n{CA}</ca>\n<tls-crypt>\n{TLS}</tls-crypt>\n",
+                 endpoint.ip(), endpoint.port()
+             );
+-            let prepare = || usque_core::chain_exit::StandaloneOpenVpnProfile::prepare(
+-                &usque_core::chain_exit::ImportSecrets::new(profile.clone()), endpoint
++            use usque_core::chain_exit::{ChainSource, ImportSecrets};
++            use usque_core::chain_exit::store::{ChainProfileStore, StandalonePasswordSelection};
++            let directory = tempfile::tempdir().unwrap();
++            let store = ChainProfileStore::new(directory.path(), &FixtureCipher);
++            let password = if good { "fixture-password" } else { "wrong" };
++            let mut secrets = ImportSecrets::new(profile);
++            secrets.username = "fixture-user".into();
++            secrets.password = password.into();
++            let summary = store.import(ChainSource::OpenvpnCustom, "Controlled fixture", secrets).unwrap();
++            let settings = summary.selection();
++            let selected = StandalonePasswordSelection::new(settings.clone(), summary.edit_revision, endpoint).unwrap();
++            let current = |operation| operation == 71;
++            let prepare = || selected.snapshot(&store, 71, current).unwrap();
++            // Operation and network generation are independent fences.
++            for (lease_generation, startup_generation, active) in [(24, 71, true), (23, 70, true), (23, 71, false)] {
++                assert_eq!(
++                    io.start_imported_vault_session(
++                        &store, prepare(), endpoint, lease_generation, startup_generation,
++                        |g| active && current(g),
++                    ).err().unwrap().kind(), std::io::ErrorKind::PermissionDenied
++                );
++            }
++            let mut wrong = settings.clone();
++            wrong.profile_id = Some(uuid::Uuid::new_v4());
++            let wrong = StandalonePasswordSelection::new(wrong, summary.edit_revision, endpoint).unwrap();
++            assert!(wrong.snapshot(&store, 71, current).is_err());
++            let wrong_peer = StandalonePasswordSelection::new(
++                settings.clone(), summary.edit_revision,
++                SocketAddr::new("192.0.2.43".parse().unwrap(), endpoint.port()),
+             ).unwrap();
+-            let options = |generation| FixtureSessionOptions {
+-                peer: endpoint, generation,
+-                username: zeroize::Zeroizing::new("fixture-user".into()),
+-                password: zeroize::Zeroizing::new(
+-                    if good { "fixture-password" } else { "wrong" }.into()
+-                ),
+-            };
++            assert!(wrong_peer.snapshot(&store, 71, current).is_err());
++            let stale = prepare();
++            let mut update = ImportSecrets::default();
++            update.username = "fixture-user".into();
++            update.password = password.into();
++            let updated = store.update_credentials(summary.id, summary.edit_revision, update).unwrap();
++            assert!(selected.snapshot(&store, 71, current).is_err());
+             assert_eq!(
+-                start_fixture_password_session(&io, prepare(), options(24)).err().unwrap().kind(),
+-                std::io::ErrorKind::PermissionDenied
++                io.start_imported_vault_session(&store, stale, endpoint, 23, 71, current)
++                    .err().unwrap().kind(), std::io::ErrorKind::PermissionDenied
+             );
+-            let mut session = start_fixture_password_session(&io, prepare(), options(23)).unwrap();
++            let mut denied_bytes = [0u8; 128];
++            assert!(timeout(Duration::from_millis(100), server.recv_from(&mut denied_bytes)).await.is_err());
++            let selected = StandalonePasswordSelection::new(settings, updated.edit_revision, endpoint).unwrap();
++            let owner = selected.snapshot(&store, 71, current).unwrap();
++            let mut session = io.start_imported_vault_session(&store, owner, endpoint, 23, 71, current).unwrap();
+             let fixture = UdpFixture::password_only_tls_crypt();
+             let expected = UdpFixture::ip_packet(0);
+             let mut wire = vec![0; 65536];
