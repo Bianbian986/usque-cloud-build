@@ -96,8 +96,11 @@ remain required. Recoverable errors retain the existing root recovery path.
 
 The initial 44-patch run 51493139649 identified missing trailing context in
 a test-only request hunk; 158f5b58 corrected it. The exact corrected Linux
-run 51493343317/job 159134280506 has successfully applied all 44 patches.
-That is not a Mac compilation or logical mux execution. The manual owned-data
+run 51493343317/job 159134280506 completed SUCCESS for every step: all 44
+exact patches apply/check, two immutable registered profile/fence tests,
+portable WireGuard/default builds, and the exact pure reverse datagram test
+(including the valid-checksum nonmatching probe). That is not a Mac
+compilation or logical mux execution. The manual owned-data
 plane workflow now typechecks the Mac fixture, Engine tests and Agent tests
 only. It must remain deferred until the earlier registered identity/Agent Mac
 gate is green; no new Mac job requested in this stage. The eventual reverse
