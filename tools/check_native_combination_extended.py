@@ -65,8 +65,8 @@ def exact_suffix(patches):
     return ("\n".join(line[1:] for line in lines) + "\n").encode()
 
 
-def run(upstream, compile_candidate=False, compile_linux_portable=False, compile_mac_intel=False):
-    if sum((compile_candidate, compile_linux_portable, compile_mac_intel)) > 1:
+def run(upstream, compile_candidate=False, compile_linux_portable=False, compile_mac_intel=False, verify_mac_arm=False):
+    if sum((compile_candidate, compile_linux_portable, compile_mac_intel, verify_mac_arm)) > 1:
         raise ValueError("choose exactly one compile platform")
     if compile_linux_portable and (os.getenv("GITHUB_ACTIONS") != "true" or
                                     os.getenv("RUNNER_ENVIRONMENT") != "github-hosted" or
@@ -82,6 +82,11 @@ def run(upstream, compile_candidate=False, compile_linux_portable=False, compile
                              platform.system() != "Darwin" or platform.machine() != "x86_64" or
                              os.getuid() == 0):
         raise ValueError("Intel compile check is restricted to an ordinary user on hosted x86_64 Mac")
+    if verify_mac_arm and (os.getenv("GITHUB_ACTIONS") != "true" or
+                           os.getenv("RUNNER_ENVIRONMENT") != "github-hosted" or
+                           platform.system() != "Darwin" or platform.machine() != "arm64" or
+                           os.getuid() == 0):
+        raise ValueError("ARM verification is restricted to ordinary user on hosted Apple Silicon Mac")
     patches, prepare = validate(ROOT, json.loads(MANIFEST.read_text()))
     extra_openvpn = [checked_file(ROOT, "patches/" + name, sha) for name, sha in OPENVPN_PENDING]
     extra_route64 = [checked_file(ROOT, "patches/" + name, sha) for name, sha in ROUTE64_PENDING]
@@ -179,18 +184,19 @@ def run(upstream, compile_candidate=False, compile_linux_portable=False, compile
             subprocess.run(["cargo", "+1.97.1", "check", "--locked",
                             "-p", "usque-engine", "-p", "usque-agent"], cwd=clone, check=True)
             print("Combined ordinary Rust check passed; no runtime, installation, package or release acceptance.", flush=True)
-        elif compile_mac_intel:
+        elif compile_mac_intel or verify_mac_arm:
+            architecture = "ARM64" if verify_mac_arm else "Intel"
             # Different GitHub-hosted capacity pool: compile the actual macOS
             # branches and fixtures, then allowlisted ordinary-user IPC tests.
             # Never use sudo, install, or promote this to Apple Silicon acceptance.
             subprocess.run(["cargo", "+1.97.1", "check", "--locked",
                             "-p", "usque-engine", "-p", "usque-agent"], cwd=clone, check=True)
-            print("Intel macOS ordinary Engine and Agent typecheck passed.", flush=True)
+            print(f"{architecture} macOS ordinary Engine and Agent typecheck passed.", flush=True)
             subprocess.run(["cargo", "+1.97.1", "check", "--locked", "--tests",
                             "-p", "usque-engine", "--features", "macos-test-tun,wireguard"], cwd=clone, check=True)
             subprocess.run(["cargo", "+1.97.1", "check", "--locked", "--tests",
                             "-p", "usque-agent", "--features", "macos-test-tun"], cwd=clone, check=True)
-            print("Intel macOS feature-gated test targets typechecked; no Apple Silicon/native runtime acceptance.", flush=True)
+            print(f"{architecture} macOS feature-gated test targets typechecked; no root Agent/TUN runtime acceptance.", flush=True)
             # Only disposable current-user Unix sockets and a transient
             # accept error simulation. These are normal non-ignored upstream
             # tests; no helper, external provider, TUN, or sudo is used.
@@ -202,7 +208,7 @@ def run(upstream, compile_candidate=False, compile_linux_portable=False, compile
             )
             for name in ipc_tests:
                 qualified = "macos_ipc::tests::" + name
-                print(f"RUN INTEL MACOS CURRENT-USER IPC {qualified}", flush=True)
+                print(f"RUN {architecture} MACOS CURRENT-USER IPC {qualified}", flush=True)
                 result = subprocess.run(
                     ["cargo", "+1.97.1", "test", "--locked", "-p", "usque-engine",
                      "--lib", qualified, "--", "--exact", "--test-threads=1", "--nocapture"],
@@ -212,8 +218,8 @@ def run(upstream, compile_candidate=False, compile_linux_portable=False, compile
                 print(result.stdout, end="", flush=True)
                 if (result.returncode != 0 or
                         result.stdout.count("test result: ok. 1 passed; 0 failed;") != 1):
-                    raise RuntimeError(f"Intel current-user IPC regression did not prove exactly one pass: {qualified}")
-            print("Four Intel macOS ordinary current-user IPC regressions passed; no root Agent, TUN, ARM or provider acceptance.", flush=True)
+                    raise RuntimeError(f"{architecture} current-user IPC regression did not prove exactly one pass: {qualified}")
+            print(f"Four {architecture} macOS ordinary current-user IPC regressions passed; no root Agent, TUN or provider acceptance.", flush=True)
         elif compile_linux_portable:
             subprocess.run(["cargo", "+1.97.1", "check", "--locked",
                             "-p", "usque-engine", "-p", "usque-agent"], cwd=clone, check=True)
@@ -260,5 +266,6 @@ if __name__ == "__main__":
     parser.add_argument("--compile", action="store_true", help="hosted Mac CI ordinary Rust check only")
     parser.add_argument("--compile-linux-portable", action="store_true", help="hosted Linux CI ordinary Rust check and bounded synthetic regressions; no Mac acceptance")
     parser.add_argument("--compile-mac-intel", action="store_true", help="hosted Intel macOS compilation and four current-user IPC tests; no ARM or TUN acceptance")
+    parser.add_argument("--verify-mac-arm", action="store_true", help="hosted Apple Silicon compilation and four current-user IPC tests; no root or TUN acceptance")
     args = parser.parse_args()
-    run(args.upstream, compile_candidate=args.compile, compile_linux_portable=args.compile_linux_portable, compile_mac_intel=args.compile_mac_intel)
+    run(args.upstream, compile_candidate=args.compile, compile_linux_portable=args.compile_linux_portable, compile_mac_intel=args.compile_mac_intel, verify_mac_arm=args.verify_mac_arm)
