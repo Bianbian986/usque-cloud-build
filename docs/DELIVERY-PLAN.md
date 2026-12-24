@@ -36,3 +36,16 @@ T 是全部 P0 确实通过的交付日，不是承诺日期。签名授权、Gi
 - Mac 首页与兼容设置 [51109777632](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51109777632) 15 项真实 Flutter widget 测试通过，包括双语言 760/1120 宽度、诊断/恢复、Gemini 代理设置。组合包仍待成功构建、安装和全流程验收。
 
 - IPv6 可复用连接管理模块 [51136345592](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51136345592) Mac26 受控连接及重复关闭/重开通过，仍保留产品启用门槛。
+
+
+## 2026-12-24 08:30 阶段验收证据（非发布）
+
+| Gate | 已有确切证据 | 尚不可宣称通过 |
+|---|---|---|
+| OpenVPN 导入、连接、断开 | [Mac26 双配置重连](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51271663202)，[App/Engine/Agent 取消与恢复](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51360901467) | 真实第三方 UDP 配置、生产入口与凭据接入、安装后的对外收发 |
+| OpenVPN 账号密码的私有所有权 | [Linux 正负认证](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51432240187)，[加密记录 revision 重新验证](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51454983092) 通过；单项测试实际通过 | 现有 App/ControlService 把已编辑记录精确交给同一 native dial 操作，实际 Mac 测试；不允许使用旧快照、泄漏凭据或用测试配置解锁正式连接 |
+| Route64 前置 | [Mac26 受控 Agent/Engine WG+H3](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51247588227)，[Linux 40补丁编译](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51432322877) | Mac 注册身份和组合所有权运行验证、真实前置服务与已授权 WARP 服务；不可用 Linux 或合成出口代替 |
+| 全量组合 | [72补丁实际应用](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51407943896)，[Linux 普通 Engine/Agent 编译](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51454653347) job/step success | Apple Silicon 实际编译、完整 app/dmg 验收、签名/公证及隔离安装；[Mac 组合队列](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51432291999) 零步骤取消，不能算验证失败或成功 |
+| UI/智能分流 | 已有独立 Flutter UI 测试、已授权本机系统代理成功经验 | 组合版实际用户入口、真实 Gemini 客户端使用、微信/钉钉流量和切换恢复验收 |
+
+发布判定：以上任何 P0 “尚不可宣称通过”仍未闭合时，保留 production gate，禁止把构建产物标记为可交付。零步骤取消仅记录调度现象，未获得 GitHub 调度/账单证据时不推断原因；仅在有新证据或新代码后安排一次合适的 Mac 验证，不进行批量盲重试。真实提供方测试须保持既有授权与安全边界，使用受控配置，不将真实账号、证件、原始私人日志或凭据写进仓库。
