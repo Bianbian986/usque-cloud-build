@@ -1,0 +1,43 @@
+diff --git a/crates/usque-engine/src/lib.rs b/crates/usque-engine/src/lib.rs
+--- a/crates/usque-engine/src/lib.rs
++++ b/crates/usque-engine/src/lib.rs
+@@ -2983,23 +2983,24 @@
+                     "controlled standalone socket conversion failed".into(),
+                 ))?;
+                 let driver_cancel = startup_cancel.clone();
+                 let (ready, readiness) = tokio::sync::oneshot::channel();
+-                let phase = self.standalone_fixture_phase.clone();
+-                if !phase.begin() {
+-                    return Err(ControlServiceError::InvalidRequest("standalone health already owned".into()));
+-                }
+-                let attempt = standalone_openvpn_owner::StandaloneAttempt::default();
+-                let driver_attempt = attempt.clone();
+-                // Acquire the exact owner slot before spawning (no await after
+-                // spawn until registered). Moving the guard into the retained
+-                // worker also protects native construction if the startup RPC
+-                // future itself is cancelled while the worker is still alive.
+-                let mut owner_slot = self.standalone_fixture_owner.lock().await;
+-                if owner_slot.is_some() {
+-                    return Err(ControlServiceError::InvalidRequest("standalone owner already registered".into()));
+-                }
+-                let mutation = startup_lock.expect("validated standalone mutation owner");
++                // Acquire the exact owner slot before publishing Starting.
++                // There is no await between health transition, spawning and
++                // retaining the worker: a dropped RPC cannot orphan either.
++                let mut owner_slot = self.standalone_fixture_owner.lock().await;
++                if owner_slot.is_some() {
++                    return Err(ControlServiceError::InvalidRequest("standalone owner already registered".into()));
++                }
++                let mutation = startup_lock.expect("validated standalone mutation owner");
++                let phase = self.standalone_fixture_phase.clone();
++                if !phase.begin() {
++                    return Err(ControlServiceError::InvalidRequest("standalone health already owned".into()));
++                }
++                let attempt = standalone_openvpn_owner::StandaloneAttempt::default();
++                let driver_attempt = attempt.clone();
++                // Move the guard to the retained worker through actual
++                // native construction, authentication and readiness.
+                 let worker = tokio::task::spawn_blocking(move || {
+                     let _exit = phase.worker_exit_guard();
+                     let runtime = tokio::runtime::Builder::new_current_thread()
+                         .enable_all().build().expect("fixture local runtime");
