@@ -67,3 +67,41 @@ fixture:
   No production guard, authorization, routing, external provider or release
   status was changed. The subsequent separate root-owned actual packet mux
   and then ordinary kernel UDP socket regression are still required.
+
+### Immutable selected profile and actual hosted fence handoff (staged)
+
+Linux 51492404110/job 159131175696 passed all 43 exact patches, two core
+selection/fence equality regressions, ordinary portable WireGuard/default
+compilation, and the strict reverse callback test. The selection now freezes
+both the registered account metadata and complete effective Profile rather
+than only provider and endpoint. Pending identity operations, unapproved
+registration overrides/subscriptions, stale account/peer/scope, and changes to
+DNS, frontend selection, MTU, bypass settings and other effective fields are
+rejected. Scope/session/configuration/network equality is a local comparison
+only, not authorization or automatic revocation; the existing real Agent
+handshake/authorization independently controls the descriptor and cleanup.
+
+The 44th patch stages an opt-in `reverse` mode for the same explicitly
+hosted-only root Agent fixture. Default `echo` remains separate, and both
+reuse a single exact Agent descriptor. The reverse mode binds the verified
+synthetic vault identity and TUN-only effective settings to the actual Agent
+session/configuration/network tuple, denies stale owner start/shutdown without
+releasing the correct owner, and checks the existing logical TunPacketIo mux
+for exact reverse IPv4/UDP bytes plus statistics. The alternate fixed probe
+has valid IPv4 and UDP checksums but is outside the admitted request vector;
+the peer must count that specific probe and not reply. The final expected
+peer counts are one admitted reply and one known rejected probe. The existing
+real ReleaseSocket acknowledgement, PF baseline, and disconnect receipts
+remain required. Recoverable errors retain the existing root recovery path.
+
+The initial 44-patch run 51493139649 identified missing trailing context in
+a test-only request hunk; 158f5b58 corrected it. The exact corrected Linux
+run 51493343317/job 159134280506 has successfully applied all 44 patches.
+That is not a Mac compilation or logical mux execution. The manual owned-data
+plane workflow now typechecks the Mac fixture, Engine tests and Agent tests
+only. It must remain deferred until the earlier registered identity/Agent Mac
+gate is green; no new Mac job requested in this stage. The eventual reverse
+mode needs a fresh isolated hosted root fixture run, separate from echo, then
+a separate ordinary kernel UDP socket result. Production connection and
+external provider remain gated; no user device, credential or external
+endpoint was used.
