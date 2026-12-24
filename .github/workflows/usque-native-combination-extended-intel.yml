@@ -1,4 +1,4 @@
-name: Native edition - extended combination Intel macOS compile only
+name: Native edition - extended Intel macOS compile and current-user IPC
 on:
   push:
     branches: [dev/usque-native-edition]
@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
       - name: Install pinned Rust toolchain
         run: rustup toolchain install 1.97.1 --profile minimal
-      - name: Apply 91 exact blobs, reconcile test constructor and typecheck macOS targets
+      - name: Typecheck exact candidate and run four ordinary current-user IPC regression tests
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         shell: bash
@@ -40,4 +40,4 @@ jobs:
           test "$(id -u)" != 0
           python3 tools/check_native_combination_plan.py --validate-only
           python3 tools/check_native_combination_extended.py upstream --compile-mac-intel
-          echo 'Intel-only macOS compile evidence; Apple Silicon and live TUN/runtime acceptance remain required.'
+          echo 'Intel-only macOS compile and current-user IPC evidence; Apple Silicon, root Agent and live TUN acceptance remain required.'
