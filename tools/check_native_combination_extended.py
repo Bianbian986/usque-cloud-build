@@ -105,10 +105,29 @@ def run(upstream, compile_candidate=False, compile_linux_portable=False):
             git("apply", "--check", patch, cwd=clone)
             git("apply", patch, cwd=clone)
             if patch.name == RESTORE_AFTER:
+                # macos-route64-root-engine added Route64 to the test-only
+                # observer predicate; the OpenVPN receipt patch expects the
+                # original predicate. Project exactly that line, apply the
+                # unmodified OpenVPN stack, then restore both guards.
+                socket_source = clone / "crates/usque-engine/src/macos_socket.rs"
+                route_predicate = b"let completion = if matches!(purpose, p::MacosSocketPurpose::OpenVpnEndpoint | p::MacosSocketPurpose::Route64Outer) {"
+                original_predicate = b"let completion = if purpose == p::MacosSocketPurpose::OpenVpnEndpoint {"
+                owned_predicate = b"let completion = if purpose == p::MacosSocketPurpose::OpenVpnEndpoint && completion.is_none() {"
+                combined_predicate = b"let completion = if matches!(purpose, p::MacosSocketPurpose::OpenVpnEndpoint | p::MacosSocketPurpose::Route64Outer) && completion.is_none() {"
+                socket_data = socket_source.read_bytes()
+                if socket_data.count(route_predicate) != 1:
+                    raise ValueError("exact shared test observer predicate changed")
+                socket_source.write_bytes(socket_data.replace(route_predicate, original_predicate, 1))
+                print("PROJECT test-only Route64 observer predicate before exact receipt extension", flush=True)
                 for extra in extra_openvpn:
                     print(f"EXTENSION CHECK+APPLY OPENVPN {extra.name}", flush=True)
                     git("apply", "--check", extra, cwd=clone)
                     git("apply", extra, cwd=clone)
+                socket_data = socket_source.read_bytes()
+                if socket_data.count(owned_predicate) != 1 or route_predicate in socket_data:
+                    raise ValueError("unexpected owned receipt predicate after OpenVPN extension")
+                socket_source.write_bytes(socket_data.replace(owned_predicate, combined_predicate, 1))
+                print("RECONCILE Route64 test observer + operation-local receipt non-overwrite guard", flush=True)
                 data = target.read_bytes()
                 if not projected or restored or suffix in data or not data.endswith(b"\n"):
                     raise ValueError("unexpected projection state at restore")
