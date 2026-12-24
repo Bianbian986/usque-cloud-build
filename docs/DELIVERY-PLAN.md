@@ -67,3 +67,8 @@ T 是全部 P0 确实通过的交付日，不是承诺日期。签名授权、Gi
 ## 2026-12-24 20:30 验收增量（非发布）
 - Mac15 原生认证 [51565496188](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51565496188/job/159370978505) 零步骤取消，公开作业注释明确 hosted runner 未取得、内部服务器错误与 ARM64 capacity constraints；这是执行资源问题，不是编译或测试结论。不重复触发相同 Mac 作业。
 - 新增独立 [19项扩展补丁组合预检](https://github.com/Bianbian986/usque-cloud-build/commit/8ee0487acffa44f5294528c244a30daab05170ab)，保留原72项组合验证与产品门控；将最新 OpenVPN 私有凭据、启动/回收、Route64 注册/反向数据/代次补丁分别按明确依赖叠加，逐个验证 Git blob、git apply --check 与普通 Linux Engine/Agent 编译（能走到该步骤才执行）。[51585101082](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51585101082) 已排队，未宣称组合编译或 Mac 实测成功。
+
+
+## 2026-12-24 21:30 验收增量（非发布）
+- [51585345041](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51585345041/job/159437254857) 的 portable-compile job 和所有步骤均 SUCCESS：72 base + 19 扩展 blob 的精确应用、observer predicate 对齐、普通 Linux Engine/Agent 编译通过。原始日志下载暂不可用，依据 GitHub job/step 记录，不宣称 Mac-only 代码或实机功能通过。
+- 新增扩展组合的普通 Linux 全 test-target 类型检查（不执行测试、不安装、不发布），用于暴露原普通编译未覆盖的跨补丁测试接口冲突；该新检查尚未完成，仍保持 Mac 组合与真实外部线路的独立门槛。
