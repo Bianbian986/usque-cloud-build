@@ -1,7 +1,7 @@
 diff --git a/crates/usque-transport/src/route64_fixture.rs b/crates/usque-transport/src/route64_fixture.rs
 --- a/crates/usque-transport/src/route64_fixture.rs
 +++ b/crates/usque-transport/src/route64_fixture.rs
-@@ -145,5 +145,80 @@
+@@ -145,5 +145,96 @@
              }
              _ = timer => server.on_timeout(),
          }
@@ -72,13 +72,29 @@ diff --git a/crates/usque-transport/src/route64_fixture.rs b/crates/usque-transp
 +        assert_eq!(&reply[18..22], &request[14..18]);
 +        assert_eq!(&reply[22..24], &request[24..26]);
 +        assert_eq!(&reply[24..26], &request[22..24]);
-+        // Every one-byte mutation of the pinned request is denied.
++        // Every one-byte mutation (all 255 alternatives at every offset)
++        // of the pinned request is denied, including stream/context prefix.
 +        for i in 0..request.len() {
-+            let mut invalid = request.clone();
-+            invalid[i] ^= 1;
-+            assert!(reverse_udp_fixture_datagram(&invalid).is_none());
++            for value in 0..=u8::MAX {
++                if value == request[i] { continue; }
++                let mut invalid = request.clone();
++                invalid[i] = value;
++                assert!(reverse_udp_fixture_datagram(&invalid).is_none());
++            }
 +        }
-+        assert!(reverse_udp_fixture_datagram(&request[..request.len()-1]).is_none());
-+        assert!(reverse_udp_fixture_datagram(&[]).is_none());
++        // Reject every truncated or trailing suffix. In particular, reject
++        // noncanonical/overlong QUIC varints even if they encode zero.
++        for len in 0..request.len() {
++            assert!(reverse_udp_fixture_datagram(&request[..len]).is_none());
++        }
++        let mut trailing = request.clone();
++        trailing.push(0);
++        assert!(reverse_udp_fixture_datagram(&trailing).is_none());
++        let mut overlong = vec![0x40, 0, 0];
++        overlong.extend_from_slice(reverse_udp_request());
++        assert!(reverse_udp_fixture_datagram(&overlong).is_none());
++        let mut overlong_context = vec![0, 0x40, 0];
++        overlong_context.extend_from_slice(reverse_udp_request());
++        assert!(reverse_udp_fixture_datagram(&overlong_context).is_none());
 +    }
 +}
