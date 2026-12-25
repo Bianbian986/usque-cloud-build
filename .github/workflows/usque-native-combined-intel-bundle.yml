@@ -43,7 +43,7 @@ jobs:
           git -C "$sdk" fetch --depth 1 https://github.com/flutter/flutter.git refs/tags/3.44.7:refs/tags/3.44.7
           git -C "$sdk" checkout --detach refs/tags/3.44.7
           test "$(git -C "$sdk" rev-parse HEAD)" = 84fc5cbb223bc12f83d65b647ff8a56caf779ffd
-      - name: Apply exact combined tree and verify ordinary app only
+      - name: Apply exact combined tree, verify ordinary app and audit Mach-O minimum systems
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         shell: bash
