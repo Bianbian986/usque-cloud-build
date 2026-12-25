@@ -94,3 +94,9 @@ T 是全部 P0 确实通过的交付日，不是承诺日期。签名授权、Gi
 ## 2026-12-25 16:30 验收增量（非发布）
 - [51739622697](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51739622697) Linux 组合 job 及所有步骤成功。[51739635767](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51739635767/job/159947292058) Intel Mac 原始日志确认普通 IPC/owner 前七项通过；新增 Route64 向量未运行，编译测试目标失败：`usque_openvpn::interop_tests` 受 `interop-test` feature 控制，组合测试命令漏开该依赖 feature。不是 Route64 向量断言失败。
 - `8951fb92e5fd7c500ad2458cca66ebfcb11c62ac` 仅修测试命令，启用 `route64-fixture,usque-openvpn/interop-test`，不改产品门槛。Linux [51756178685](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51756178685)、Intel Mac [51756195267](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51756195267) 已启动，待按实际日志核对。ARM64 实际组合、服务商线路和正式签名安装包均未获验收。
+
+
+## 2026-12-25 18:30 验收增量（非发布）
+- [51756195267](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51756195267/job/160000422307) Intel macOS 26 原始日志确认普通/专用 test target 编译成功，四项 current-user IPC、三项 owner lifecycle 和一项完整 feature Route64 反向 UDP 向量全部各 1 pass/0 fail；修正测试 feature 后第八项已实际执行通过。[51756178685](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51756178685/job/160000368609) Linux 普通组合编译所有步骤成功。
+- 新增 exact macOS 91补丁组合的三项 native OpenVPN 非特权回归：真实本机 IPv4/IPv6 UDP 握手、数据、重协商、停止及合成正确/错误密码认证。保持原八项和严格单项退出断言，提交 ba5d19b2094733ea3235d1c61cb1bb5750344d2e，Intel workflow 5e59b0acc0f078a5abbc83a9bdebdb926b604e4f，待实际结果。无真实账号、外部服务、root/TUN、安装或发布。
+- 下一门槛仍是 Apple Silicon 真实组合、受控 privileged Agent/TUN、真实已授权外部连接；ARM64 runner 无新容量证据，不盲目重排。正式签名安装包仍不得交付。
