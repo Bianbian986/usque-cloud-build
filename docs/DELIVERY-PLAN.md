@@ -100,3 +100,10 @@ T 是全部 P0 确实通过的交付日，不是承诺日期。签名授权、Gi
 - [51756195267](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51756195267/job/160000422307) Intel macOS 26 原始日志确认普通/专用 test target 编译成功，四项 current-user IPC、三项 owner lifecycle 和一项完整 feature Route64 反向 UDP 向量全部各 1 pass/0 fail；修正测试 feature 后第八项已实际执行通过。[51756178685](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51756178685/job/160000368609) Linux 普通组合编译所有步骤成功。
 - 新增 exact macOS 91补丁组合的三项 native OpenVPN 非特权回归：真实本机 IPv4/IPv6 UDP 握手、数据、重协商、停止及合成正确/错误密码认证。保持原八项和严格单项退出断言，提交 ba5d19b2094733ea3235d1c61cb1bb5750344d2e，Intel workflow 5e59b0acc0f078a5abbc83a9bdebdb926b604e4f，待实际结果。无真实账号、外部服务、root/TUN、安装或发布。
 - 下一门槛仍是 Apple Silicon 真实组合、受控 privileged Agent/TUN、真实已授权外部连接；ARM64 runner 无新容量证据，不盲目重排。正式签名安装包仍不得交付。
+
+
+## 2026-12-26 04:30 验收增量（非发布）
+- [51786024709](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51786024709/job/160096223676) Intel macOS 26 实际本机受控 OpenVPN kernel utun，ordinary Engine 与 root Agent 认证 IP 往返/反向 UDP，root/child 各 1 pass，清理通过。非真实外部提供方。
+- [51800493108](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51800493108/job/160142332001) exact92 Route64 安静密钥库负向用例、注册选择、真实 root Agent 与普通 Engine 认证 WG/H3 双向本机逻辑 mux、停止和清理 root/child 各1 pass。不是 kernel utun 或真实 WARP 服务。Linux [51800400475](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51800400475) 全步骤成功。
+- [51815572747](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51815572747/job/160233231712) 第二次 Intel ordinary App 真正构建通过，包标识隔离、x86_64 Mach-O、嵌入 fixture 标志关闭及深层 ad-hoc 签名核验通过，production_capable=false。初次中断日志404且步骤未闭合，原因未确证；仅有一次受控复试。Linux [51815464521](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51815464521) 全步骤成功。未生成DMG、未安装或启动，不是正式签名或公证包。
+- 新增真实 Mac 构建后所有内嵌 Mach-O 最低系统 load command 审计（不降低任何版本、不改变生产门控），用于检查声明 macOS 13.0 是否与实际二进制一致并明确 Monterey 12.x 障碍；代码 b8dee22f9f16e2ea8604989396cc3f6a52913d2b，工作流 ff0f6834c917c66ad8db72cee6151fcc6875c809。尚待真实结果，不等同 macOS 12 或 13 运行支持。Apple Silicon 实机与真实外线、正式发布门槛仍保留。
