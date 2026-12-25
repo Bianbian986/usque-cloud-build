@@ -2,7 +2,8 @@
 """Extended TEST-ONLY combination of pending and independently checked patch stacks.
 
 The base 72-patch plan remains unchanged. Apply 19 exact additional patch
-blobs in dependency order; no native or external-service acceptance implied.
+blobs in dependency order plus a separately pinned quiet-vault correction;
+no native or external-service acceptance implied.
 The default and ordinary compile modes never run a helper or install a package.
 Each explicit hosted Intel root fixture mode requires independent host and
 namespace checks, with the reviewed local deadline recovery supervisor.
@@ -46,6 +47,12 @@ ROUTE64_PENDING = (
     ("macos-route64-reverse-peer-mode.patch", "7dbb277dee846303acea323dcb147f91e44f9fa7"),
     ("route64-immutable-profile-fence.patch", "a61564904d5264324496ba7c12da700431c6af9e"),
     ("macos-route64-owned-mux-fence-regression.patch", "9548e0176b61445d2f206a1631267901d751b2d1"),
+)
+# Preserve all 91 previously reviewed exact blobs. The real hosted Route64
+# negative test exposed an inherited interactive task-local default; apply a
+# separate, exact test-only security correction after the full Route64 stack.
+ROUTE64_QUIET_CORRECTION = (
+    "macos-route64-quiet-vault-read.patch", "5918d4a29db6ef7fd7a65027ec9bc2a44759b05e",
 )
 MARKER = (
     '+\n+#[cfg(all(feature = "macos-test-tun", feature = "wireguard"))]\n'
@@ -95,7 +102,9 @@ def run(upstream, compile_candidate=False, compile_linux_portable=False, compile
     patches, prepare = validate(ROOT, json.loads(MANIFEST.read_text()))
     extra_openvpn = [checked_file(ROOT, "patches/" + name, sha) for name, sha in OPENVPN_PENDING]
     extra_route64 = [checked_file(ROOT, "patches/" + name, sha) for name, sha in ROUTE64_PENDING]
-    all_names = [p.name for p in patches + extra_openvpn + extra_route64]
+    quiet_name, quiet_sha = ROUTE64_QUIET_CORRECTION
+    quiet_route64 = checked_file(ROOT, "patches/" + quiet_name, quiet_sha)
+    all_names = [p.name for p in patches + extra_openvpn + extra_route64 + [quiet_route64]]
     if len(all_names) != len(set(all_names)):
         raise ValueError("unexpected duplicate base/extension patch")
     source = upstream.resolve(strict=True)
@@ -157,6 +166,9 @@ def run(upstream, compile_candidate=False, compile_linux_portable=False, compile
                     print(f"EXTENSION CHECK+APPLY ROUTE64 {extra.name}", flush=True)
                     git("apply", "--check", extra, cwd=clone)
                     git("apply", extra, cwd=clone)
+                print(f"SECURITY CORRECTION CHECK+APPLY ROUTE64 {quiet_route64.name}", flush=True)
+                git("apply", "--check", quiet_route64, cwd=clone)
+                git("apply", quiet_route64, cwd=clone)
         if not restored:
             raise ValueError("missing or modified Route64 suffix")
         # The Intel macOS feature-gated compile exposed E0277 in the
@@ -183,7 +195,7 @@ def run(upstream, compile_candidate=False, compile_linux_portable=False, compile
             subprocess.run([sys.executable, str(script), str(clone)], check=True)
         git("add", "-N", ".", cwd=clone)
         git("diff", "--check", cwd=clone)
-        print(f"Extended candidate: {len(patches)} base + {len(extra_openvpn)+len(extra_route64)} exact extension blobs applied. No production gate change.", flush=True)
+        print(f"Extended candidate: {len(patches)} base + {len(extra_openvpn)+len(extra_route64)} exact extension blobs + 1 quiet-vault correction applied. No production gate change.", flush=True)
         if verify_mac_intel_utun or verify_mac_intel_route64:
             from run_native_combined_openvpn_utun import run as run_hosted_intel_fixture
             run_hosted_intel_fixture(clone, route64=verify_mac_intel_route64)
@@ -296,7 +308,7 @@ def run(upstream, compile_candidate=False, compile_linux_portable=False, compile
                             "-p", "usque-engine", "-p", "usque-agent"], cwd=clone, check=True)
             print("Combined portable Linux test-target typecheck passed; running explicit safe synthetic allowlist.", flush=True)
             # Run a strict allowlist of existing synthetic, non-privileged regression
-            # tests against the *same* temporary 91-patch tree. Never run the
+            # tests against the *same* temporary 91-patch tree plus one correction. Never run the
             # whole suite or ignored hosted root/TUN/provider tests.
             portable_tests = (
                 ("usque-core", "standalone_password_snapshot_binds_encrypted_record_and_operation", ()),
