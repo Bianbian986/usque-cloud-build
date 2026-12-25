@@ -255,7 +255,30 @@ def run(upstream, compile_candidate=False, compile_linux_portable=False, compile
                         result.stdout.count("test result: ok. 1 passed; 0 failed;") != 1 or
                         any(marker not in result.stdout for marker in markers)):
                     raise RuntimeError(f"portable regression did not prove exactly one pass: {name}")
-            print("Five combined synthetic portable regressions passed; Mac-native and external/provider acceptance NOT verified.", flush=True)
+            # Verify the embedded OpenVPN implementation on the exact combined
+            # tree, using only synthetic credentials and actual loopback UDP.
+            # The IPv4 and IPv6 tests each assert 72 packet round trips,
+            # renewed TLS data keys and post-shutdown rejection.
+            native_tests = (
+                "authenticated_openvpn_udp_uses_loopback_sockets_without_warp",
+                "authenticated_openvpn_udp_uses_loopback_sockets_without_warp_ipv6",
+                "password_only_and_split_outputs_preserve_mss_zero_and_reject_wrong_credentials",
+            )
+            for name in native_tests:
+                qualified = "interop_tests::" + name
+                print(f"RUN COMBINED NATIVE OPENVPN {qualified}", flush=True)
+                result = subprocess.run(
+                    ["cargo", "+1.97.1", "test", "--locked", "-p", "usque-openvpn",
+                     "--features", "interop-test", "--lib", qualified, "--",
+                     "--exact", "--test-threads=1", "--nocapture"],
+                    cwd=clone, text=True, stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT, timeout=900,
+                )
+                print(result.stdout, end="", flush=True)
+                if (result.returncode != 0 or
+                        result.stdout.count("test result: ok. 1 passed; 0 failed;") != 1):
+                    raise RuntimeError(f"combined native OpenVPN regression did not prove exactly one pass: {qualified}")
+            print("Five portable plus three combined native OpenVPN synthetic loopback/auth regressions passed; Mac-native and external/provider acceptance NOT verified.", flush=True)
         else:
             print("No combined compilation or runtime acceptance.", flush=True)
 
