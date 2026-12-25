@@ -256,7 +256,28 @@ def run(upstream, compile_candidate=False, compile_linux_portable=False, compile
             if (result.returncode != 0 or
                     result.stdout.count("test result: ok. 1 passed; 0 failed;") != 1):
                 raise RuntimeError(f"{architecture} Route64 reverse fixture did not prove exactly one pass: {qualified}")
-            print(f"Four {architecture} macOS ordinary IPC, three synthetic owner lifecycle and one Route64 exact reverse vector regressions passed; no root Agent, TUN or provider acceptance.", flush=True)
+            # Exercise the embedded OpenVPN data and authentication layer on
+            # the exact macOS combination as well as the portable Linux target.
+            # These are non-ignored synthetic fixtures bound only to loopback.
+            for name in (
+                "authenticated_openvpn_udp_uses_loopback_sockets_without_warp",
+                "authenticated_openvpn_udp_uses_loopback_sockets_without_warp_ipv6",
+                "password_only_and_split_outputs_preserve_mss_zero_and_reject_wrong_credentials",
+            ):
+                qualified = "interop_tests::" + name
+                print(f"RUN {architecture} MACOS COMBINED NATIVE OPENVPN {qualified}", flush=True)
+                result = subprocess.run(
+                    ["cargo", "+1.97.1", "test", "--locked", "-p", "usque-openvpn",
+                     "--features", "interop-test", "--lib", qualified, "--",
+                     "--exact", "--test-threads=1", "--nocapture"],
+                    cwd=clone, text=True, stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT, timeout=900,
+                )
+                print(result.stdout, end="", flush=True)
+                if (result.returncode != 0 or
+                        result.stdout.count("test result: ok. 1 passed; 0 failed;") != 1):
+                    raise RuntimeError(f"{architecture} native OpenVPN regression did not prove exactly one pass: {qualified}")
+            print(f"{architecture} macOS: four current-user IPC, three synthetic owner lifecycle, one Route64 reverse vector and three native OpenVPN loopback/auth regressions passed; no root Agent, TUN or provider acceptance.", flush=True)
         elif compile_linux_portable:
             subprocess.run(["cargo", "+1.97.1", "check", "--locked",
                             "-p", "usque-engine", "-p", "usque-agent"], cwd=clone, check=True)
@@ -325,7 +346,7 @@ if __name__ == "__main__":
     parser.add_argument("upstream", type=Path)
     parser.add_argument("--compile", action="store_true", help="hosted Mac CI ordinary Rust check only")
     parser.add_argument("--compile-linux-portable", action="store_true", help="hosted Linux CI ordinary Rust check and bounded synthetic regressions; no Mac acceptance")
-    parser.add_argument("--compile-mac-intel", action="store_true", help="hosted Intel macOS compilation and seven ordinary IPC/owner tests plus exact reverse-vector regression; no ARM or TUN acceptance")
-    parser.add_argument("--verify-mac-arm", action="store_true", help="hosted Apple Silicon compilation and seven ordinary IPC/owner tests plus exact reverse-vector regression; no root or TUN acceptance")
+    parser.add_argument("--compile-mac-intel", action="store_true", help="hosted Intel macOS compilation and seven ordinary IPC/owner tests, exact reverse-vector and three native loopback/auth regressions; no ARM or TUN acceptance")
+    parser.add_argument("--verify-mac-arm", action="store_true", help="hosted Apple Silicon compilation and seven ordinary IPC/owner tests, exact reverse-vector and three native loopback/auth regressions; no root or TUN acceptance")
     args = parser.parse_args()
     run(args.upstream, compile_candidate=args.compile, compile_linux_portable=args.compile_linux_portable, compile_mac_intel=args.compile_mac_intel, verify_mac_arm=args.verify_mac_arm)
