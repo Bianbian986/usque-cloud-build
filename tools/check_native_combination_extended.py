@@ -74,12 +74,12 @@ def exact_suffix(patches):
     return ("\n".join(line[1:] for line in lines) + "\n").encode()
 
 
-def run(upstream, compile_candidate=False, compile_linux_portable=False, compile_mac_intel=False, verify_mac_arm=False, verify_mac_intel_utun=False, verify_mac_intel_route64=False, verify_mac_intel_bundle=False):
-    if sum((compile_candidate, compile_linux_portable, compile_mac_intel, verify_mac_arm, verify_mac_intel_utun, verify_mac_intel_route64, verify_mac_intel_bundle)) > 1:
+def run(upstream, compile_candidate=False, compile_linux_portable=False, compile_mac_intel=False, verify_mac_arm=False, verify_mac_intel_utun=False, verify_mac_intel_route64=False, verify_mac_intel_bundle=False, verify_mac_arm_bundle=False):
+    if sum((compile_candidate, compile_linux_portable, compile_mac_intel, verify_mac_arm, verify_mac_intel_utun, verify_mac_intel_route64, verify_mac_intel_bundle, verify_mac_arm_bundle)) > 1:
         raise ValueError("choose exactly one compile platform")
-    if verify_mac_intel_bundle:
+    if verify_mac_intel_bundle or verify_mac_arm_bundle:
         from run_native_combined_intel_bundle import require_host
-        require_host()
+        require_host("arm64" if verify_mac_arm_bundle else "x86_64")
     if verify_mac_intel_utun or verify_mac_intel_route64:
         from run_native_combined_openvpn_utun import require_host
         require_host()
@@ -199,9 +199,9 @@ def run(upstream, compile_candidate=False, compile_linux_portable=False, compile
         git("add", "-N", ".", cwd=clone)
         git("diff", "--check", cwd=clone)
         print(f"Extended candidate: {len(patches)} base + {len(extra_openvpn)+len(extra_route64)} exact extension blobs + 1 quiet-vault correction applied. No production gate change.", flush=True)
-        if verify_mac_intel_bundle:
+        if verify_mac_intel_bundle or verify_mac_arm_bundle:
             from run_native_combined_intel_bundle import run as run_bundle
-            run_bundle(clone)
+            run_bundle(clone, "arm64" if verify_mac_arm_bundle else "x86_64")
         elif verify_mac_intel_utun or verify_mac_intel_route64:
             from run_native_combined_openvpn_utun import run as run_hosted_intel_fixture
             run_hosted_intel_fixture(clone, route64=verify_mac_intel_route64)
@@ -377,5 +377,6 @@ if __name__ == "__main__":
     parser.add_argument("--verify-mac-intel-utun", action="store_true", help="one isolated hosted Intel root Agent / ordinary Engine local OpenVPN kernel-utun fixture; no external provider or release acceptance")
     parser.add_argument("--verify-mac-intel-route64", action="store_true", help="one isolated hosted Intel root Agent / ordinary Engine Route64 reverse logical packet mux; no kernel utun, external WARP or release acceptance")
     parser.add_argument("--verify-mac-intel-bundle", action="store_true", help="ordinary isolated hosted Intel Mac app build and metadata/signature inspection, never install, launch, or publish")
+    parser.add_argument("--verify-mac-arm-bundle", action="store_true", help="ordinary isolated hosted Apple Silicon native app build and deployment floor audit; no install, launch, or publish")
     args = parser.parse_args()
-    run(args.upstream, compile_candidate=args.compile, compile_linux_portable=args.compile_linux_portable, compile_mac_intel=args.compile_mac_intel, verify_mac_arm=args.verify_mac_arm, verify_mac_intel_utun=args.verify_mac_intel_utun, verify_mac_intel_route64=args.verify_mac_intel_route64, verify_mac_intel_bundle=args.verify_mac_intel_bundle)
+    run(args.upstream, compile_candidate=args.compile, compile_linux_portable=args.compile_linux_portable, compile_mac_intel=args.compile_mac_intel, verify_mac_arm=args.verify_mac_arm, verify_mac_intel_utun=args.verify_mac_intel_utun, verify_mac_intel_route64=args.verify_mac_intel_route64, verify_mac_intel_bundle=args.verify_mac_intel_bundle, verify_mac_arm_bundle=args.verify_mac_arm_bundle)
