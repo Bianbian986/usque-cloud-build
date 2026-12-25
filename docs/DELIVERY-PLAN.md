@@ -90,3 +90,7 @@ T 是全部 P0 确实通过的交付日，不是承诺日期。签名授权、Gi
 - [51725573536](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51725573536/job/159902277952) 原始日志确认 Intel macOS 26 普通与专用测试目标编译、四项 current-user IPC 和三项 standalone owner 生命周期回归均各自 1 pass/0 fail；[51725541592](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51725541592) 的 Linux 组合预检全部步骤 SUCCESS。
 - 新增组合 Mac Route64 的真实模块精确反向 UDP 向量测试（有效校验和的非匹配探针、8415 个单字节突变、截断和多余字节拒绝），仅测试内存函数，无外部网络、helper、TUN 或 sudo；提交 e8b54d328af620aa839ba88afb1ead92c3343921，Intel workflow 53fa115c851253ace308eb180f1a29ba7f350632。待下一轮核对实际执行。
 - Apple Silicon 容量阻塞仍未解决，外部线路、真实 TUN/Agent 组合和正式安装包门槛保留，不以 Intel 或单元测试代替。
+
+## 2026-12-25 16:30 验收增量（非发布）
+- [51739622697](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51739622697) Linux 组合 job 及所有步骤成功。[51739635767](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51739635767/job/159947292058) Intel Mac 原始日志确认普通 IPC/owner 前七项通过；新增 Route64 向量未运行，编译测试目标失败：`usque_openvpn::interop_tests` 受 `interop-test` feature 控制，组合测试命令漏开该依赖 feature。不是 Route64 向量断言失败。
+- `8951fb92e5fd7c500ad2458cca66ebfcb11c62ac` 仅修测试命令，启用 `route64-fixture,usque-openvpn/interop-test`，不改产品门槛。Linux [51756178685](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51756178685)、Intel Mac [51756195267](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51756195267) 已启动，待按实际日志核对。ARM64 实际组合、服务商线路和正式签名安装包均未获验收。
