@@ -3,7 +3,9 @@
 
 The base 72-patch plan remains unchanged. Apply 19 exact additional patch
 blobs in dependency order; no native or external-service acceptance implied.
-Never run a system helper or install a package.
+The default and ordinary compile modes never run a helper or install a package.
+One explicit hosted Intel root fixture mode requires independent host and
+namespace checks, with the reviewed local deadline recovery supervisor.
 """
 from pathlib import Path
 import argparse
@@ -65,9 +67,12 @@ def exact_suffix(patches):
     return ("\n".join(line[1:] for line in lines) + "\n").encode()
 
 
-def run(upstream, compile_candidate=False, compile_linux_portable=False, compile_mac_intel=False, verify_mac_arm=False):
-    if sum((compile_candidate, compile_linux_portable, compile_mac_intel, verify_mac_arm)) > 1:
+def run(upstream, compile_candidate=False, compile_linux_portable=False, compile_mac_intel=False, verify_mac_arm=False, verify_mac_intel_utun=False):
+    if sum((compile_candidate, compile_linux_portable, compile_mac_intel, verify_mac_arm, verify_mac_intel_utun)) > 1:
         raise ValueError("choose exactly one compile platform")
+    if verify_mac_intel_utun:
+        from run_native_combined_openvpn_utun import require_host
+        require_host()
     if compile_linux_portable and (os.getenv("GITHUB_ACTIONS") != "true" or
                                     os.getenv("RUNNER_ENVIRONMENT") != "github-hosted" or
                                     platform.system() != "Linux" or os.getuid() == 0):
@@ -179,7 +184,10 @@ def run(upstream, compile_candidate=False, compile_linux_portable=False, compile
         git("add", "-N", ".", cwd=clone)
         git("diff", "--check", cwd=clone)
         print(f"Extended candidate: {len(patches)} base + {len(extra_openvpn)+len(extra_route64)} exact extension blobs applied. No production gate change.", flush=True)
-        if compile_candidate:
+        if verify_mac_intel_utun:
+            from run_native_combined_openvpn_utun import run as run_hosted_intel_utun
+            run_hosted_intel_utun(clone)
+        elif compile_candidate:
             # Same restricted ordinary check as the original combination plan.
             subprocess.run(["cargo", "+1.97.1", "check", "--locked",
                             "-p", "usque-engine", "-p", "usque-agent"], cwd=clone, check=True)
@@ -348,5 +356,6 @@ if __name__ == "__main__":
     parser.add_argument("--compile-linux-portable", action="store_true", help="hosted Linux CI ordinary Rust check and bounded synthetic regressions; no Mac acceptance")
     parser.add_argument("--compile-mac-intel", action="store_true", help="hosted Intel macOS compilation and seven ordinary IPC/owner tests, exact reverse-vector and three native loopback/auth regressions; no ARM or TUN acceptance")
     parser.add_argument("--verify-mac-arm", action="store_true", help="hosted Apple Silicon compilation and seven ordinary IPC/owner tests, exact reverse-vector and three native loopback/auth regressions; no root or TUN acceptance")
+    parser.add_argument("--verify-mac-intel-utun", action="store_true", help="one isolated hosted Intel root Agent / ordinary Engine local OpenVPN kernel-utun fixture; no external provider or release acceptance")
     args = parser.parse_args()
-    run(args.upstream, compile_candidate=args.compile, compile_linux_portable=args.compile_linux_portable, compile_mac_intel=args.compile_mac_intel, verify_mac_arm=args.verify_mac_arm)
+    run(args.upstream, compile_candidate=args.compile, compile_linux_portable=args.compile_linux_portable, compile_mac_intel=args.compile_mac_intel, verify_mac_arm=args.verify_mac_arm, verify_mac_intel_utun=args.verify_mac_intel_utun)
