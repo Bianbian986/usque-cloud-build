@@ -30,6 +30,7 @@ ROUTE64_TEST = "macos::server::tests::route64_real_root_agent_engine_dispatch"
 ROUTE64_MARKERS = (
     "actual selected identity loaded from vault; wrong team, missing pin, locked and cancelled denied before root grant",
     "registered team import pinned exact endpoints; stale, override and cancellation rejected; product gate unchanged",
+    "Route64 staged vault read denied interaction-required identity even under interactive caller scope",
     "ordinary Engine accepted exact reverse UDP through owned logical Route64 packet mux",
     "ordinary Engine verified authenticated Route64 WG/H3 IP roundtrip and real Agent cleanup",
     "root Agent actual dispatcher and Engine Route64 closure verified",
@@ -65,9 +66,9 @@ def check_fixture_tree(clone, route64=False):
         selection = (clone / "crates/usque-engine/src/route64_startup_selection.rs").read_text(encoding="utf-8")
         if (engine.count("async fn route64_real_root_agent_child()") != 1
                 or agent.count("fn route64_real_root_agent_engine_dispatch()") != 1
-                or any(marker not in selection for marker in ROUTE64_MARKERS[:2])
-                or any(marker not in engine for marker in ROUTE64_MARKERS[2:4])
-                or ROUTE64_MARKERS[4] not in agent
+                or any(marker not in selection for marker in ROUTE64_MARKERS[:3])
+                or any(marker not in engine for marker in ROUTE64_MARKERS[3:5])
+                or ROUTE64_MARKERS[5] not in agent
                 or "receipt.control_api_candidates.is_empty() && receipt.interface.is_none()" not in agent
                 or "assert_eq!(reply.as_ref(), expected);" not in engine
                 or "controlled_reverse_udp_peer(peer, inner_local," not in engine):
@@ -131,7 +132,7 @@ def run(clone, *, route64=False):
     for path in (OLD_HELPER, OLD_DATA, HELPER, DATA):
         absent(path)
     env = dict(os.environ, CARGO_TARGET_DIR=str(clone / "target"), CARGO_PROFILE_TEST_DEBUG="0")
-    # The compile and invocation both use the same exact 91-patch disposable
+    # The compile and invocation both use the same exact 91 base/extension patches plus one tested correction in a disposable
     # tree; a previously built or ordinary-production test is not accepted.
     engine = build(clone, "usque-engine", "macos-test-tun,wireguard", env)
     agent = build(clone, "usque-agent", "macos-test-tun", env)
