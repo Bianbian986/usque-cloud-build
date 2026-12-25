@@ -64,6 +64,10 @@ def run(clone):
         if by_path[relative].get("test_tun_enabled") is not False:
             raise ValueError("missing or enabled embedded test flag: " + relative)
     subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(app)], check=True)
+    signature = subprocess.run(["/usr/bin/codesign", "-dv", "--verbose=4", str(app)],
+                               text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True).stdout
+    if "Signature=adhoc" not in signature.splitlines():
+        raise ValueError("expected ad-hoc CI signature, not Developer ID delivery")
     if list(out.glob("*.dmg")):
         raise ValueError("unexpected disk image")
     print("Exact combined ordinary Intel app built, isolated metadata and Mach-O helper flags verified, ad-hoc signature validated; no DMG, install, launch, credential, provider, ARM or release acceptance.", flush=True)
