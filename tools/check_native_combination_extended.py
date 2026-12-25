@@ -247,7 +247,7 @@ def run(upstream, compile_candidate=False, compile_linux_portable=False, compile
             print(f"RUN {architecture} MACOS ROUTE64 EXACT REVERSE VECTOR {qualified}", flush=True)
             result = subprocess.run(
                 ["cargo", "+1.97.1", "test", "--locked", "-p", "usque-transport",
-                 "--features", "route64-fixture", "--lib", qualified,
+                 "--features", "route64-fixture,usque-openvpn/interop-test", "--lib", qualified,
                  "--", "--exact", "--test-threads=1", "--nocapture"],
                 cwd=clone, text=True, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, timeout=900,
