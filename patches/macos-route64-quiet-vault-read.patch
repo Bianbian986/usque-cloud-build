@@ -1,0 +1,32 @@
+diff --git a/crates/usque-engine/src/route64_startup_selection.rs b/crates/usque-engine/src/route64_startup_selection.rs
+--- a/crates/usque-engine/src/route64_startup_selection.rs
++++ b/crates/usque-engine/src/route64_startup_selection.rs
+@@ -183,7 +183,16 @@
+     let locked_store = ConfigStore::new(dir.path().join("locked.json"));
+     locked_store.save(&config).unwrap();
+     let locked = ControlService::open_with_vault(locked_store, Arc::new(vault.locked_route64_fixture().await)).unwrap();
+-    assert!(locked.fixture_route64_identity(&selected, id, outer, inner, CancellationToken::new()).await.is_err());
++    // A staged selection cannot inherit interactive keychain permission
++    // from an enclosing request; the quiet scope must cover every vault read.
++    let locked_result = usque_platform::macos_keychain::INTERACTIVE.scope(true, async {
++        assert!(usque_platform::macos_keychain::interaction_allowed());
++        let result = locked.fixture_route64_identity(&selected, id, outer, inner, CancellationToken::new()).await;
++        assert!(usque_platform::macos_keychain::interaction_allowed());
++        result
++    }).await;
++    assert!(matches!(locked_result, Err(ControlServiceError::Vault(usque_platform::VaultError::InteractionRequired))));
++    eprintln!("Route64 staged vault read denied interaction-required identity even under interactive caller scope");
+     assert!(locked.macos_reserved.lock().await.is_none());
+     assert!(locked.data_plane.lock().await.is_none());
+     let tls = service.fixture_route64_identity(&selected, id, outer, inner, CancellationToken::new()).await.unwrap().unwrap();
+@@ -243,7 +252,9 @@
+         let identity = tokio::select! {
+             biased;
+             _ = cancel.cancelled() => return Ok(None),
+-            result = self.load_warp_identity(id) => result?,
++            // Quiet by construction: the task-local scope follows all awaits
++            // in the production vault loader and restores the caller's intent.
++            result = usque_platform::macos_keychain::without_interaction(self.load_warp_identity(id)) => result?,
+         };
+         if cancel.is_cancelled() { return Ok(None); }
+         selected.revalidate(&*self.config.read().await, id, outer, inner)?;
