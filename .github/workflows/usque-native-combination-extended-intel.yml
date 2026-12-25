@@ -1,4 +1,4 @@
-name: Native edition - extended Intel macOS IPC, owner lifecycle and reverse vectors
+name: Native edition - extended Intel macOS IPC, owner lifecycle, reverse vector and native OpenVPN
 on:
   push:
     branches: [dev/usque-native-edition]
@@ -14,7 +14,7 @@ jobs:
   intel-compile:
     if: github.ref == 'refs/heads/dev/usque-native-edition'
     runs-on: macos-26-intel
-    timeout-minutes: 40
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
       - name: Install pinned Rust toolchain
         run: rustup toolchain install 1.97.1 --profile minimal
-      - name: Typecheck exact candidate and run seven IPC/owner regressions plus combined-feature Route64 reverse vector
+      - name: Typecheck exact candidate and run eleven bounded IPC, owner, Route64 and native OpenVPN regressions
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         shell: bash
@@ -40,4 +40,4 @@ jobs:
           test "$(id -u)" != 0
           python3 tools/check_native_combination_plan.py --validate-only
           python3 tools/check_native_combination_extended.py upstream --compile-mac-intel
-          echo 'Intel-only macOS compile, IPC, owner lifecycle and reverse-vector evidence; Apple Silicon, root Agent and live TUN acceptance remain required.'
+          echo 'Intel-only macOS compile, IPC, owner lifecycle, reverse-vector and native loopback/auth evidence; Apple Silicon, root Agent and live TUN acceptance remain required.'
