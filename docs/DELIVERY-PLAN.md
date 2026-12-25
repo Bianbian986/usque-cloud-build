@@ -72,3 +72,11 @@ T 是全部 P0 确实通过的交付日，不是承诺日期。签名授权、Gi
 ## 2026-12-24 21:30 验收增量（非发布）
 - [51585345041](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51585345041/job/159437254857) 的 portable-compile job 和所有步骤均 SUCCESS：72 base + 19 扩展 blob 的精确应用、observer predicate 对齐、普通 Linux Engine/Agent 编译通过。原始日志下载暂不可用，依据 GitHub job/step 记录，不宣称 Mac-only 代码或实机功能通过。
 - 新增扩展组合的普通 Linux 全 test-target 类型检查（不执行测试、不安装、不发布），用于暴露原普通编译未覆盖的跨补丁测试接口冲突；该新检查尚未完成，仍保持 Mac 组合与真实外部线路的独立门槛。
+
+
+## 2026-12-25 10:30 验收增量（非发布）
+- 组合 91 项精确补丁的普通 Linux Engine/Agent、测试目标检查及五项受控回归 [51604537535](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51604537535) 全部 job/steps 成功。
+- Intel macOS 26 [51661662804](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51661662804) 的普通编译、专用测试目标、四项真实本机 IPC（socket 归属、错误恢复、二次 Engine 拒绝和 stale endpoint 保护）均通过；该结果不能替代 Apple Silicon 的真实 root Agent/TUN 和外部线路验收。
+- Apple Silicon [51678658241](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51678658241/job/159748419053) 在执行前取消，明确调度容量问题；未产生代码测试结论，不盲目重排。
+- [51693941298](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51693941298) 的 portable-compile job 和全部步骤 SUCCESS，包括新增三项有界、非特权的 native OpenVPN 本地 IPv4/IPv6 握手/数据/重协商/停止以及合成用户名密码正负认证，依据 job/steps，原始日志未能下载。不得称真实服务商连接通过。
+- 下一验证顺序：组合 Apple Silicon ordinary/feature 与四项 IPC 在可用标准 runner 上通过，才单独执行 root Agent/TUN 模式；分别验证已授权真实 OpenVPN 和 Route64 -> WARP 前置的双向流量、停止、重复连接及系统状态读取，保留失败证据。当前合格安装包、真实外部路径及产品启用仍未验收。
