@@ -29,7 +29,7 @@ jobs:
           persist-credentials: false
       - name: Install pinned Rust toolchain
         run: rustup toolchain install 1.97.1 --profile minimal
-      - name: Exact extended combination and one local Route64 reverse logical mux test
+      - name: Exact extended combination, quiet-vault negative case and local Route64 reverse logical mux test
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
           USQUE_DISPOSABLE_MAC: '1'
@@ -45,4 +45,4 @@ jobs:
           python3 -m py_compile tools/check_native_combination_extended.py tools/run_native_combined_openvpn_utun.py
           python3 tools/check_native_combination_plan.py --validate-only
           python3 tools/check_native_combination_extended.py upstream --verify-mac-intel-route64
-          echo 'Intel-only exact combination Route64 logical mux and root Agent evidence; no kernel utun, external WARP, ARM64, production App or package acceptance.'
+          echo 'Intel-only exact combination Route64 explicit quiet-vault denial, logical mux and root Agent evidence; no kernel utun, external WARP, ARM64, production App or package acceptance.'
