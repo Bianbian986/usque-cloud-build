@@ -1,4 +1,4 @@
-name: Native edition - extended Intel macOS compile and current-user IPC
+name: Native edition - extended Intel macOS IPC and owner lifecycle
 on:
   push:
     branches: [dev/usque-native-edition]
@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
       - name: Install pinned Rust toolchain
         run: rustup toolchain install 1.97.1 --profile minimal
-      - name: Typecheck exact candidate and run four ordinary current-user IPC regression tests
+      - name: Typecheck exact candidate and run seven ordinary IPC and owner regression tests
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         shell: bash
@@ -40,4 +40,4 @@ jobs:
           test "$(id -u)" != 0
           python3 tools/check_native_combination_plan.py --validate-only
           python3 tools/check_native_combination_extended.py upstream --compile-mac-intel
-          echo 'Intel-only macOS compile and current-user IPC evidence; Apple Silicon, root Agent and live TUN acceptance remain required.'
+          echo 'Intel-only macOS compile, IPC and owner lifecycle evidence; Apple Silicon, root Agent and live TUN acceptance remain required.'
