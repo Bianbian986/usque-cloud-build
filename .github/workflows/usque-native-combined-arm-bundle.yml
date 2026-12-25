@@ -1,0 +1,52 @@
+name: Native edition - exact combined Apple Silicon ordinary bundle isolation
+on:
+  push:
+    branches: [dev/usque-native-edition]
+    paths:
+      - '.github/workflows/usque-native-combined-arm-bundle.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-combined-arm-bundle-isolation
+  cancel-in-progress: false
+jobs:
+  hosted-arm-bundle:
+    runs-on: macos-26
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GeorgeXie2333/usque-app
+          ref: f0358c5638929e7ad76565fcbdf3a38270498bda
+          path: upstream
+          persist-credentials: false
+      - name: Verify ordinary runner and pin tooling
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_ACTIONS" = true
+          test "$(uname -m)" = arm64
+          test "$(id -u)" != 0
+          python3 -m py_compile tools/check_native_combination_extended.py tools/run_native_combined_intel_bundle.py
+          python3 tools/check_native_combination_plan.py --validate-only
+          rustup toolchain install 1.97.1 --profile minimal
+          rustup target add --toolchain 1.97.1 aarch64-apple-darwin
+          sdk="$RUNNER_TEMP/flutter"
+          git init "$sdk"
+          git -C "$sdk" fetch --depth 1 https://github.com/flutter/flutter.git refs/tags/3.44.7:refs/tags/3.44.7
+          git -C "$sdk" checkout --detach refs/tags/3.44.7
+          test "$(git -C "$sdk" rev-parse HEAD)" = 84fc5cbb223bc12f83d65b647ff8a56caf779ffd
+      - name: Apply exact combined tree, verify ordinary app and audit Mach-O minimum systems
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/check_native_combination_extended.py upstream --verify-mac-arm-bundle
