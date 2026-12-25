@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
       - name: Install pinned Rust toolchain
         run: rustup toolchain install 1.97.1 --profile minimal
-      - name: Typecheck exact candidate and run seven ordinary IPC and owner regressions plus exact Route64 reverse vector
+      - name: Typecheck exact candidate and run seven IPC/owner regressions plus combined-feature Route64 reverse vector
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         shell: bash
