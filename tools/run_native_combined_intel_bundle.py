@@ -19,6 +19,63 @@ def require_host():
             or os.getenv("USQUE_DISPOSABLE_MAC") is not None):
         raise ValueError("ordinary hosted Intel Mac package check only")
 
+
+def audit_macho_minimums(app, required):
+    """Record declared binary targets, not proof of runtime compatibility."""
+    # Xcode otool on the actual ordinary app and embedded frameworks.
+    # Report independent 12.x and 13.0 floor conflicts; never edit load commands.
+    magic = {b"\\xcf\\xfa\\xed\\xfe", b"\\xfe\\xed\\xfa\\xcf",
+             b"\\xce\\xfa\\xed\\xfe", b"\\xfe\\xed\\xfa\\xce",
+             b"\\xca\\xfe\\xba\\xbe", b"\\xbe\\xba\\xfe\\xca",
+             b"\\xca\\xfe\\xba\\xbf", b"\\xbf\\xba\\xfe\\xca"}
+    def minimums(raw):
+        result = []
+        command = None
+        for line in raw.splitlines():
+            fields = line.strip().split()
+            if len(fields) < 2:
+                continue
+            if fields[0] == "cmd":
+                command = fields[1]
+            elif ((command == "LC_BUILD_VERSION" and fields[0] == "minos")
+                  or (command == "LC_VERSION_MIN_MACOSX" and fields[0] == "version")):
+                result.append(fields[1])
+                command = None
+        return result
+    assert minimums("cmd LC_BUILD_VERSION\\n minos 13.0\\n sdk 26.0") == ["13.0"]
+    assert minimums("cmd LC_VERSION_MIN_MACOSX\\n version 12.0\\n sdk 13.0") == ["12.0"]
+    assert minimums("cmd LC_LOAD_DYLIB\\n version 99.0") == []
+    def version(value):
+        components = tuple(int(part) for part in value.split("."))
+        return (components + (0, 0, 0))[:3]
+    rows = {}
+    for binary in sorted(app.rglob("*")):
+        if not binary.is_file() or binary.is_symlink():
+            continue
+        with binary.open("rb") as f:
+            if f.read(4) not in magic:
+                continue
+        kind = subprocess.check_output(["/usr/bin/file", "-b", str(binary)], text=True)
+        if "Mach-O" not in kind:
+            continue
+        relative = binary.relative_to(app).as_posix()
+        output = subprocess.check_output(["/usr/bin/otool", "-arch", "x86_64", "-l", str(binary)],
+                                         text=True, timeout=60)
+        values = minimums(output)
+        rows[relative] = values
+        print("MACHO_MINIMUM", relative, ",".join(values) if values else "not declared", flush=True)
+    if any(not rows.get(p) for p in required):
+        raise ValueError("missing required Mach-O deployment target")
+    higher13 = sorted(p for p, values in rows.items() if any(version(v) > (13, 0, 0) for v in values))
+    higher12 = sorted(p for p, values in rows.items() if any(version(v) >= (13, 0, 0) for v in values))
+    undeclared = sorted(p for p, values in rows.items() if not values)
+    print("MACHO_MINIMUM_AUDIT", json.dumps({"total": len(rows), "above_13_0": higher13,
+          "requires_13_or_later": higher12, "undeclared": undeclared}, sort_keys=True), flush=True)
+    print("Static minimum-system audit only; macOS 12.x and 13.x runtime/API compatibility not established.", flush=True)
+    if higher13:
+        raise ValueError("embedded binary deployment target exceeds declared macOS 13.0")
+
+
 def run(clone):
     require_host()
     if (clone.name != "upstream" or not clone.parent.name.startswith("native-combination-reconciled-")
@@ -68,6 +125,7 @@ def run(clone):
                                text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True).stdout
     if "Signature=adhoc" not in signature.splitlines():
         raise ValueError("expected ad-hoc CI signature, not Developer ID delivery")
+    audit_macho_minimums(app, required)
     if list(out.glob("*.dmg")):
         raise ValueError("unexpected disk image")
     print("Exact combined ordinary Intel app built, isolated metadata and Mach-O helper flags verified, ad-hoc signature validated; no DMG, install, launch, credential, provider, ARM or release acceptance.", flush=True)
