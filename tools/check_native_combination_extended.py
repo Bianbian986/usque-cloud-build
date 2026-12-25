@@ -219,7 +219,28 @@ def run(upstream, compile_candidate=False, compile_linux_portable=False, compile
                 if (result.returncode != 0 or
                         result.stdout.count("test result: ok. 1 passed; 0 failed;") != 1):
                     raise RuntimeError(f"{architecture} current-user IPC regression did not prove exactly one pass: {qualified}")
-            print(f"Four {architecture} macOS ordinary current-user IPC regressions passed; no root Agent, TUN or provider acceptance.", flush=True)
+            # Exercise the actual combined macOS owner state machine without
+            # a privileged helper: cancellation of a cleanup waiter must
+            # retain the worker; a failed worker must never report clean.
+            owner_tests = (
+                "standalone_health_never_revives_after_terminal_worker_exit",
+                "standalone_owner_retains_worker_when_cleanup_waiter_cancelled",
+                "standalone_owner_panicked_worker_cannot_claim_clean",
+            )
+            for name in owner_tests:
+                qualified = "standalone_openvpn_owner::tests::" + name
+                print(f"RUN {architecture} MACOS OWNER LIFECYCLE {qualified}", flush=True)
+                result = subprocess.run(
+                    ["cargo", "+1.97.1", "test", "--locked", "-p", "usque-engine",
+                     "--lib", qualified, "--", "--exact", "--test-threads=1", "--nocapture"],
+                    cwd=clone, text=True, stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT, timeout=900,
+                )
+                print(result.stdout, end="", flush=True)
+                if (result.returncode != 0 or
+                        result.stdout.count("test result: ok. 1 passed; 0 failed;") != 1):
+                    raise RuntimeError(f"{architecture} owner lifecycle regression did not prove exactly one pass: {qualified}")
+            print(f"Four {architecture} macOS ordinary IPC and three synthetic owner lifecycle regressions passed; no root Agent, TUN or provider acceptance.", flush=True)
         elif compile_linux_portable:
             subprocess.run(["cargo", "+1.97.1", "check", "--locked",
                             "-p", "usque-engine", "-p", "usque-agent"], cwd=clone, check=True)
@@ -288,7 +309,7 @@ if __name__ == "__main__":
     parser.add_argument("upstream", type=Path)
     parser.add_argument("--compile", action="store_true", help="hosted Mac CI ordinary Rust check only")
     parser.add_argument("--compile-linux-portable", action="store_true", help="hosted Linux CI ordinary Rust check and bounded synthetic regressions; no Mac acceptance")
-    parser.add_argument("--compile-mac-intel", action="store_true", help="hosted Intel macOS compilation and four current-user IPC tests; no ARM or TUN acceptance")
-    parser.add_argument("--verify-mac-arm", action="store_true", help="hosted Apple Silicon compilation and four current-user IPC tests; no root or TUN acceptance")
+    parser.add_argument("--compile-mac-intel", action="store_true", help="hosted Intel macOS compilation and seven ordinary IPC/owner tests; no ARM or TUN acceptance")
+    parser.add_argument("--verify-mac-arm", action="store_true", help="hosted Apple Silicon compilation and seven ordinary IPC/owner tests; no root or TUN acceptance")
     args = parser.parse_args()
     run(args.upstream, compile_candidate=args.compile, compile_linux_portable=args.compile_linux_portable, compile_mac_intel=args.compile_mac_intel, verify_mac_arm=args.verify_mac_arm)
