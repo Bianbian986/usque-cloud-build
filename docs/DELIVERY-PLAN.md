@@ -80,3 +80,7 @@ T 是全部 P0 确实通过的交付日，不是承诺日期。签名授权、Gi
 - Apple Silicon [51678658241](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51678658241/job/159748419053) 在执行前取消，明确调度容量问题；未产生代码测试结论，不盲目重排。
 - [51693941298](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51693941298) 的 portable-compile job 和全部步骤 SUCCESS，包括新增三项有界、非特权的 native OpenVPN 本地 IPv4/IPv6 握手/数据/重协商/停止以及合成用户名密码正负认证，依据 job/steps，原始日志未能下载。不得称真实服务商连接通过。
 - 下一验证顺序：组合 Apple Silicon ordinary/feature 与四项 IPC 在可用标准 runner 上通过，才单独执行 root Agent/TUN 模式；分别验证已授权真实 OpenVPN 和 Route64 -> WARP 前置的双向流量、停止、重复连接及系统状态读取，保留失败证据。当前合格安装包、真实外部路径及产品启用仍未验收。
+
+## 2026-12-25 12:30 验收增量（非发布）
+- 保留 91 精确补丁的 Mac 普通用户 IPC 与 feature 编译门槛，新增三个已审查的合成状态机用例：工作进程退出后不得复活连接状态、取消等待者后保留 worker 直至清理收据、worker panic 不得声称已经清理。仅使用普通用户和本机任务，不启动 helper、TUN 或外部连接。提交 `6f9a77f2e43ab17edb656b6486299c80128d1e0c`，Intel Mac [51725573536](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51725573536) 与 Linux [51725541592](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51725541592) 已实际启动，尚未获得最终结果。
+- 下一轮先核对这两个作业真实退出及测试条目；新 Mac 回归若失败按具体日志修复。ARM64 容量取消仍未解决，不重复无证据排队。真实外部 OpenVPN、Route64 前置、Apple Silicon 原生组合与合格安装包未验收。
