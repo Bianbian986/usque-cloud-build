@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""One exact combined OpenVPN Agent/Engine kernel-utun regression.
+"""Exact combined, separately scoped hosted Agent/Engine fixture gates.
 
-Internal CI entry point: the extended plan supplies the disposable tree.
-This never runs a production app or external provider. Only the already
-reviewed ignored Agent/Engine fixture may run on an isolated hosted Mac.
+Internal CI entry points: the extended plan supplies the disposable tree.
+Only the reviewed OpenVPN kernel-utun or Route64 reverse logical mux
+fixture may run on a fresh, isolated hosted Intel Mac. No external peer,
+production App, arbitrary test selector or package installation is allowed.
 """
 import json
 import os
@@ -25,6 +26,14 @@ MARKERS = (
     "ordinary application received reversed OpenVPN UDP service reply through kernel utun",
     "root Agent actual dispatcher and Engine authenticated packet closure verified",
 )
+ROUTE64_TEST = "macos::server::tests::route64_real_root_agent_engine_dispatch"
+ROUTE64_MARKERS = (
+    "actual selected identity loaded from vault; wrong team, missing pin, locked and cancelled denied before root grant",
+    "registered team import pinned exact endpoints; stale, override and cancellation rejected; product gate unchanged",
+    "ordinary Engine accepted exact reverse UDP through owned logical Route64 packet mux",
+    "ordinary Engine verified authenticated Route64 WG/H3 IP roundtrip and real Agent cleanup",
+    "root Agent actual dispatcher and Engine Route64 closure verified",
+)
 PINNED = "f0358c5638929e7ad76565fcbdf3a38270498bda"
 
 
@@ -38,7 +47,7 @@ def require_host():
         raise ValueError("only a disposable ordinary-user hosted Intel Mac is permitted")
 
 
-def check_fixture_tree(clone):
+def check_fixture_tree(clone, route64=False):
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=clone, text=True).strip()
     if head != PINNED or not clone.name == "upstream" or not clone.parent.name.startswith("native-combination-reconciled-"):
         raise ValueError("not the pinned disposable extended candidate")
@@ -52,7 +61,18 @@ def check_fixture_tree(clone):
     # markers. Fail before privilege if the expected integration is absent.
     engine = (clone / "crates/usque-engine/src/macos_agent/request_tests.rs").read_text(encoding="utf-8")
     agent = (clone / "crates/usque-agent/src/macos/server.rs").read_text(encoding="utf-8")
-    if (engine.count("async fn standalone_openvpn_real_root_agent_child()") != 1
+    if route64:
+        selection = (clone / "crates/usque-engine/src/route64_startup_selection.rs").read_text(encoding="utf-8")
+        if (engine.count("async fn route64_real_root_agent_child()") != 1
+                or agent.count("fn route64_real_root_agent_engine_dispatch()") != 1
+                or any(marker not in selection for marker in ROUTE64_MARKERS[:2])
+                or any(marker not in engine for marker in ROUTE64_MARKERS[2:4])
+                or ROUTE64_MARKERS[4] not in agent
+                or "receipt.control_api_candidates.is_empty() && receipt.interface.is_none()" not in agent
+                or "assert_eq!(reply.as_ref(), expected);" not in engine
+                or "controlled_reverse_udp_peer(peer, inner_local," not in engine):
+            raise ValueError("expected exact Route64 reverse logical mux fixture markers missing")
+    elif (engine.count("async fn standalone_openvpn_real_root_agent_child()") != 1
             or agent.count("fn standalone_openvpn_real_root_agent_engine_dispatch()") != 1
             or any(marker not in engine for marker in MARKERS[:3])
             or MARKERS[3] not in agent):
@@ -103,9 +123,11 @@ def build(clone, package, features, env):
     return artifact_path(result.stdout.splitlines(), package.replace("-", "_"), clone / "target")
 
 
-def run(clone):
+def run(clone, *, route64=False):
+    if type(route64) is not bool:
+        raise ValueError("fixture selection is a fixed boolean")
     require_host()
-    check_fixture_tree(clone)
+    check_fixture_tree(clone, route64=route64)
     for path in (OLD_HELPER, OLD_DATA, HELPER, DATA):
         absent(path)
     env = dict(os.environ, CARGO_TARGET_DIR=str(clone / "target"), CARGO_PROFILE_TEST_DEBUG="0")
@@ -126,11 +148,17 @@ def run(clone):
                         "wheel", "-m", mode, str(path)], check=True)
     subprocess.run(["/usr/bin/sudo", "-n", "/usr/bin/install", "-o", "root", "-g", "wheel", "-m",
                     "0755", str(recovery), str(HELPER / "usque-agent")], check=True)
+    test = ROUTE64_TEST if route64 else TEST
+    markers = ROUTE64_MARKERS if route64 else MARKERS
+    # Explicitly select reverse IPv4 UDP/IP payload over the local WG/IPv6/H3
+    # fixture; this is the logical packet mux, never a kernel utun claim.
+    mode = ["USQUE_ROUTE64_PEER_MODE=reverse"] if route64 else []
     cmd = [sys.executable, str(clone / "tool/macos_tun_deadline.py"), "/usr/bin/sudo", "-n", "/usr/bin/env",
            "USQUE_DISPOSABLE_MAC=1", "GITHUB_ACTIONS=true", "RUNNER_ENVIRONMENT=github-hosted",
-           f"USQUE_REAL_ENGINE_TEST_BINARY={engine}", str(agent),
-           "--ignored", "--exact", TEST, "--test-threads=1", "--nocapture", "--color=never"]
-    print("RUN EXACT COMBINED HOSTED INTEL KERNEL UTUN " + TEST, flush=True)
+           f"USQUE_REAL_ENGINE_TEST_BINARY={engine}", *mode, str(agent),
+           "--ignored", "--exact", test, "--test-threads=1", "--nocapture", "--color=never"]
+    label = "ROUTE64 REVERSE LOGICAL MUX" if route64 else "KERNEL UTUN"
+    print("RUN EXACT COMBINED HOSTED INTEL " + label + " " + test, flush=True)
     # The already-reviewed, namespace-adjusted deadline supervisor keeps
     # local recovery independent of the Actions control connection.
     result = subprocess.run(cmd, cwd=clone, env=env, text=True,
@@ -139,7 +167,17 @@ def run(clone):
     print(log, end="", flush=True)
     for path in (OLD_HELPER, OLD_DATA, HELPER / "control.sock"):
         absent(path)
-    if result.returncode or log.count(PASS) != 2 or any(marker not in log for marker in MARKERS):
-        raise RuntimeError("exact root Agent and ordinary Engine kernel-utun acceptance not proved")
-    print("Exact combined Intel hosted kernel-utun and local OpenVPN fixture passed; "
-          "Apple Silicon, production App, external provider and package acceptance remain required.", flush=True)
+    if (result.returncode or log.count(PASS) != 2
+            or any(log.count(marker) != 1 for marker in markers)):
+        raise RuntimeError("exact root Agent and ordinary Engine " + label + " acceptance not proved")
+    if route64:
+        # A stale/echo child may not masquerade as the explicitly selected
+        # reverse fixture, nor can an unrelated OpenVPN TUN marker count.
+        if any(marker in log for marker in MARKERS):
+            raise RuntimeError("unexpected OpenVPN fixture ran with Route64")
+        print("Exact combined Intel hosted Route64 reverse logical mux, registered selection, "
+              "real Agent ownership and local cleanup passed; no kernel utun, external WARP, "
+              "Apple Silicon, product App or package acceptance.", flush=True)
+    else:
+        print("Exact combined Intel hosted kernel-utun and local OpenVPN fixture passed; "
+              "Apple Silicon, production App, external provider and package acceptance remain required.", flush=True)
