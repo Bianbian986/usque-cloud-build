@@ -24,10 +24,10 @@ def audit_macho_minimums(app, required):
     """Record declared binary targets, not proof of runtime compatibility."""
     # Xcode otool on the actual ordinary app and embedded frameworks.
     # Report independent 12.x and 13.0 floor conflicts; never edit load commands.
-    magic = {b"\\xcf\\xfa\\xed\\xfe", b"\\xfe\\xed\\xfa\\xcf",
-             b"\\xce\\xfa\\xed\\xfe", b"\\xfe\\xed\\xfa\\xce",
-             b"\\xca\\xfe\\xba\\xbe", b"\\xbe\\xba\\xfe\\xca",
-             b"\\xca\\xfe\\xba\\xbf", b"\\xbf\\xba\\xfe\\xca"}
+    magic = {b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf",
+             b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xce",
+             b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca",
+             b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca"}
     def minimums(raw):
         result = []
         command = None
@@ -42,9 +42,9 @@ def audit_macho_minimums(app, required):
                 result.append(fields[1])
                 command = None
         return result
-    assert minimums("cmd LC_BUILD_VERSION\\n minos 13.0\\n sdk 26.0") == ["13.0"]
-    assert minimums("cmd LC_VERSION_MIN_MACOSX\\n version 12.0\\n sdk 13.0") == ["12.0"]
-    assert minimums("cmd LC_LOAD_DYLIB\\n version 99.0") == []
+    assert minimums("cmd LC_BUILD_VERSION\n minos 13.0\n sdk 26.0") == ["13.0"]
+    assert minimums("cmd LC_VERSION_MIN_MACOSX\n version 12.0\n sdk 13.0") == ["12.0"]
+    assert minimums("cmd LC_LOAD_DYLIB\n version 99.0") == []
     def version(value):
         components = tuple(int(part) for part in value.split("."))
         return (components + (0, 0, 0))[:3]
