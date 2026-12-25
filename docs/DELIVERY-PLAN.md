@@ -84,3 +84,9 @@ T 是全部 P0 确实通过的交付日，不是承诺日期。签名授权、Gi
 ## 2026-12-25 12:30 验收增量（非发布）
 - 保留 91 精确补丁的 Mac 普通用户 IPC 与 feature 编译门槛，新增三个已审查的合成状态机用例：工作进程退出后不得复活连接状态、取消等待者后保留 worker 直至清理收据、worker panic 不得声称已经清理。仅使用普通用户和本机任务，不启动 helper、TUN 或外部连接。提交 `6f9a77f2e43ab17edb656b6486299c80128d1e0c`，Intel Mac [51725573536](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51725573536) 与 Linux [51725541592](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51725541592) 已实际启动，尚未获得最终结果。
 - 下一轮先核对这两个作业真实退出及测试条目；新 Mac 回归若失败按具体日志修复。ARM64 容量取消仍未解决，不重复无证据排队。真实外部 OpenVPN、Route64 前置、Apple Silicon 原生组合与合格安装包未验收。
+
+
+## 2026-12-25 14:30 验收增量（非发布）
+- [51725573536](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51725573536/job/159902277952) 原始日志确认 Intel macOS 26 普通与专用测试目标编译、四项 current-user IPC 和三项 standalone owner 生命周期回归均各自 1 pass/0 fail；[51725541592](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51725541592) 的 Linux 组合预检全部步骤 SUCCESS。
+- 新增组合 Mac Route64 的真实模块精确反向 UDP 向量测试（有效校验和的非匹配探针、8415 个单字节突变、截断和多余字节拒绝），仅测试内存函数，无外部网络、helper、TUN 或 sudo；提交 e8b54d328af620aa839ba88afb1ead92c3343921，Intel workflow 53fa115c851253ace308eb180f1a29ba7f350632。待下一轮核对实际执行。
+- Apple Silicon 容量阻塞仍未解决，外部线路、真实 TUN/Agent 组合和正式安装包门槛保留，不以 Intel 或单元测试代替。
