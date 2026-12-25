@@ -12,15 +12,17 @@ PINNED = "f0358c5638929e7ad76565fcbdf3a38270498bda"
 ROOT = Path(__file__).resolve().parents[1]
 FLUTTER = "84fc5cbb223bc12f83d65b647ff8a56caf779ffd"
 
-def require_host():
-    if (platform.system() != "Darwin" or platform.machine() != "x86_64"
+def require_host(architecture="x86_64"):
+    if architecture not in ("x86_64", "arm64"):
+        raise ValueError("unsupported native bundle architecture")
+    if (platform.system() != "Darwin" or platform.machine() != architecture
             or os.getuid() == 0 or os.getenv("GITHUB_ACTIONS") != "true"
             or os.getenv("RUNNER_ENVIRONMENT") != "github-hosted"
             or os.getenv("USQUE_DISPOSABLE_MAC") is not None):
-        raise ValueError("ordinary hosted Intel Mac package check only")
+        raise ValueError("ordinary hosted architecture-matched Mac package check only")
 
 
-def audit_macho_minimums(app, required):
+def audit_macho_minimums(app, required, architecture):
     """Record declared binary targets, not proof of runtime compatibility."""
     # Xcode otool on the actual ordinary app and embedded frameworks.
     # Report independent 12.x and 13.0 floor conflicts; never edit load commands.
@@ -59,7 +61,7 @@ def audit_macho_minimums(app, required):
         if "Mach-O" not in kind:
             continue
         relative = binary.relative_to(app).as_posix()
-        output = subprocess.check_output(["/usr/bin/otool", "-arch", "x86_64", "-l", str(binary)],
+        output = subprocess.check_output(["/usr/bin/otool", "-arch", architecture, "-l", str(binary)],
                                          text=True, timeout=60)
         values = minimums(output)
         rows[relative] = values
@@ -76,8 +78,9 @@ def audit_macho_minimums(app, required):
         raise ValueError("embedded binary deployment target exceeds declared macOS 13.0")
 
 
-def run(clone):
-    require_host()
+def run(clone, architecture="x86_64"):
+    require_host(architecture)
+    target = {"x86_64": "x86_64-apple-darwin", "arm64": "aarch64-apple-darwin"}[architecture]
     if (clone.name != "upstream" or not clone.parent.name.startswith("native-combination-reconciled-")
             or subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=clone, text=True).strip() != PINNED):
         raise ValueError("not the pinned disposable extended candidate")
@@ -87,12 +90,12 @@ def run(clone):
     env = dict(os.environ, PATH=str(sdk / "bin") + os.pathsep + os.environ["PATH"],
                RUSTUP_TOOLCHAIN="1.97.1", MACOSX_DEPLOYMENT_TARGET="13.0")
     # Normal release binary without fixture features, preview or local root helper.
-    subprocess.run(["cargo", "fetch", "--locked", "--target", "x86_64-apple-darwin"],
+    subprocess.run(["cargo", "fetch", "--locked", "--target", target],
                    cwd=clone, env=env, check=True, timeout=900)
     subprocess.run(["flutter", "--suppress-analytics", "pub", "get", "--enforce-lockfile"],
                    cwd=clone / "apps/usque_gui", env=env, check=True, timeout=900)
     out = clone.parent / "native-bundle-check"
-    subprocess.run([sys.executable, "tool/macos_package.py", "build", "--arch", "x86_64",
+    subprocess.run([sys.executable, "tool/macos_package.py", "build", "--arch", architecture,
                     "--no-dmg", "--output", str(out)], cwd=clone, env=env, check=True, timeout=2400)
     app = out / "AetherLinkNative.app"
     subprocess.run([sys.executable, str(ROOT / "tools/check_macos_app_artifact.py"), str(app),
@@ -111,12 +114,12 @@ def run(clone):
                 or not binary.resolve(strict=True).is_relative_to(app.resolve(strict=True))):
             raise ValueError("missing or non-isolated executable: " + relative)
     inspect = subprocess.check_output([sys.executable, "tool/macos_package.py", "inspect",
-                       "--arch", "x86_64", "--app", str(app)], cwd=clone, text=True)
+                       "--arch", architecture, "--app", str(app)], cwd=clone, text=True)
     rows = json.loads(inspect)
     by_path = {row["path"]: row for row in rows}
     for relative in required:
-        if relative not in by_path or by_path[relative].get("architecture") != "x86_64":
-            raise ValueError("missing exact Intel slice: " + relative)
+        if relative not in by_path or by_path[relative].get("architecture") != architecture:
+            raise ValueError("missing exact native slice: " + relative)
     for relative in required[1:3]:
         if by_path[relative].get("test_tun_enabled") is not False:
             raise ValueError("missing or enabled embedded test flag: " + relative)
@@ -125,7 +128,7 @@ def run(clone):
                                text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True).stdout
     if "Signature=adhoc" not in signature.splitlines():
         raise ValueError("expected ad-hoc CI signature, not Developer ID delivery")
-    audit_macho_minimums(app, required)
+    audit_macho_minimums(app, required, architecture)
     if list(out.glob("*.dmg")):
         raise ValueError("unexpected disk image")
-    print("Exact combined ordinary Intel app built, isolated metadata and Mach-O helper flags verified, ad-hoc signature validated; no DMG, install, launch, credential, provider, ARM or release acceptance.", flush=True)
+    print(f"Exact combined ordinary {architecture} app built, isolated metadata and Mach-O helper flags verified, ad-hoc signature validated; no DMG, install, launch, credential, provider, runtime or release acceptance.", flush=True)
