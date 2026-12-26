@@ -51,6 +51,18 @@ ROUTE64_CONTENT_MARKERS = (
     "root authenticated Prepare rejected independently pinned stale encrypted identity before native authorization",
     "root confirmed isolated synthetic encrypted vault and key removed",
 )
+ROUTE64_GENERATION_MARKERS = (
+    "root independently authenticated generation before ordinary ABA edit",
+    "ordinary Engine restored identical packed identity content with a new persistent generation",
+    "root rejected genuine older generation at Prepare despite identical current content",
+    "root verified same authenticated generation in independently restarted Agent process",
+    "actual new lease reused numerical ID but rejected previous owner connection and fence",
+    "root generation lease stage first clean",
+    "root generation lease stage second clean",
+    "new root retired non-secret previous lease evidence",
+    "independent sequence removed synthetic vault after both Agent process lifetimes",
+)
+ROUTE64_GENERATION_UDP_MARKER = "ordinary Engine acquired and exchanged local UDP using generation-bound real lease"
 ROUTE64_FAULT_TEST = "macos::server::tests::route64_ipc_fault_lifecycle_real_root_and_engine"
 ROUTE64_FAULT_MARKERS = (
     "real Route64 startup cancelled after observed outer handshake and exact grant cleanup",
@@ -172,7 +184,7 @@ def build(clone, package, features, env):
     return artifact_path(result.stdout.splitlines(), package.replace("-", "_"), clone / "target")
 
 
-def run(clone, *, route64=False, architecture="x86_64", route64_boundary=False, route64_kernel=False, route64_ipc=False, route64_faults=False, route64_disconnect_only=False, route64_durable=False, route64_content=False):
+def run(clone, *, route64=False, architecture="x86_64", route64_boundary=False, route64_kernel=False, route64_ipc=False, route64_faults=False, route64_disconnect_only=False, route64_durable=False, route64_content=False, route64_generation_restart=False):
     if type(route64) is not bool:
         raise ValueError("fixture selection is a fixed boolean")
     if type(route64_boundary) is not bool or (route64_boundary and (not route64 or architecture != "arm64")):
@@ -189,8 +201,15 @@ def run(clone, *, route64=False, architecture="x86_64", route64_boundary=False, 
         raise ValueError("fault lifecycle requires explicit isolated Route64 IPC mode")
     if type(route64_content) is not bool or (route64_content and (not route64_ipc or route64_faults or route64_disconnect_only or route64_durable or architecture != "x86_64")):
         raise ValueError("persistent content must use independent standard Intel IPC mode")
+    if type(route64_generation_restart) is not bool or (route64_generation_restart and (not route64_content or not route64_ipc or not route64_kernel or not route64 or route64_boundary or route64_faults or route64_disconnect_only or route64_durable or architecture != "x86_64")):
+        raise ValueError("generation lease restart requires only distinct Intel content IPC fixture")
     require_host(architecture)
     check_fixture_tree(clone, route64=route64)
+    if route64_generation_restart:
+        agent_source = (clone / "crates/usque-agent/src/macos/server.rs").read_text(encoding="utf-8")
+        engine_source = (clone / "crates/usque-engine/src/macos_agent/request_tests.rs").read_text(encoding="utf-8")
+        if any(agent_source.count("fn " + name + "()") != 1 for name in ("route64_generation_lease_first_process", "route64_generation_lease_second_process")) or engine_source.count("async fn route64_generation_lease_ordinary_child()") != 1:
+            raise ValueError("exact two-process generation lease fixture targets missing")
     if route64_content:
         selection = (clone / "crates/usque-engine/src/route64_startup_selection.rs").read_text(encoding="utf-8")
         server = (clone / "crates/usque-agent/src/macos/server.rs").read_text(encoding="utf-8")
@@ -263,6 +282,8 @@ def run(clone, *, route64=False, architecture="x86_64", route64_boundary=False, 
         markers = ROUTE64_DISCONNECT_MARKERS + ROUTE64_IPC_MARKERS + (ROUTE64_KERNEL_MARKERS[0],)
     if route64_durable:
         markers = ROUTE64_DURABLE_MARKERS + ROUTE64_IPC_MARKERS + (ROUTE64_KERNEL_MARKERS[0],)
+    if route64_generation_restart:
+        markers = ROUTE64_GENERATION_MARKERS
     # Explicitly select reverse IPv4 UDP/IP payload over the local WG/IPv6/H3
     # fixture; this is the logical packet mux, never a kernel utun claim.
     mode = ["USQUE_ROUTE64_PEER_MODE=kernel-ipc" if route64_ipc else "USQUE_ROUTE64_PEER_MODE=kernel" if route64_kernel else "USQUE_ROUTE64_PEER_MODE=reverse"] if route64 else []
@@ -276,7 +297,11 @@ def run(clone, *, route64=False, architecture="x86_64", route64_boundary=False, 
         # existing administrator recovery path without Actions network access.
         sequence = Path(__file__).resolve().with_name("run_route64_durable_scope_sequence.py")
         cmd = [sys.executable, str(clone / "tool/macos_tun_deadline.py"), sys.executable, str(sequence), str(agent), str(engine)]
-    label = ("ROUTE64 INTEL ENCRYPTED IDENTITY CONTENT PIN PREPARE" if route64_content else
+    if route64_generation_restart:
+        sequence = Path(__file__).resolve().with_name("run_route64_generation_lease_sequence.py")
+        cmd = [sys.executable, str(clone / "tool/macos_tun_deadline.py"), sys.executable, str(sequence), str(agent), str(engine)]
+    label = ("ROUTE64 INTEL REAL GENERATION LEASE ACROSS ROOT PROCESS RESTART" if route64_generation_restart else
+             "ROUTE64 INTEL ENCRYPTED IDENTITY CONTENT PIN PREPARE" if route64_content else
              "ROUTE64 INTEL DURABLE SCOPE PROCESS RECOVERY" if route64_durable else
              "ROUTE64 INTEL TARGETED DISCONNECT RECOVERY" if route64_disconnect_only else
              "ROUTE64 AUTHENTICATED IPC FAULT LIFECYCLE" if route64_faults else
@@ -293,11 +318,14 @@ def run(clone, *, route64=False, architecture="x86_64", route64_boundary=False, 
     print(log, end="", flush=True)
     for path in (OLD_HELPER, OLD_DATA, HELPER / "control.sock"):
         absent(path)
-    expected_passes = 4 if route64_faults else 2
+    expected_passes = 4 if (route64_faults or route64_generation_restart) else 2
     if (result.returncode or log.count(PASS) != expected_passes
             or any(log.count(marker) != 1 for marker in markers)):
         raise RuntimeError("exact root Agent and ordinary Engine " + label + " acceptance not proved")
     if route64:
+        if route64_generation_restart:
+            if log.count(ROUTE64_GENERATION_UDP_MARKER) != 2 or any(m in log for m in ROUTE64_KERNEL_MARKERS + ROUTE64_FAULT_MARKERS + ROUTE64_DURABLE_MARKERS + ROUTE64_CONTENT_MARKERS):
+                raise RuntimeError("generation lease restart must prove two real local socket roundtrips without repeating other fixtures")
         if route64_durable:
             before = re.findall(r"ROUTE64_SCOPE_BEFORE_CRASH_SHA256=([0-9a-f]{64})", log)
             after = re.findall(r"ROUTE64_SCOPE_AFTER_ORDINARY_RECOVERY_SHA256=([0-9a-f]{64})", log)
@@ -317,7 +345,9 @@ def run(clone, *, route64=False, architecture="x86_64", route64_boundary=False, 
         # reverse fixture, nor can an unrelated OpenVPN TUN marker count.
         if any(marker in log for marker in MARKERS):
             raise RuntimeError("unexpected OpenVPN fixture ran with Route64")
-        if route64_content:
+        if route64_generation_restart:
+            print("Exact hosted Intel generation-bound actual lease restart and stale owner/connection/fence rejection passed; same persistent generation, no production or external acceptance.", flush=True)
+        elif route64_content:
             print("Exact hosted Intel independently authenticated encrypted identity content pin and stale Prepare rejection with local kernel UDP passed; test-only, not generation, production or real Keychain authorization.", flush=True)
         elif route64_durable:
             print("Exact hosted Intel durable non-secret Route64 scope sidecar and separate ordinary native recovery passed; no production scope replay or external acceptance.", flush=True)
