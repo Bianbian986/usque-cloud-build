@@ -181,8 +181,8 @@ def run(clone, *, route64=False, architecture="x86_64", route64_boundary=False, 
         raise ValueError("targeted disconnect recovery requires explicit isolated Intel-only mode")
     if type(route64_durable) is not bool or (route64_durable and (not route64_ipc or route64_faults or route64_disconnect_only or architecture != "x86_64")):
         raise ValueError("durable scope recovery requires explicit isolated Intel-only mode")
-    if type(route64_kernel) is not bool or (route64_kernel and (not route64 or route64_boundary or (architecture != "arm64" and not (route64_disconnect_only or route64_durable)))):
-        raise ValueError("Route64 kernel requires explicit ARM64 fixture, except distinct Intel recovery targets")
+    if type(route64_kernel) is not bool or (route64_kernel and (not route64 or route64_boundary or (architecture != "arm64" and not (route64_disconnect_only or route64_durable or route64_content)))):
+        raise ValueError("Route64 kernel requires explicit ARM64 fixture, except distinct Intel recovery or content targets")
     if type(route64_ipc) is not bool or (route64_ipc and not route64_kernel):
         raise ValueError("Route64 IPC requires explicit isolated kernel mode")
     if type(route64_faults) is not bool or (route64_faults and not route64_ipc):

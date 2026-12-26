@@ -32,6 +32,7 @@ jobs:
         run: |
           rustup toolchain install 1.97.1 --profile minimal
           rustup target add --toolchain 1.97.1 x86_64-apple-darwin
+      # Explicit Intel content-only kernel guard; other fixture modes stay mutually exclusive.
       - name: Exact extended combination and isolated Intel Route64 authenticated persistent content pin Prepare
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
