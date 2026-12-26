@@ -161,3 +161,14 @@ only that literal and its exact blob pin; no product behavior changes.
 The deadline supervisor invoked administrator recovery after failure.
 The corrected boundary must pass a fresh single hosted run before any
 claim of boundary verification.
+
+Corrected native ARM64 run [51910559243/job 160494617654](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51910559243/job/160494617654)
+at 5ae607a57c4f4532243708cfb516edb83dc2ea61 completed SUCCESS, all job
+steps successful. Decoded log proves the exact boundary patch applied,
+native arm64 Mach-O test and recovery binaries, the exact root negative
+finalization marker, quiet-vault check, strict reverse logical UDP
+mux, root and ordinary-child one pass/zero failures each, and final
+Agent cleanup. This confirms the missing kernel plan hand-off, not
+the positive kernel-utun gate. External WARP, installed App, formal
+release, and actual kernel application UDP remain unverified; no
+production gate was modified.
