@@ -111,3 +111,7 @@ T 是全部 P0 确实通过的交付日，不是承诺日期。签名授权、Gi
 ## 2026-12-26 06:30 验收增量（非发布）
 - [51844053384](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51844053384/job/160281257948) 原日志确认 exact92、普通 Intel App 构建和隔离/签名再次通过。实际 Mach-O 六项：App/FlutterMacOS 两个 framework 声明 10.15；AetherLinkNative、usque-engine、usque-agent、usque-agent-maintenance 四项均为 13.0，超过 13.0 的零项、未声明零项。故现有构建不支持 Monterey 12；仅静态最小版本，不证明 macOS 13 运行兼容性。生产门控仍关闭。
 - 因 Intel 普通包及六组件真实审计均通过，新增一次不同验收目标：macOS 26 Apple Silicon 普通原生包构建、嵌入 ARM64 slice、最低系统和临时签名，实际 native runner uname arm64 守卫，绝不把 Intel 结果当 ARM。保持 92 原补丁、普通用户、无安装/启动、正式发布、外部测试。helper cae891306807c83cafeb791d8973a434c9858650，组合入口 1d1cd5c230cde4776537ea6edc50d73421992da8，独立免费标准 runner 工作流 afd7263ca34ad30a80400561e8d4236eb558a252；如无容量再次零步骤取消，不盲重试。仍需真实系统运行、外部线路、原版共存及正式交付包验收。
+
+## 2026-12-26 08:30 验收增量（非发布）
+- [51858227624](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51858227624/job/160326826745) macOS 26 标准 Apple Silicon runner 实际执行，native arm64 Rust／Flutter 构建通过，6个 Mach-O 组件均有最低系统声明，App 10.15、FlutterMacOS 11.0、四个关键组件 13.0，无超过13.0或未声明项。隔离包标识、普通构建、ad-hoc 签名检查通过；production_capable=false。未安装、启动、真实连接或签名发布。
+- 已有真实 ARM 容量证据，启动独立的普通用户运行验证 [51871456873](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51871456873)，workflow 20ee2ca0a2a0fadb36ea224bc5dc16581bcb1751，复用经过 Intel 验证的 exact92 现有 --verify-mac-arm 模式，仅允许4个当前用户IPC、3个owner生命周期、1个Route64精确反向向量及3个本机OpenVPN UDP/认证测试。原92补丁和生产门控不变；没有 sudo、外部线路、真实账号、安装、发布。按真实原日志判断，不以此次静态构建代替运行验收。
