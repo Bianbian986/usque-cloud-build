@@ -9,7 +9,8 @@ permissions:
   contents: read
 concurrency:
   group: native-combination-intel-route64-content
-  cancel-in-progress: false
+  # Supersede only this isolated candidate when its exact transform changes.
+  cancel-in-progress: true
 jobs:
   hosted-intel-route64:
     if: github.ref == 'refs/heads/dev/usque-native-edition'

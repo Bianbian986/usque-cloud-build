@@ -237,7 +237,7 @@ def run(upstream, compile_candidate=False, compile_linux_portable=False, compile
             git("apply", "--check", faults, cwd=clone)
             git("apply", faults, cwd=clone)
         if verify_mac_intel_route64_content:
-            script = checked_file(ROOT, "tools/apply_route64_persistent_content_ipc_fixture.py", "a1e95d786a4a7836050cd12a385a6fb9a524a352")
+            script = checked_file(ROOT, "tools/apply_route64_persistent_content_ipc_fixture.py", "06afd467a86c4396bd5b04694f93642053836c9c")
             subprocess.run([sys.executable, str(script), str(clone)], check=True)
         if verify_mac_intel_route64_disconnect:
             name, sha = ROUTE64_DISCONNECT
