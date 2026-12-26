@@ -1,0 +1,61 @@
+name: Native edition - isolated persistent identity generation fence
+on:
+  push:
+    branches: [dev/usque-native-edition]
+    paths:
+      - '.github/workflows/usque-route64-identity-generation-fence.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-route64-identity-generation
+  cancel-in-progress: false
+jobs:
+  hosted-linux-generation:
+    if: github.ref == 'refs/heads/dev/usque-native-edition'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GeorgeXie2333/usque-app
+          ref: f0358c5638929e7ad76565fcbdf3a38270498bda
+          path: upstream
+          persist-credentials: false
+      - name: Pinned Rust
+        run: rustup toolchain install 1.97.1 --profile minimal
+      - name: Actual authenticated persistent identity generation and restart
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_ACTIONS" = true
+          test "$(uname -s)" = Linux
+          test "$(id -u)" != 0
+          test "$(git -C upstream rev-parse HEAD)" = f0358c5638929e7ad76565fcbdf3a38270498bda
+          test -z "$(git -C upstream status --porcelain)"
+          patch="$PWD/patches/macos-route64-identity-generation-candidate.patch"
+          test "$(git hash-object "$patch")" = 1560a73d894f2e78663759dff49b0499559d3815
+          cd upstream
+          git apply --check "$patch"
+          git apply "$patch"
+          git add -N .
+          git diff --check
+          cargo +1.97.1 check --locked -p usque-platform
+          echo 'Ordinary platform compile passed; generation candidate not built outside tests.'
+          cargo +1.97.1 test --locked -p usque-platform --lib macos_keychain::sealed::generation_candidate::tests::route64_identity_generation_atomic_restart_no_aba -- --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/route64-generation.log"
+          for action in reopen edit restore rewrite delete recreate; do
+            grep -F "separate process $action: one actual test passed" "$RUNNER_TEMP/route64-generation.log"
+          done
+          grep -F 'actual A-B-A record restoration rejected both older generation pins' "$RUNNER_TEMP/route64-generation.log"
+          grep -F 'deletion tombstone and independent recreation retained epoch and advanced generation' "$RUNNER_TEMP/route64-generation.log"
+          grep -F 'generation overflow and sealed tamper fail closed; legacy read cannot create a generation' "$RUNNER_TEMP/route64-generation.log"
+          grep -F 'isolated temporary generation vaults and keys removed' "$RUNNER_TEMP/route64-generation.log"
+          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/route64-generation.log"
+          echo 'Test-only authenticated identity generations, not production lease authorization, real Keychain, external endpoint or whole vault rollback resistance.'

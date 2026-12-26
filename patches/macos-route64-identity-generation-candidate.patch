@@ -1,0 +1,348 @@
+diff --git a/crates/usque-platform/src/macos_keychain/sealed.rs b/crates/usque-platform/src/macos_keychain/sealed.rs
+--- a/crates/usque-platform/src/macos_keychain/sealed.rs
++++ b/crates/usque-platform/src/macos_keychain/sealed.rs
+@@ -300,6 +300,8 @@
+     keychain: Box<dyn KeychainStore>,
+     directory: Option<PathBuf>,
+     key: Option<Key>,
++    #[cfg(test)]
++    generation_candidate: bool,
+ }
+ 
+ impl SealedKeychain {
+@@ -308,6 +310,8 @@
+             keychain,
+             directory,
+             key: None,
++            #[cfg(test)]
++            generation_candidate: false,
+         }
+     }
+ 
+@@ -424,6 +428,8 @@
+ impl KeychainStore for SealedKeychain {
+     fn get(&mut self, account: &str) -> Result<Option<Bytes>, VaultError> {
+         check_account(account)?;
++        #[cfg(test)]
++        if self.generation_candidate && generation_candidate::reserved(account) { return Err(invalid()); }
+         match self.read()?.lookup(account) {
+             Lookup::Value(value) => return Ok(Some(value)),
+             Lookup::Retired => return Ok(None),
+@@ -451,10 +457,16 @@
+ 
+     fn put(&mut self, account: &str, value: &[u8]) -> Result<(), VaultError> {
+         check_account(account)?;
++        #[cfg(test)]
++        if self.generation_candidate && generation_candidate::reserved(account) { return Err(invalid()); }
+         if value.len() > MAX_VALUE_BYTES {
+             return Err(VaultError::InvalidSecretSize);
+         }
++        #[cfg(test)]
++        let use_generation = self.generation_candidate;
+         let first = self.update(true, |contents| {
++            #[cfg(test)]
++            if use_generation { generation_candidate::on_write(contents, account)?; }
+             let first = !contents.records.contains_key(account);
+             contents.retired.remove(account);
+             contents
+@@ -471,13 +483,21 @@
+ 
+     fn delete(&mut self, account: &str) -> Result<(), VaultError> {
+         check_account(account)?;
++        #[cfg(test)]
++        if self.generation_candidate && generation_candidate::reserved(account) { return Err(invalid()); }
+         // Explicit deletion honors the caller's interaction policy for the
+         // old item. If it stays, a tombstone keeps it from coming back.
+         let legacy = self.keychain.delete(account);
+         let retire = legacy.is_err();
++        #[cfg(test)]
++        let use_generation = self.generation_candidate;
+         if retire || read_sealed(&self.directory()?)?.is_some() {
+             self.update(retire, |contents| {
+                 let mut changed = contents.records.remove(account).is_some();
++                #[cfg(test)]
++                if use_generation {
++                    changed |= generation_candidate::on_delete(contents, account, changed)?;
++                }
+                 changed |= if retire {
+                     contents.retired.insert(account.to_owned())
+                 } else {
+@@ -491,6 +511,9 @@
+ }
+ 
+ #[cfg(test)]
++mod generation_candidate;
++
++#[cfg(test)]
+ mod tests {
+     use super::*;
+ 
+diff --git a/crates/usque-platform/src/macos_keychain/sealed/generation_candidate.rs b/crates/usque-platform/src/macos_keychain/sealed/generation_candidate.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/usque-platform/src/macos_keychain/sealed/generation_candidate.rs
+@@ -0,0 +1,264 @@
++//! Isolated candidate for non-reusable identity generations in the authenticated
++//! sealed map. Existing production writers do not opt in. Backward readers
++//! preserve unknown keys, but they cannot enforce generation changes; never use
++//! this for authorization until all writers, migration and rollback policy agree.
++use super::*;
++use uuid::Uuid;
++
++const SUFFIX: &str = "/identity-generation-v1";
++const HEADER: &[u8] = b"UsqueIdentityGeneration\x01";
++const ENCODED_LEN: usize = HEADER.len() + 16 + 8 + 1;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct Generation {
++    epoch: [u8; 16],
++    count: u64,
++    active: bool,
++}
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct IdentityPin {
++    id: Uuid,
++    generation: Generation,
++}
++
++fn generation_name(account: &str) -> Option<String> {
++    let text = account.strip_suffix("/identity-v1")?;
++    let id = Uuid::parse_str(text).ok()?;
++    if id.is_nil() || id.to_string() != text { return None; }
++    Some(format!("{id}{SUFFIX}"))
++}
++pub(super) fn reserved(account: &str) -> bool {
++    account.ends_with(SUFFIX)
++}
++
++impl Generation {
++    fn decode(bytes: &[u8]) -> Result<Self, VaultError> {
++        if bytes.len() != ENCODED_LEN || !bytes.starts_with(HEADER) { return Err(invalid()); }
++        let base = HEADER.len();
++        let epoch: [u8; 16] = bytes[base..base+16].try_into().map_err(|_| invalid())?;
++        let count = u64::from_be_bytes(bytes[base+16..base+24].try_into().map_err(|_| invalid())?);
++        let active = match bytes[base+24] { 0 => false, 1 => true, _ => return Err(invalid()) };
++        if epoch == [0; 16] || count == 0 { return Err(invalid()); }
++        Ok(Self { epoch, count, active })
++    }
++    fn encode(self) -> Bytes {
++        let mut bytes = Zeroizing::new(Vec::with_capacity(ENCODED_LEN));
++        bytes.extend_from_slice(HEADER);
++        bytes.extend_from_slice(&self.epoch);
++        bytes.extend_from_slice(&self.count.to_be_bytes());
++        bytes.push(u8::from(self.active));
++        bytes
++    }
++}
++fn generation(contents: &Contents, name: &str) -> Result<Option<Generation>, VaultError> {
++    match contents.lookup(name) {
++        Lookup::Value(bytes) => Ok(Some(Generation::decode(&bytes)?)),
++        Lookup::Unknown => Ok(None),
++        Lookup::Retired => Err(invalid()),
++    }
++}
++fn next(current: Option<Generation>, active: bool) -> Result<Generation, VaultError> {
++    match current {
++        Some(g) => Ok(Generation { count: g.count.checked_add(1).ok_or_else(invalid)?, active, ..g }),
++        None => {
++            let mut epoch = [0;16];
++            SystemRandom::new().fill(&mut epoch).map_err(|_| invalid())?;
++            if epoch == [0;16] { return Err(invalid()); }
++            Ok(Generation { epoch, count: 1, active })
++        }
++    }
++}
++// These functions modify the exact Contents being committed with the packed
++// record. Failure aborts the single locked AEAD write, not a second sidecar.
++pub(super) fn on_write(contents: &mut Contents, account: &str) -> Result<(), VaultError> {
++    let Some(name) = generation_name(account) else { return Ok(()); };
++    let updated = next(generation(contents, &name)?, true)?;
++    contents.records.insert(name, updated.encode());
++    Ok(())
++}
++pub(super) fn on_delete(contents: &mut Contents, account: &str, was_present: bool) -> Result<bool, VaultError> {
++    let Some(name) = generation_name(account) else { return Ok(false); };
++    let current = generation(contents, &name)?;
++    if !was_present && current.is_none_or(|g| !g.active) { return Ok(false); }
++    let updated = next(current, false)?;
++    // Retain this as an independent authenticated record, not a deleted item.
++    // Recreation must advance the previous epoch/counter.
++    contents.records.insert(name, updated.encode());
++    Ok(true)
++}
++fn snapshot(backend: &mut SealedKeychain, id: Uuid) -> Result<IdentityPin, VaultError> {
++    if !backend.generation_candidate || id.is_nil() { return Err(invalid()); }
++    let directory = backend.directory()?;
++    let key = backend.key(false)?;
++    let _guard = lock(&directory)?;
++    let sealed = read_sealed(&directory)?.ok_or_else(invalid)?;
++    let contents = open(&key, &sealed)?;
++    let account = format!("{id}/identity-v1");
++    if !matches!(contents.lookup(&account), Lookup::Value(_)) { return Err(invalid()); }
++    let g = generation(&contents, &generation_name(&account).ok_or_else(invalid)?)?
++        .filter(|g| g.active).ok_or_else(invalid)?;
++    Ok(IdentityPin { id, generation: g })
++}
++fn current(backend: &mut SealedKeychain, pin: IdentityPin) -> Result<bool, VaultError> {
++    Ok(snapshot(backend, pin.id)? == pin)
++}
++
++mod tests {
++    use super::*;
++    use super::super::super::{account::AccountKeychain, SecretRecord};
++    use std::process::Command;
++
++    struct TemporaryKeyHolder(PathBuf);
++    impl KeychainStore for TemporaryKeyHolder {
++        fn get(&mut self, name: &str) -> Result<Option<Bytes>, VaultError> {
++            if name != KEY_ACCOUNT { return Ok(None); }
++            match fs::read(&self.0) {
++                Ok(bytes) => Ok(Some(Zeroizing::new(bytes))),
++                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
++                Err(e) => Err(storage(e)),
++            }
++        }
++        fn add(&mut self, name: &str, value: &[u8]) -> Result<(), VaultError> {
++            assert_eq!(name, KEY_ACCOUNT);
++            let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600)
++                .custom_flags(OPEN_FLAGS).open(&self.0).map_err(storage)?;
++            f.write_all(value).map_err(storage)?;
++            f.sync_all().map_err(storage)
++        }
++        fn put(&mut self, _: &str, _: &[u8]) -> Result<(), VaultError> { Err(invalid()) }
++        fn delete(&mut self, name: &str) -> Result<(), VaultError> {
++            assert_ne!(name, KEY_ACCOUNT); Ok(())
++        }
++    }
++    fn vault(dir: &Path, enabled: bool) -> SealedKeychain {
++        let mut v = SealedKeychain::new(Box::new(TemporaryKeyHolder(dir.join("fixture-key"))),
++            Some(dir.to_owned()));
++        v.generation_candidate = enabled;
++        v
++    }
++    fn account(dir: &Path, enabled: bool) -> AccountKeychain {
++        AccountKeychain::new(Box::new(vault(dir, enabled)), Some(dir.to_owned()))
++    }
++    fn fields(token: &[u8]) -> Vec<(SecretRecord, Bytes)> {
++        super::super::super::account::FIELDS.into_iter().map(|field| (
++            field, Zeroizing::new(if field == SecretRecord::AccessToken {
++                token.to_vec()
++            } else { field.key().as_bytes().to_vec() }))).collect()
++    }
++    fn marker(dir: &Path, id: Uuid) -> Generation {
++        let mut v = vault(dir, true);
++        generation(&v.read().unwrap(), &format!("{id}{SUFFIX}")).unwrap().unwrap()
++    }
++    #[test]
++    #[ignore = "subprocess only, started by isolated parent with dedicated temporary vault"]
++    fn route64_generation_editor() {
++        let dir = PathBuf::from(std::env::var_os("USQUE_GENERATION_FIXTURE_DIR").unwrap());
++        let id: Uuid = std::env::var("USQUE_GENERATION_FIXTURE_ID").unwrap().parse().unwrap();
++        let action = std::env::var("USQUE_GENERATION_FIXTURE_ACTION").unwrap();
++        let mut writer = account(&dir, true);
++        let token = format!("{id}/{}", SecretRecord::AccessToken.key());
++        match action.as_str() {
++            "reopen" => { assert!(snapshot(&mut vault(&dir, true), id).is_ok()); },
++            "edit" => writer.put(&token, b"generation-test-B").unwrap(),
++            "restore" => writer.put(&token, b"generation-test-A").unwrap(),
++            "rewrite" => writer.replace_identity(id, fields(b"generation-test-A")).unwrap(),
++            "delete" => writer.delete_identity(id).unwrap(),
++            "recreate" => writer.replace_identity(id, fields(b"generation-test-A")).unwrap(),
++            _ => panic!("unexpected isolated generation editor action"),
++        }
++        println!("independent generation process {action} completed");
++    }
++    #[test]
++    fn route64_identity_generation_atomic_restart_no_aba() {
++        let dir = tempfile::tempdir().unwrap();
++        let scope = dir.path();
++        let id = Uuid::new_v4();
++        let mut original = account(scope, true);
++        original.replace_identity(id, fields(b"generation-test-A")).unwrap();
++        let field = format!("{id}/{}", SecretRecord::AccessToken.key());
++        assert_eq!(original.get(&field).unwrap().unwrap().as_slice(), b"generation-test-A");
++        let a = snapshot(&mut vault(scope, true), id).unwrap();
++        assert_eq!(a.generation.count, 1);
++        let child = |action: &str| {
++            let result = Command::new(std::env::current_exe().unwrap()).args([
++                "--exact", "macos_keychain::sealed::generation_candidate::tests::route64_generation_editor",
++                "--ignored", "--nocapture"])
++                .env("USQUE_GENERATION_FIXTURE_DIR", scope)
++                .env("USQUE_GENERATION_FIXTURE_ID", id.to_string())
++                .env("USQUE_GENERATION_FIXTURE_ACTION", action).output().unwrap();
++            let stdout = String::from_utf8(result.stdout).unwrap();
++            assert!(result.status.success(), "independent generation subprocess failed");
++            assert!(stdout.contains("1 passed; 0 failed"));
++            assert!(stdout.contains(&format!("independent generation process {action} completed")));
++            println!("separate process {action}: one actual test passed");
++        };
++        child("reopen");
++        assert!(current(&mut vault(scope, true), a).unwrap());
++        child("edit");
++        assert!(!current(&mut vault(scope, true), a).unwrap());
++        let b = snapshot(&mut vault(scope, true), id).unwrap();
++        assert_eq!(b.generation.epoch, a.generation.epoch);
++        assert_eq!(b.generation.count, 2);
++        child("restore");
++        assert_eq!(account(scope, true).get(&field).unwrap().unwrap().as_slice(), b"generation-test-A");
++        assert!(!current(&mut vault(scope, true), a).unwrap());
++        assert!(!current(&mut vault(scope, true), b).unwrap());
++        let restored = snapshot(&mut vault(scope, true), id).unwrap();
++        assert_eq!(restored.generation.count, 3);
++        println!("actual A-B-A record restoration rejected both older generation pins");
++        child("rewrite");
++        assert!(!current(&mut vault(scope, true), restored).unwrap());
++        let last = snapshot(&mut vault(scope, true), id).unwrap();
++        assert_eq!(last.generation.count, 4);
++        child("delete");
++        assert!(snapshot(&mut vault(scope, true), id).is_err());
++        let deleted = marker(scope, id);
++        assert!(!deleted.active);
++        assert_eq!(deleted.epoch, a.generation.epoch);
++        assert_eq!(deleted.count, 5);
++        child("recreate");
++        let rebuilt = snapshot(&mut vault(scope, true), id).unwrap();
++        assert_eq!(rebuilt.generation.epoch, a.generation.epoch);
++        assert_eq!(rebuilt.generation.count, 6);
++        assert!(!current(&mut vault(scope, true), a).unwrap());
++        assert!(!current(&mut vault(scope, true), last).unwrap());
++        println!("deletion tombstone and independent recreation retained epoch and advanced generation");
++        // Force the authenticated generation to its terminal counter; the
++        // proposed packed edit must fail and leave the sealed bytes unchanged.
++        let name = format!("{id}{SUFFIX}");
++        vault(scope, true).update(false, |contents| {
++            contents.records.insert(name, Generation { count: u64::MAX, ..rebuilt.generation }.encode());
++            Ok(((), true))
++        }).unwrap();
++        let path = scope.join(FILE_NAME);
++        let before = fs::read(&path).unwrap();
++        assert!(account(scope, true).put(&field, b"must-not-replace").is_err());
++        assert_eq!(fs::read(&path).unwrap(), before);
++        assert_eq!(account(scope, true).get(&field).unwrap().unwrap().as_slice(), b"generation-test-A");
++        let mut damaged = before.clone();
++        *damaged.last_mut().unwrap() ^= 1;
++        fs::write(&path, damaged).unwrap();
++        assert!(snapshot(&mut vault(scope, true), id).is_err());
++        fs::write(&path, before).unwrap();
++        // A legacy vault is readable but is never silently authorized by
++        // fabricating a generation during a read.
++        let legacy = tempfile::tempdir().unwrap();
++        account(legacy.path(), false).replace_identity(id, fields(b"legacy-synthetic")).unwrap();
++        let old_bytes = fs::read(legacy.path().join(FILE_NAME)).unwrap();
++        assert!(snapshot(&mut vault(legacy.path(), true), id).is_err());
++        assert_eq!(fs::read(legacy.path().join(FILE_NAME)).unwrap(), old_bytes);
++        account(legacy.path(), true).replace_identity(id, fields(b"explicit-generation-write")).unwrap();
++        let fresh = snapshot(&mut vault(legacy.path(), true), id).unwrap();
++        assert_eq!(fresh.generation.count, 1);
++        assert_ne!(fresh.generation.epoch, a.generation.epoch);
++        assert!(!current(&mut vault(legacy.path(), true), a).unwrap());
++        println!("generation overflow and sealed tamper fail closed; legacy read cannot create a generation");
++        drop(original);
++        let removed = scope.to_owned();
++        let removed_legacy = legacy.path().to_owned();
++        dir.close().unwrap();
++        legacy.close().unwrap();
++        assert!(!removed.exists() && !removed_legacy.exists());
++        println!("isolated temporary generation vaults and keys removed");
++    }
++}
