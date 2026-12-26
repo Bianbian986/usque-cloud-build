@@ -487,3 +487,25 @@ LowerHex. The isolated fixture now renders exactly two hexadecimal digits
 per digest byte; SHA256 algorithm and byte-equality requirement are unchanged.
 No root crash/recovery test ran first time, so no runtime claim. A single
 corrected standard Intel run is warranted.
+
+Corrected durable [51938468681/job 160583334476](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51938468681/job/160583334476)
+at bc8093761d9824b7a90daf98cb2e07395bfac713 completed SUCCESS, every job
+step successful. Raw decoded logs verify exact DURABLE patch, ordinary
+Engine/Agent compile and gated Prepare, native x86_64 fixture and ordinary
+recovery binaries, durable non-secret intent before authenticated Prepare,
+actual committed kernel descriptor, exact audited child abruptly killed
+without Release/Disconnect and active native journals left for independent
+ordinary recovery. The first root stage passed one test/zero failures.
+The separate ordinary non-test Agent recovery process returned success,
+then independent fresh root verifier read the actual clean native journals,
+original physical network snapshot and the unchanged committed sidecar.
+Both full envelope SHA256 markers exactly matched
+`96881e9d492a882f1ae84516add6aa99d83d0cc7e42455cf6b37a89b5b5e741a`;
+invalid schema/revision/recursive/unknown-field trials did not overwrite
+it, and only then was the sidecar retired. New root verifier exactly one
+pass, zero fail. The deliberately killed ordinary Engine was not counted
+as a test pass. This proves separate non-secret sidecar compatibility with
+the actual ordinary recovery executable of this exact test tree; it is
+not compatibility with a previously installed released version, production
+scope reactivation, actual Keychain revision API, external provider or
+release approval.
