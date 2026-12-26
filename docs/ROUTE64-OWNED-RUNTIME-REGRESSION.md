@@ -415,3 +415,23 @@ original ARM64 complete lifecycle guard stays intact. Any Intel success is
 supplementary evidence, NOT a replacement for the ARM64 consecutive
 three-cycle gate. Nothing touches an external provider or production
 authorization.
+
+Targeted Intel [51933247351/job 160566873994](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51933247351/job/160566873994)
+at cf4b3abd1dfc2bb5cb527df2e726d791e9ad209c completed SUCCESS, all
+job steps successful. Decoded raw log proves exact IPC/fault/Disconnect
+patch application, ordinary Engine/Agent compile still release-gated,
+native x86_64 fixture and recovery binaries, actual authenticated Prepare
+and root kernel Commit, real Disconnect returning the injected route
+restore failure with durable native receipts and verified protection
+retained, the ordinary Engine closing its real owner stream, actual
+Service.lost handler recovery and idempotent repeated administrator
+recovery. Root and ordinary child each exactly one pass/zero failures,
+clean native journal and exact original network snapshot verified. The
+runner forbids prior startup-cancel/outer-loss and success-UDP markers;
+only the previously missing Disconnect case ran. Combined with actual
+ARM64 first-run cancel and outer-loss evidence, all three individual
+fault cases are demonstrated. The complete **three consecutive ARM64**
+fault lifecycle remains unverified because corrected ARM job
+160559026210 cancelled before execution. Do not call mixed-architecture
+individual evidence full ARM lifecycle, external provider or production
+acceptance.
