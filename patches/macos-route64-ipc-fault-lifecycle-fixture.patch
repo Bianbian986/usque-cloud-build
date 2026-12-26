@@ -1,0 +1,435 @@
+diff --git a/crates/usque-agent/src/macos/backend.rs b/crates/usque-agent/src/macos/backend.rs
+--- a/crates/usque-agent/src/macos/backend.rs
++++ b/crates/usque-agent/src/macos/backend.rs
+@@ -258,8 +258,10 @@
+     #[cfg(test)]
+     route64_expected_caller: Option<(super::transaction::Owner, uuid::Uuid)>,
+     #[cfg(test)]
+     route64_ipc_scope: Option<Route64IpcFixtureScope>,
++    #[cfg(test)]
++    route64_restore_fault_once: bool,
+     device: Option<Utun>,
+     leases: BTreeMap<u64, PhysicalSocket>,
+     next_lease: u64,
+     active: bool,
+@@ -294,8 +296,10 @@
+             #[cfg(test)]
+             route64_expected_caller: None,
+             #[cfg(test)]
+             route64_ipc_scope: None,
++            #[cfg(test)]
++            route64_restore_fault_once: false,
+             device: None,
+             leases: BTreeMap::new(),
+             next_lease: 0,
+             active: false,
+@@ -398,8 +402,38 @@
+         if self.route64_ipc_scope.as_mut().is_some_and(|scope| !scope.record_kernel(index)) { return Err(unavailable()); }
+         Ok(())
+     }
++    // Fault injection only in the actual disposable authenticated IPC
++    // fixture. Shut down the shared exact socket description without
++    // revoking its PF receipt; the worker must observe the real outer loss
++    // and release its own lease. No unrelated socket is touched.
+     #[cfg(test)]
++    pub(super) fn inject_route64_ipc_outer_loss(&mut self, fence: Fence, id: u64) -> io::Result<()> {
++        self.check(fence)?;
++        if std::env::var("USQUE_ROUTE64_PEER_MODE").as_deref() != Ok("kernel-ipc")
++            || self.route64_ipc_scope.is_none() || self.leases.len() != 1 || !self.active
++            || self.receipts.as_ref().is_none_or(|r| r.interface.is_none()) {
++            return Err(unavailable());
++        }
++        self.verify_protection()?;
++        self.leases.get(&id).ok_or_else(unavailable)?.shutdown()
++    }
++    // Refuse one real route restoration attempt before mutation, leaving
++    // the durable native route/PF receipts for the normal lost-owner retry.
++    // This deliberately injects a test error, not a real host route conflict.
++    #[cfg(test)]
++    pub(super) fn arm_route64_disconnect_recovery_fixture(&mut self, fence: Fence) -> io::Result<()> {
++        self.check(fence)?;
++        if std::env::var("USQUE_ROUTE64_PEER_MODE").as_deref() != Ok("kernel-ipc")
++            || self.route64_ipc_scope.is_none() || !self.leases.is_empty() || self.route64_restore_fault_once
++            || self.receipts.as_ref().is_none_or(|r| r.interface.is_none() || r.routes.is_empty()) {
++            return Err(unavailable());
++        }
++        self.verify_protection()?;
++        self.route64_restore_fault_once = true;
++        Ok(())
++    }
++    #[cfg(test)]
+     pub(super) fn record_route64_ipc_commit(&mut self) -> io::Result<()> {
+         if self.route64_ipc_scope.as_mut().is_some_and(|scope| !scope.record_commit()) { return Err(unavailable()); }
+         Ok(())
+     }
+@@ -1300,8 +1334,15 @@
+         self.active_probe_lease = None;
+         Ok(())
+     }
+     fn restore_and_verify(&mut self, fence: Fence, step: Step) -> io::Result<()> {
+         #[cfg(test)]
++        if step == Step::Routes && self.route64_restore_fault_once {
++            self.route64_restore_fault_once = false;
++            self.check(fence)?;
++            if self.route64_ipc_scope.is_none() { return Err(unavailable()); }
++            return Err(io::Error::other("fixture injected exact Route64 route restore failure before mutation"));
++        }
++        #[cfg(test)]
+         if self.standalone_stage.is_some_and(|scope| scope.fence != fence) || self.route64_stage.is_some_and(|(expected, _)| expected != fence) {
+             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "wrong standalone recovery fence"));
+         }
+diff --git a/crates/usque-agent/src/macos/backend/tests.rs b/crates/usque-agent/src/macos/backend/tests.rs
+--- a/crates/usque-agent/src/macos/backend/tests.rs
++++ b/crates/usque-agent/src/macos/backend/tests.rs
+@@ -128,8 +128,9 @@
+         route64_stage: None,
+         route64_expected_wire: None,
+         route64_expected_caller: None,
+         route64_ipc_scope: None,
++        route64_restore_fault_once: false,
+         device: None,
+         leases: BTreeMap::new(),
+         next_lease: 0,
+         active: false,
+diff --git a/crates/usque-engine/src/macos_agent/request_tests.rs b/crates/usque-engine/src/macos_agent/request_tests.rs
+--- a/crates/usque-engine/src/macos_agent/request_tests.rs
++++ b/crates/usque-engine/src/macos_agent/request_tests.rs
+@@ -1606,8 +1606,11 @@
+     let mode = std::env::var("USQUE_ROUTE64_PEER_MODE").unwrap_or_else(|_| "echo".to_owned());
+     assert!(matches!(mode.as_str(), "echo" | "reverse" | "kernel" | "kernel-ipc"));
+     let ipc = mode == "kernel-ipc";
+     let kernel = mode == "kernel" || ipc;
+     let reverse = mode != "echo";
++    let fault = std::env::var("USQUE_ROUTE64_FAULT_MODE").unwrap_or_else(|_| "none".to_owned());
++    assert!(matches!(fault.as_str(), "none" | "cancel" | "outer-loss" | "disconnect"));
++    assert!(fault == "none" || ipc);
+     let peer_fd: i32 = std::env::var("USQUE_ROUTE64_PEER_FD").unwrap().parse().unwrap();
+     // SAFETY: root fixture passes only the dedicated UDP descriptor through exec.
+     let peer = std::net::UdpSocket::from(unsafe { OwnedFd::from_raw_fd(peer_fd) });
+@@ -1663,9 +1666,31 @@
+     socket.set_nonblocking(true).unwrap();
+     peer.connect(local).await.unwrap();
+     let socket = tokio::net::UdpSocket::from_std(socket).unwrap();
+     let generation = fence.network;
+     let stop = CancellationToken::new();
++    if fault == "cancel" {
++        // Hold the real local peer silent. Only after observing the actual
++        // encrypted WireGuard initiation on its socket do we cancel the
++        // in-flight owner startup. No H3, Configure, OpenTun or Commit.
++        let trigger = stop.clone();
++        let observed = tokio::spawn(async move {
++            let mut packet = [0u8; 2048];
++            let count = timeout(Duration::from_secs(3), peer.recv(&mut packet)).await.unwrap().unwrap();
++            assert!(count >= 4 && packet[..4] == [1, 0, 0, 0]);
++            trigger.cancel();
++        });
++        let result = timeout(Duration::from_secs(8), Route64FrontSession::start(
++            profile, socket, lease, generation, inner_local.port(), stop.clone())).await.unwrap();
++        assert!(result.is_err() && stop.is_cancelled());
++        observed.await.unwrap();
++        timeout(Duration::from_secs(5), released).await.unwrap().unwrap().unwrap();
++        client.empty(Operation::Disconnect(fence)).await.unwrap();
++        assert!(clean(&client.status().await.unwrap()));
++        client.abandon();
++        eprintln!("real Route64 startup cancelled after observed outer handshake and exact grant cleanup");
++        return;
++    }
+     let halt_peer = CancellationToken::new();
+     let peer_cancel = halt_peer.clone();
+     let actor = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+         if kernel {
+@@ -1736,9 +1761,38 @@
+             let pump = crate::macos_tun_io::spawn_with(
+                 crate::macos_tun_io::ScopedRoute64KernelTransport(io), fd, cancellation.clone(), failure,
+             ).await.unwrap();
+             let app = tokio::net::UdpSocket::bind("172.16.0.2:1234").await.unwrap();
++            if fault == "outer-loss" {
++                // The root fixture responds to this actual Status only after
++                // shutting down the shared exact physical socket description.
++                // There is no permit replacement or new socket authorization.
++                let status = client.status().await.unwrap();
++                assert_eq!(status.fence.as_ref(), Some(&fence));
++                let _ = app.send_to(&[1,2,3], "172.16.0.3:5678").await;
++                let mut response = [0u8; 64];
++                assert!(timeout(Duration::from_secs(1), app.recv_from(&mut response)).await.is_err());
++                timeout(Duration::from_secs(8), async {
++                    loop {
++                        if owned.runtime.failure().is_some() { break; }
++                        tokio::time::sleep(Duration::from_millis(20)).await;
++                    }
++                }).await.expect("outer socket loss did not reach owned data-plane failure");
++                drop(app);
++                cancellation.cancel();
++                timeout(Duration::from_secs(3), pump).await.unwrap().unwrap();
++                owned.runtime.detach_tun();
++                eprintln!("actual Route64 outer socket loss reached data plane; ordinary UDP received no reply");
++            } else if fault == "disconnect" {
++                // Exercise native recovery with a real committed kernel plan,
++                // not another successful UDP test. Workers/pump join first.
++                drop(app);
++                cancellation.cancel();
++                timeout(Duration::from_secs(3), pump).await.unwrap().unwrap();
++                assert!(observed.borrow().is_none());
++                owned.runtime.detach_tun();
++            } else {
+             app.send_to(&[1,2,3], "172.16.0.3:5678").await.unwrap();
+             let mut packet = [0u8; 64];
+             let (count, source) = timeout(Duration::from_secs(5), app.recv_from(&mut packet)).await.unwrap().unwrap();
+             assert_eq!(source, "172.16.0.3:5678".parse().unwrap());
+             assert_eq!(&packet[..count], &[4,5,6]);
+@@ -1749,8 +1803,9 @@
+             timeout(Duration::from_secs(3), pump).await.unwrap().unwrap();
+             assert!(observed.borrow().is_none());
+             owned.runtime.detach_tun();
+             eprintln!("ordinary application received reverse Route64 UDP through kernel utun and shared Darwin pump");
++            }
+         } else {
+         let mut io = owned.runtime.attach_tun().unwrap();
+         let request = usque_transport::route64_fixture::reverse_udp_request();
+         let expected = usque_transport::route64_fixture::reverse_udp_reply();
+@@ -1775,10 +1830,18 @@
+         drop(io);
+         owned.runtime.detach_tun();
+         }
+         assert!(owned.shutdown(generation + 1).await.is_err());
+-        timeout(Duration::from_secs(5), owned.shutdown(generation)).await.unwrap().unwrap();
+-        owned.shutdown(generation).await.unwrap();
++        if fault == "outer-loss" {
++            // A real outer worker error is terminal, even if all native
++            // receipts can subsequently be cleaned. Never label it success.
++            assert!(timeout(Duration::from_secs(5), owned.shutdown(generation)).await.unwrap().is_err());
++            assert!(timeout(Duration::from_secs(5), owned.shutdown(generation)).await.unwrap().is_err());
++            eprintln!("Route64 outer worker failure stayed terminal on repeated owner shutdown");
++        } else {
++            timeout(Duration::from_secs(5), owned.shutdown(generation)).await.unwrap().unwrap();
++            owned.shutdown(generation).await.unwrap();
++        }
+         if !kernel { eprintln!("ordinary Engine accepted exact reverse UDP through owned logical Route64 packet mux"); }
+     } else {
+         let mut slot = crate::route64_front_slot::FrontSlot::default();
+         assert!(slot.publish(owner, generation).is_ok());
+@@ -1799,9 +1862,22 @@
+     // Await the actual asynchronous root Agent ReleaseSocket acknowledgement.
+     timeout(Duration::from_secs(5), released).await.unwrap().unwrap().unwrap();
+     halt_peer.cancel();
+-    assert_eq!(timeout(Duration::from_secs(2), actor).await.unwrap().unwrap(), if reverse { (1, 1) } else { (1, 0) });
+-    client.empty(Operation::Disconnect(fence)).await.unwrap();
+-    assert!(clean(&client.status().await.unwrap()));
+-    client.abandon();
+-    eprintln!("ordinary Engine verified authenticated Route64 WG/H3 IP roundtrip and real Agent cleanup");
++    let expected = if fault == "outer-loss" || fault == "disconnect" { (0, 0) } else if reverse { (1, 1) } else { (1, 0) };
++    assert_eq!(timeout(Duration::from_secs(2), actor).await.unwrap().unwrap(), expected);
++    if fault == "disconnect" {
++        // A failed native Disconnect must not be presented as clean; the
++        // actual client closes its owner stream on the real failure response.
++        assert!(client.empty(Operation::Disconnect(fence)).await.is_err());
++        client.abandon();
++        eprintln!("ordinary Engine observed real disconnect failure and closed owner stream");
++    } else {
++        client.empty(Operation::Disconnect(fence)).await.unwrap();
++        assert!(clean(&client.status().await.unwrap()));
++        client.abandon();
++        if fault == "outer-loss" {
++            eprintln!("real Route64 outer loss recovered native state with no replacement dial");
++        } else {
++            eprintln!("ordinary Engine verified authenticated Route64 WG/H3 IP roundtrip and real Agent cleanup");
++        }
++    }
+ }
+diff --git a/crates/usque-agent/src/macos/server.rs b/crates/usque-agent/src/macos/server.rs
+--- a/crates/usque-agent/src/macos/server.rs
++++ b/crates/usque-agent/src/macos/server.rs
+@@ -1736,8 +1736,28 @@
+     #[cfg(feature = "macos-test-tun")]
+     #[test]
+     #[ignore = "root-owned Route64 Agent and ordinary Engine test; disposable hosted macOS only"]
+     fn route64_real_root_agent_engine_dispatch() -> io::Result<()> {
++        run_route64_root_fixture("none", false)
++    }
++
++    #[cfg(feature = "macos-test-tun")]
++    #[test]
++    #[ignore = "root-owned Route64 fault lifecycle; disposable hosted macOS only"]
++    fn route64_ipc_fault_lifecycle_real_root_and_engine() -> io::Result<()> {
++        if std::env::var("USQUE_ROUTE64_PEER_MODE").as_deref() != Ok("kernel-ipc") { return Err(denied()); }
++        // Consecutive independent operation fences and audited ordinary child
++        // processes in the SAME isolated native namespace. Each cycle must
++        // prove real cleanup before the next journal is reopened.
++        for (i, fault) in ["cancel", "outer-loss", "disconnect"].into_iter().enumerate() {
++            run_route64_root_fixture(fault, i != 0)?;
++        }
++        eprintln!("three consecutive real authenticated Route64 fault cycles reopened the cleaned native namespace");
++        Ok(())
++    }
++
++    #[cfg(feature = "macos-test-tun")]
++    fn run_route64_root_fixture(fault: &str, reuse_clean_namespace: bool) -> io::Result<()> {
+         use std::net::{SocketAddr, UdpSocket};
+         use std::os::fd::AsRawFd;
+         use std::os::unix::process::CommandExt;
+         use std::process::{Child, Command};
+@@ -1760,9 +1780,11 @@
+         };
+         let mode = std::env::var("USQUE_ROUTE64_PEER_MODE").unwrap_or_else(|_| "echo".to_owned());
+         check(matches!(mode.as_str(), "echo" | "reverse" | "kernel" | "kernel-ipc"), "unknown Route64 fixture mode")?;
+         let ipc = mode == "kernel-ipc";
+         let kernel = mode == "kernel" || ipc;
++        check(matches!(fault, "none" | "cancel" | "outer-loss" | "disconnect")
++            && (fault == "none" || ipc) && (!reuse_clean_namespace || ipc), "invalid Route64 fault mode")?;
+         let uid = ordinary_id("SUDO_UID")?;
+         let gid = ordinary_id("SUDO_GID")?;
+         let binary = std::env::var_os("USQUE_REAL_ENGINE_TEST_BINARY")
+             .ok_or_else(|| io::Error::other("missing Engine test executable"))?;
+@@ -1775,12 +1797,14 @@
+ 
+         // Initialization is allowed only in the fresh dedicated namespace
+         // prepared by the hosted-runner workflow, not an existing installation.
+-        check(!Path::new(super::super::JOURNAL_PATH).exists()
+-            && !Path::new(super::super::RESOURCE_PATH).exists(), "existing recovery records")?;
+-        initialize_state()?;
++        if !reuse_clean_namespace {
++            check(!Path::new(super::super::JOURNAL_PATH).exists()
++                && !Path::new(super::super::RESOURCE_PATH).exists(), "existing recovery records")?;
++            initialize_state()?;
++        }
+         let _single = super::super::journal::service_lock()?;
+         let mut state = open_state()?;
+         check(state.state().is_none() && state.backend().receipts().is_none(), "unclean baseline")?;
+         let physical = state.backend_mut().preflight()?;
+         let local_ip = physical.paths.iter().find(|p| p.address.is_ipv4())
+             .ok_or_else(|| io::Error::other("no physical IPv4 path"))?.address;
+@@ -1855,8 +1879,9 @@
+             .env("USQUE_REAL_ENGINE_UID", uid.to_string())
+             .env("USQUE_REAL_ENGINE_IP", local_ip.to_string())
+             .env("USQUE_REAL_ENGINE_SESSION", &fence.session_id)
+             .env("USQUE_ROUTE64_PEER_MODE", &mode)
++            .env("USQUE_ROUTE64_FAULT_MODE", fault)
+             .env("USQUE_ROUTE64_PEER_FD", peer_fd.to_string())
+             .spawn()?);
+         drop(controlled_peer);
+ 
+@@ -1892,7 +1917,14 @@
+                 let mut locked = service.lock().map_err(|_| denied())?;
+                 locked.state.as_mut().ok_or_else(denied)?.backend_mut().bind_route64_ipc_expected_caller(owner, connection)?;
+             }
+-            let steps: &[usize] = if ipc { &[0, 9, 1, 2, 6, 7, 8, 3, 4, 5] } else if kernel { &[0, 1, 2, 6, 7, 8, 3, 4, 5] } else { &[0, 1, 2, 3, 4, 5] };
++            let steps: &[usize] = match fault {
++                "cancel" => &[0, 9, 1, 2, 3, 4, 5],
++                "outer-loss" => &[0, 9, 1, 2, 6, 7, 8, 10, 3, 4, 5],
++                "disconnect" => &[0, 9, 1, 2, 6, 7, 8, 3, 4],
++                _ if ipc => &[0, 9, 1, 2, 6, 7, 8, 3, 4, 5],
++                _ if kernel => &[0, 1, 2, 6, 7, 8, 3, 4, 5],
++                _ => &[0, 1, 2, 3, 4, 5],
++            };
+             for &step in steps {
+                 let frame = darwin_fd::receive_frame(&stream, peer)?;
+                 check(frame.descriptor.is_none() && darwin_fd::peer_identity(&stream)? == peer,
+@@ -1903,11 +1935,13 @@
+                     return Err(denied());
+                 };
+                 match (step, body.operation.ok_or_else(denied)?) {
+                     (0 | 1 | 5, Op::Status(_)) => {}
++                    (10, Op::Status(_)) => check(fault == "outer-loss", "unexpected active fault status")?,
+                     (9, Op::PrepareRoute64(value)) => {
+                         check(ipc && value.fence.as_ref() == Some(&fence), "wrong typed Route64 Prepare fence")?;
+                         let mut locked = service.lock().map_err(|_| denied())?;
++                        if fault == "none" {
+                         let other = Owner { pid_version: owner.pid_version.wrapping_add(1), ..owner };
+                         check(locked.execute(other, connection, Op::PrepareRoute64(value.clone())).is_err(), "unaudited owner accepted")?;
+                         check(locked.execute(owner, Uuid::new_v4(), Op::PrepareRoute64(value.clone())).is_err(), "unexpected connection accepted")?;
+                         let mut variants = Vec::new();
+@@ -1928,7 +1962,8 @@
+                             check(state.state().is_none() && state.backend().receipts().is_none() && locked.owner_connection.is_none(),
+                                 "rejected typed Prepare mutated native state")?;
+                         }
++                        }
+                         check(locked.state.as_ref().ok_or_else(denied)?.backend().route64_fixture_wire_matches(&value),
+                             "received Prepare does not match root expectation")?;
+                     }
+                     (2, Op::CreateSocket(value)) => {
+@@ -1954,8 +1989,38 @@
+                 let Some(agent_response::Payload::Macos(reply)) = response.payload.as_ref() else {
+                     return Err(denied());
+                 };
++                if fault == "disconnect" && step == 4 {
++                    check(reply.failure == p::MacosFailure::Io as i32 && descriptor.is_none() && reply.payload.is_none(),
++                        "actual injected Disconnect failure not returned to ordinary Engine")?;
++                    {
++                        let mut locked = service.lock().map_err(|_| denied())?;
++                        let state = locked.state.as_mut().ok_or_else(denied)?;
++                        let receipt = state.backend().receipts().ok_or_else(denied)?;
++                        check(state.state().is_some_and(|t| t.phase == Phase::RecoveryRequired)
++                            && receipt.routes.iter().any(|r| !r.restored)
++                            && receipt.pf.as_ref().is_some_and(|p| !p.restored),
++                            "failed real Disconnect discarded recovery evidence")?;
++                        state.backend_mut().verify_protection()?;
++                        eprintln!("real Disconnect returned injected route-restore failure with native receipts and protection retained");
++                    }
++                    darwin_fd::send_frame(&stream, &encode_frame(&response).map_err(io::Error::other)?, descriptor.as_ref())?;
++                    // Client closes its authenticated stream on the actual
++                    // error. Reuse the exact real service lost-owner handler
++                    // rather than pretending the failed Disconnect succeeded.
++                    check(darwin_fd::receive_frame(&stream, peer).is_err(), "failed Disconnect owner did not close stream")?;
++                    let mut locked = service.lock().map_err(|_| denied())?;
++                    locked.lost(connection);
++                    let state = locked.state.as_mut().ok_or_else(denied)?;
++                    check(state.state().is_none() && state.backend().receipts().is_none(), "real lost-owner recovery incomplete")?;
++                    state.recover_as_administrator()?;
++                    let clean = locked.status(owner);
++                    check(clean.phase == p::AgentPhase::Clean as i32 && !clean.recovery_pending && !clean.protection_retained
++                        && clean.fence.is_none() && locked.owner_connection.is_none(), "recovered Agent status not clean")?;
++                    eprintln!("actual lost-owner handler recovered failed Disconnect and repeated native recovery was idempotent");
++                    break;
++                }
+                 check(reply.failure == 0, "Agent rejected Route64 Engine operation")?;
+                 {
+                     let mut service = service.lock().map_err(|_| denied())?;
+                     let state = service.state.as_mut().ok_or_else(denied)?;
+                     match (step, reply.payload.as_ref()) {
+@@ -1989,8 +2054,8 @@
+                                 .ok_or_else(denied)?.intended_rules;
+                             check(*rules != startup_rules, "descriptor did not add a PF permit")?;
+                             state.backend_mut().verify_protection()?;
+-                            if kernel {
++                            if kernel && fault == "none" {
+                                 let exact = Fence::try_from(fence.clone())?;
+                                 let mut wrong = p::TunnelPlan {
+                                     profile_id: if ipc { usque_core::DEFAULT_PROFILE_ID.to_string() } else { fence.session_id.clone() },
+                                     endpoint: endpoint.to_string(), endpoint_candidates: vec![endpoint.to_string()], mtu: 1500,
+@@ -2023,12 +2088,22 @@
+                             state.backend_mut().verify_protection()?;
+                             eprintln!("real root Agent committed exact Route64 kernel network plan");
+                         }
++                        (10, Some(Reply::Status(status))) => {
++                            check(fault == "outer-loss" && status.phase == p::AgentPhase::Active as i32
++                                && status.caller_owns_transaction, "outer fault must occur after real kernel commit")?;
++                            state.backend_mut().inject_route64_ipc_outer_loss(Fence::try_from(fence.clone())?, lease.ok_or_else(denied)?)?;
++                            state.backend_mut().verify_protection()?;
++                            eprintln!("root injected loss by shutting down the single real Route64 outer socket with permit retained");
++                        }
+                         (3, Some(Reply::Empty(_))) => {
+                             let rules = &state.backend().receipts().and_then(|r| r.pf.as_ref())
+                                 .ok_or_else(denied)?.intended_rules;
+-                            check(if kernel { *rules != startup_rules } else { *rules == startup_rules }, "released UDP permit survived")?;
++                            check(if kernel && fault != "cancel" { *rules != startup_rules } else { *rules == startup_rules }, "released UDP permit survived")?;
+                             state.backend_mut().verify_protection()?;
++                            if fault == "disconnect" {
++                                state.backend_mut().arm_route64_disconnect_recovery_fixture(Fence::try_from(fence.clone())?)?;
++                            }
+                         }
+                         (4, Some(Reply::Empty(_))) =>
+                             check(state.state().is_none() && state.backend().receipts().is_none(),
+                                 "disconnect did not clear transaction")?,
+@@ -2072,7 +2147,11 @@
+             return Err(error);
+         }
+         check(state.backend_mut().preflight()? == physical, "network snapshot differs after disconnect")?;
+-        eprintln!("root Agent actual dispatcher and Engine Route64 closure verified");
++        if fault == "none" {
++            eprintln!("root Agent actual dispatcher and Engine Route64 closure verified");
++        } else {
++            eprintln!("Route64 actual fault cycle {fault} ended with original network snapshot and clean native journal");
++        }
+         Ok(())
+     }
+ }

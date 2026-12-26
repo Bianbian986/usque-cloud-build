@@ -44,6 +44,21 @@ ROUTE64_IPC_MARKERS = (
     "real authenticated Route64 Prepare IPC bound exact owner, fence and revision metadata before grant",
     "ordinary Engine sent typed Route64 Prepare with current local vault revisions",
 )
+ROUTE64_FAULT_TEST = "macos::server::tests::route64_ipc_fault_lifecycle_real_root_and_engine"
+ROUTE64_FAULT_MARKERS = (
+    "real Route64 startup cancelled after observed outer handshake and exact grant cleanup",
+    "root injected loss by shutting down the single real Route64 outer socket with permit retained",
+    "actual Route64 outer socket loss reached data plane; ordinary UDP received no reply",
+    "Route64 outer worker failure stayed terminal on repeated owner shutdown",
+    "real Route64 outer loss recovered native state with no replacement dial",
+    "real Disconnect returned injected route-restore failure with native receipts and protection retained",
+    "ordinary Engine observed real disconnect failure and closed owner stream",
+    "actual lost-owner handler recovered failed Disconnect and repeated native recovery was idempotent",
+    "Route64 actual fault cycle cancel ended with original network snapshot and clean native journal",
+    "Route64 actual fault cycle outer-loss ended with original network snapshot and clean native journal",
+    "Route64 actual fault cycle disconnect ended with original network snapshot and clean native journal",
+    "three consecutive real authenticated Route64 fault cycles reopened the cleaned native namespace",
+)
 PINNED = "f0358c5638929e7ad76565fcbdf3a38270498bda"
 
 
@@ -135,7 +150,7 @@ def build(clone, package, features, env):
     return artifact_path(result.stdout.splitlines(), package.replace("-", "_"), clone / "target")
 
 
-def run(clone, *, route64=False, architecture="x86_64", route64_boundary=False, route64_kernel=False, route64_ipc=False):
+def run(clone, *, route64=False, architecture="x86_64", route64_boundary=False, route64_kernel=False, route64_ipc=False, route64_faults=False):
     if type(route64) is not bool:
         raise ValueError("fixture selection is a fixed boolean")
     if type(route64_boundary) is not bool or (route64_boundary and (not route64 or architecture != "arm64")):
@@ -144,8 +159,14 @@ def run(clone, *, route64=False, architecture="x86_64", route64_boundary=False, 
         raise ValueError("Route64 kernel requires explicit ARM64 positive fixture alone")
     if type(route64_ipc) is not bool or (route64_ipc and not route64_kernel):
         raise ValueError("Route64 IPC requires explicit isolated kernel mode")
+    if type(route64_faults) is not bool or (route64_faults and not route64_ipc):
+        raise ValueError("fault lifecycle requires explicit isolated Route64 IPC mode")
     require_host(architecture)
     check_fixture_tree(clone, route64=route64)
+    if route64_faults:
+        source = (clone / "crates/usque-agent/src/macos/server.rs").read_text(encoding="utf-8")
+        if source.count("fn route64_ipc_fault_lifecycle_real_root_and_engine()") != 1:
+            raise ValueError("expected exact Route64 fault lifecycle entry missing")
     if route64_ipc:
         engine = (clone / "crates/usque-engine/src/macos_agent/request_tests.rs").read_text(encoding="utf-8")
         agent = (clone / "crates/usque-agent/src/macos/server.rs").read_text(encoding="utf-8")
@@ -185,7 +206,7 @@ def run(clone, *, route64=False, architecture="x86_64", route64_boundary=False, 
                         "wheel", "-m", mode, str(path)], check=True)
     subprocess.run(["/usr/bin/sudo", "-n", "/usr/bin/install", "-o", "root", "-g", "wheel", "-m",
                     "0755", str(recovery), str(HELPER / "usque-agent")], check=True)
-    test = ROUTE64_TEST if route64 else TEST
+    test = ROUTE64_FAULT_TEST if route64_faults else ROUTE64_TEST if route64 else TEST
     markers = ROUTE64_MARKERS if route64 else MARKERS
     if route64_boundary:
         markers += (ROUTE64_BOUNDARY_MARKER,)
@@ -193,6 +214,8 @@ def run(clone, *, route64=False, architecture="x86_64", route64_boundary=False, 
         markers = tuple(m for m in markers if m != ROUTE64_MARKERS[3]) + ROUTE64_KERNEL_MARKERS
     if route64_ipc:
         markers += ROUTE64_IPC_MARKERS
+    if route64_faults:
+        markers = ROUTE64_FAULT_MARKERS
     # Explicitly select reverse IPv4 UDP/IP payload over the local WG/IPv6/H3
     # fixture; this is the logical packet mux, never a kernel utun claim.
     mode = ["USQUE_ROUTE64_PEER_MODE=kernel-ipc" if route64_ipc else "USQUE_ROUTE64_PEER_MODE=kernel" if route64_kernel else "USQUE_ROUTE64_PEER_MODE=reverse"] if route64 else []
@@ -200,7 +223,8 @@ def run(clone, *, route64=False, architecture="x86_64", route64_boundary=False, 
            "USQUE_DISPOSABLE_MAC=1", "GITHUB_ACTIONS=true", "RUNNER_ENVIRONMENT=github-hosted",
            f"USQUE_REAL_ENGINE_TEST_BINARY={engine}", *mode, str(agent),
            "--ignored", "--exact", test, "--test-threads=1", "--nocapture", "--color=never"]
-    label = ("ROUTE64 AUTHENTICATED PREPARE IPC KERNEL UDP" if route64_ipc else
+    label = ("ROUTE64 AUTHENTICATED IPC FAULT LIFECYCLE" if route64_faults else
+             "ROUTE64 AUTHENTICATED PREPARE IPC KERNEL UDP" if route64_ipc else
              "ROUTE64 KERNEL POSITIVE UDP" if route64_kernel else
              "ROUTE64 KERNEL NEGATIVE BOUNDARY" if route64_boundary else
              "ROUTE64 REVERSE LOGICAL MUX" if route64 else "KERNEL UTUN")
@@ -213,17 +237,25 @@ def run(clone, *, route64=False, architecture="x86_64", route64_boundary=False, 
     print(log, end="", flush=True)
     for path in (OLD_HELPER, OLD_DATA, HELPER / "control.sock"):
         absent(path)
-    if (result.returncode or log.count(PASS) != 2
+    expected_passes = 4 if route64_faults else 2
+    if (result.returncode or log.count(PASS) != expected_passes
             or any(log.count(marker) != 1 for marker in markers)):
         raise RuntimeError("exact root Agent and ordinary Engine " + label + " acceptance not proved")
     if route64:
+        if route64_faults:
+            if (any(log.count(marker) != 3 for marker in ROUTE64_IPC_MARKERS)
+                    or log.count(ROUTE64_KERNEL_MARKERS[0]) != 2
+                    or ROUTE64_KERNEL_MARKERS[1] in log):
+                raise RuntimeError("fault lifecycle did not prove three distinct Prepare, two real commits, and no repeated success UDP")
         if route64_boundary:
             print("Root-owned Route64 protection-only grant demonstrably cannot finalize a WARP plan or issue a kernel utun; the positive kernel gate remains open.", flush=True)
         # A stale/echo child may not masquerade as the explicitly selected
         # reverse fixture, nor can an unrelated OpenVPN TUN marker count.
         if any(marker in log for marker in MARKERS):
             raise RuntimeError("unexpected OpenVPN fixture ran with Route64")
-        if route64_ipc:
+        if route64_faults:
+            print(f"Exact combined {architecture} three consecutive authenticated Route64 fault lifecycle cases passed; no production, external or release acceptance.", flush=True)
+        elif route64_ipc:
             print(f"Exact combined {architecture} hosted audited typed Route64 Prepare IPC and kernel local UDP passed; ordinary production endpoint/prepare remains release-gated.", flush=True)
         elif route64_kernel:
             print(f"Exact combined {architecture} hosted Route64 real Agent kernel utun and ordinary local UDP passed; external WARP, product App and package acceptance remain required.", flush=True)

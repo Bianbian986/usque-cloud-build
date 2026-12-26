@@ -346,3 +346,41 @@ audited framed Prepare IPC positive result, in a disposable **test-only**
 dialect, with the controlled local carrier. It does not prove production
 handoff, actual keychain revision API, durable full scope metadata across
 crash, real external Route64/WARP, installed App, throughput or release.
+
+
+### Consecutive authenticated IPC fault lifecycle (staged)
+
+A fresh fault-only ARM64 hosted mode applies the verified exact 92, kernel,
+typed and actual IPC setup plus an independent fault patch. It does NOT
+repeat the previous successful ordinary reverse UDP case. A single root
+test wrapper runs three new operation fences and independently audited
+ordinary Engine children sequentially in the **same isolated native
+namespace**, reopening the clean actual journal before each next cycle:
+
+1. Startup cancel after the actual local UDP peer observes an encrypted
+   WireGuard initiation datagram. Hold the peer silent, cancel the in-flight
+   owner startup, require explicit lease-release acknowledgement and clean
+   real Disconnect without any Configure/OpenTun/Commit.
+2. Outer socket loss after real authenticated Prepare and kernel Commit:
+   root shuts down only the single exact physical socket description while
+   retaining its verified PF permit. Ordinary application probe must
+   receive no reply and the owned data plane must report failure. Shutdown
+   must retain terminal worker error on repeated calls (not claim clean
+   carrier), wait for actual exact release; real Disconnect then cleans
+   native resources with no new physical socket authorization.
+3. Disconnect recovery after actual kernel Commit and bounded worker
+   shutdown: inject one exact route-restore failure **before native route
+   mutation**; real Disconnect returns failure with durable recovery
+   receipts and protection retained. The ordinary owner closes its stream,
+   and the harness calls the actual service lost-owner recovery handler
+   on that connection; repeated administrator recovery is idempotent,
+   clean native status and original physical snapshot required. This is
+   injected failure of the restore attempt, not an observed real route conflict.
+
+The runner demands 3 audited Prepare markers, 2 actual root kernel Commit
+markers, four exact one-pass/zero-failure outputs (root wrapper and three
+ordinary children), every new fault/recovery marker, and absence of the
+previous successful UDP reply marker. Each cycle proves cleanup before
+the next journal opens; no external peer, real credentials, installed
+App, production enablement or release. Pending actual hosted evidence;
+do not describe the fault gates as passed until raw logs prove them.
