@@ -1,0 +1,501 @@
+diff --git a/crates/usque-core/src/lib.rs b/crates/usque-core/src/lib.rs
+--- a/crates/usque-core/src/lib.rs
++++ b/crates/usque-core/src/lib.rs
+@@ -16,6 +16,7 @@
+ pub mod recovery;
+ pub mod redaction;
+ pub mod registration;
++pub mod route64_plan_scope;
+ pub mod route64_selection;
+ pub mod scenarios;
+ pub mod state;
+diff --git a/crates/usque-core/src/route64_plan_scope.rs b/crates/usque-core/src/route64_plan_scope.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/usque-core/src/route64_plan_scope.rs
+@@ -0,0 +1,449 @@
++//! Non-authorizing, portable Route64 plan and lifecycle model.
++//! No socket, filesystem, network, vault, IPC or production caller lives here.
++//! A future Agent must independently authenticate the owner, prove the lease
++//! and carrier, and check actual native resource receipts before these local
++//! comparisons can be used. Constructing a value never grants physical I/O.
++use crate::route64_selection::{BoundRoute64Selection, Route64OperationFence};
++use crate::{AppConfig, DataPlaneMode, DnsMode, Profile};
++use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
++use std::num::{NonZeroU32, NonZeroU64};
++use uuid::Uuid;
++
++/// The future Agent supplies its independently audited effective owner.
++/// This pure value cannot authenticate a process.
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub struct Route64Owner {
++    uid: NonZeroU32,
++    pid: NonZeroU32,
++    pid_version: NonZeroU32,
++}
++impl Route64Owner {
++    pub fn new(uid: u32, pid: u32, pid_version: u32) -> Option<Self> {
++        Some(Self { uid: NonZeroU32::new(uid)?, pid: NonZeroU32::new(pid)?, pid_version: NonZeroU32::new(pid_version)? })
++    }
++}
++
++/// Opaque non-secret revision token. The future vault adapter must supply a
++/// trusted current revision for the selected WARP identity and front record.
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub struct Route64CredentialRevision {
++    identity: NonZeroU64,
++    front: NonZeroU64,
++}
++impl Route64CredentialRevision {
++    pub fn new(identity: u64, front: u64) -> Option<Self> {
++        Some(Self { identity: NonZeroU64::new(identity)?, front: NonZeroU64::new(front)? })
++    }
++}
++
++/// An operation comparison context, not authority. Callers must independently
++/// authenticate owner and obtain a trusted snapshot/current vault revision.
++#[derive(Clone, Copy)]
++pub struct Route64PlanContext<'a> {
++    pub config: &'a AppConfig,
++    pub account: Uuid,
++    pub outer: SocketAddr,
++    pub inner: SocketAddrV6,
++    pub fence: Route64OperationFence,
++    pub owner: Route64Owner,
++    pub revision: Route64CredentialRevision,
++}
++
++/// Narrow first-entry scope: one IPv4/IPv6 assigned address per family,
++/// one MTU and immutable resolver set. No OS routes are generated here.
++#[derive(Clone, PartialEq, Eq)]
++pub struct Route64NetworkPlan {
++    ipv4: Option<Ipv4Addr>,
++    ipv6: Option<Ipv6Addr>,
++    mtu: u16,
++    dns: Vec<IpAddr>,
++}
++fn usable(ip: IpAddr) -> bool {
++    match ip {
++        IpAddr::V4(ip) => !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast()
++            && !ip.is_link_local() && !ip.is_broadcast(),
++        IpAddr::V6(ip) => !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast()
++            && !ip.is_unicast_link_local() && ip.to_ipv4_mapped().is_none(),
++    }
++}
++impl Route64NetworkPlan {
++    pub fn new(ipv4: Option<Ipv4Addr>, ipv6: Option<Ipv6Addr>, mtu: u16, dns: Vec<IpAddr>) -> Option<Self> {
++        if ipv4.is_none() && ipv6.is_none() || !(1280..=1500).contains(&mtu)
++            || ipv4.is_some_and(|ip| !usable(ip.into()))
++            || ipv6.is_some_and(|ip| !usable(ip.into()))
++            || dns.is_empty() || dns.len() > 4
++            || dns.iter().enumerate().any(|(i, ip)| !usable(*ip)
++                || dns[..i].contains(ip)
++                || (ip.is_ipv4() && ipv4.is_none()) || (ip.is_ipv6() && ipv6.is_none())) {
++            return None;
++        }
++        Some(Self { ipv4, ipv6, mtu, dns })
++    }
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub enum Route64PhysicalPurpose {
++    OuterUdp,
++    Masque,
++    Control,
++    BootstrapDns,
++    Direct,
++    EndpointProbe,
++    OpenVpnEndpoint,
++}
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub struct Route64PhysicalRequest {
++    pub remote: SocketAddr,
++    pub protocol: u8,
++    pub purpose: Route64PhysicalPurpose,
++}
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Phase {
++    Prepared,
++    OuterRecorded,
++    CarrierRecorded,
++    NetworkRecorded,
++    KernelRecorded,
++    Committed,
++    Retiring,
++    Retired,
++}
++
++/// A non-cloneable local plan for one operation. Retiring invalidates startup
++/// permanently. The separate actual Agent journal remains authoritative for
++/// OS cleanup, including retained protection after crashes or uncertain I/O.
++pub struct Route64PlanScope {
++    selected: BoundRoute64Selection,
++    account: Uuid,
++    outer: SocketAddr,
++    inner: SocketAddrV6,
++    fence: Route64OperationFence,
++    owner: Route64Owner,
++    revision: Route64CredentialRevision,
++    expected: Route64NetworkPlan,
++    phase: Phase,
++    lease: Option<NonZeroU64>,
++    interface: Option<NonZeroU32>,
++}
++fn narrow_profile(profile: &Profile, expected: &Route64NetworkPlan) -> bool {
++    profile.frontends.tunnel && !profile.frontends.socks5 && !profile.frontends.http
++        && !profile.proxy.system_proxy && profile.proxy.auth_password.is_none()
++        && !profile.chain_enabled() && profile.chain_exit.is_none()
++        && profile.data_plane == DataPlaneMode::ConnectIp && profile.masque_connections == 1
++        && !profile.allow_lan && profile.split_exclusions.is_empty()
++        && profile.geo_direct_countries.is_empty() && profile.bypass_domains.is_empty()
++        && profile.routing.rules.is_empty() && !profile.routing.ads_enabled
++        && profile.dns_mode == DnsMode::Tunnel && !profile.warp_dns.is_encrypted()
++        && !profile.auto_connect && profile.mtu == expected.mtu && profile.dns_servers == expected.dns
++}
++impl Route64PlanScope {
++    pub fn prepare(selected: BoundRoute64Selection, ctx: &Route64PlanContext<'_>, expected: Route64NetworkPlan) -> Option<Self> {
++        let profile = selected.verified_profile(ctx.config, ctx.account, ctx.outer, ctx.inner, ctx.fence)?;
++        if !narrow_profile(profile, &expected) || !usable(ctx.outer.ip()) || ctx.outer.port() == 0
++            || matches!(ctx.outer, SocketAddr::V6(ip) if ip.scope_id() != 0 || ip.flowinfo() != 0)
++            || !usable((*ctx.inner.ip()).into()) || ctx.inner.port() == 0
++            || ctx.inner.scope_id() != 0 || ctx.inner.flowinfo() != 0
++            || ctx.outer.ip() == IpAddr::V6(*ctx.inner.ip()) {
++            return None;
++        }
++        Some(Self { selected, account: ctx.account, outer: ctx.outer, inner: ctx.inner,
++            fence: ctx.fence, owner: ctx.owner, revision: ctx.revision,
++            expected, phase: Phase::Prepared, lease: None, interface: None })
++    }
++    fn context_matches(&self, ctx: &Route64PlanContext<'_>) -> bool {
++        ctx.account == self.account && ctx.outer == self.outer && ctx.inner == self.inner
++            && ctx.fence == self.fence && ctx.owner == self.owner && ctx.revision == self.revision
++            && self.selected.verified_profile(ctx.config, ctx.account, ctx.outer, ctx.inner, ctx.fence).is_some()
++    }
++    fn same_owner(&self, owner: Route64Owner, fence: Route64OperationFence) -> bool {
++        owner == self.owner && fence == self.fence
++    }
++    /// Pure comparison only. The root Agent must still independently check
++    /// actual authenticated caller, policy, preflight and lease availability.
++    pub fn matches_outer_request(&self, ctx: &Route64PlanContext<'_>, request: Route64PhysicalRequest) -> bool {
++        self.phase == Phase::Prepared && self.lease.is_none() && self.context_matches(ctx)
++            && request.remote == self.outer && request.protocol == 17
++            && request.purpose == Route64PhysicalPurpose::OuterUdp
++    }
++    /// Record an independently acquired, exact lease once. Rejected inputs do
++    /// not consume the scope. This does not allocate a socket.
++    pub fn record_outer_grant(&mut self, ctx: &Route64PlanContext<'_>, request: Route64PhysicalRequest, id: NonZeroU64) -> bool {
++        if !self.matches_outer_request(ctx, request) { return false; }
++        self.lease = Some(id);
++        self.phase = Phase::OuterRecorded;
++        true
++    }
++    /// Only after authenticated WireGuard plus H3 CONNECT-IP was independently
++    /// proved for the chosen inner peer; a WireGuard handshake alone is not enough.
++    pub fn record_carrier(&mut self, ctx: &Route64PlanContext<'_>, id: NonZeroU64, inner: SocketAddrV6) -> bool {
++        if self.phase != Phase::OuterRecorded || !self.context_matches(ctx)
++            || self.lease != Some(id) || inner != self.inner { return false; }
++        self.phase = Phase::CarrierRecorded;
++        true
++    }
++    pub fn record_network(&mut self, ctx: &Route64PlanContext<'_>, id: NonZeroU64, plan: &Route64NetworkPlan) -> bool {
++        if self.phase != Phase::CarrierRecorded || !self.context_matches(ctx)
++            || self.lease != Some(id) || plan != &self.expected { return false; }
++        self.phase = Phase::NetworkRecorded;
++        true
++    }
++    pub fn record_kernel(&mut self, ctx: &Route64PlanContext<'_>, id: NonZeroU64, interface: NonZeroU32) -> bool {
++        if self.phase != Phase::NetworkRecorded || !self.context_matches(ctx) || self.lease != Some(id) { return false; }
++        self.interface = Some(interface);
++        self.phase = Phase::KernelRecorded;
++        true
++    }
++    pub fn record_commit(&mut self, ctx: &Route64PlanContext<'_>, id: NonZeroU64, interface: NonZeroU32) -> bool {
++        if self.phase != Phase::KernelRecorded || !self.context_matches(ctx)
++            || self.lease != Some(id) || self.interface != Some(interface) { return false; }
++        self.phase = Phase::Committed;
++        true
++    }
++    pub fn matches_committed(&self, ctx: &Route64PlanContext<'_>) -> bool {
++        self.phase == Phase::Committed && self.context_matches(ctx)
++    }
++    /// Retire even when the current profile/revision changed; old exact
++    /// authenticated owner/fence still owns cleanup. No new startup is possible.
++    pub fn begin_retire(&mut self, owner: Route64Owner, fence: Route64OperationFence) -> bool {
++        if !self.same_owner(owner, fence) { return false; }
++        match self.phase {
++            Phase::Retiring | Phase::Retired => true,
++            _ => { self.phase = Phase::Retiring; true }
++        }
++    }
++    /// Record an independently confirmed release, never perform it.
++    pub fn record_release(&mut self, owner: Route64Owner, fence: Route64OperationFence, id: NonZeroU64) -> bool {
++        if self.phase != Phase::Retiring || !self.same_owner(owner, fence)
++            || self.lease != Some(id) { return false; }
++        self.lease = None;
++        true
++    }
++    /// Pure bookkeeping only, NOT a clean-native-network assertion. A real
++    /// runtime must independently restore and verify its Agent receipts.
++    pub fn finish_retire(&mut self, owner: Route64Owner, fence: Route64OperationFence) -> bool {
++        if !self.same_owner(owner, fence) || self.lease.is_some()
++            || !matches!(self.phase, Phase::Retiring | Phase::Retired) { return false; }
++        self.interface = None;
++        self.phase = Phase::Retired;
++        true
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::{EndpointSelection, FrontendSettings, IdentityProvider, IpPolicy, ManagedEndpointIps, TransportPolicy};
++    use crate::route64_selection::Route64SelectionSnapshot;
++
++    fn fixture() -> (AppConfig, Uuid, SocketAddr, SocketAddrV6) {
++        let mut cfg = AppConfig::default();
++        let id = cfg.active_profile_id.unwrap();
++        let inner: SocketAddrV6 = "[2606:4700:102::2]:443".parse().unwrap();
++        cfg.identity_bindings.insert(id, IdentityProvider::zero_trust("fixture-team").unwrap());
++        cfg.account_mut(id).unwrap().managed_endpoint_ips = Some(ManagedEndpointIps {
++            ipv4: "162.159.197.2".parse().unwrap(), ipv6: *inner.ip(),
++        });
++        cfg.network.endpoint.selection = EndpointSelection::Custom;
++        cfg.network.endpoint.port = inner.port();
++        cfg.network.endpoint.sni = "fixture.invalid".into();
++        cfg.network.ip_policy = IpPolicy::Ipv6Only;
++        cfg.network.transport = TransportPolicy::Http3;
++        cfg.network.frontends = FrontendSettings { tunnel: true, socks5: false, http: false };
++        cfg.network.proxy.system_proxy = false;
++        cfg.network.allow_lan = false;
++        cfg.network.mtu = 1280;
++        cfg.network.masque_connections = 1;
++        cfg.network.dns_mode = DnsMode::Tunnel;
++        cfg.network.dns_servers = vec!["172.16.0.3".parse().unwrap(), "2001:db8:1::3".parse().unwrap()];
++        (cfg, id, "192.0.2.9:51820".parse().unwrap(), inner)
++    }
++    fn context<'a>(cfg: &'a AppConfig, id: Uuid, outer: SocketAddr, inner: SocketAddrV6) -> Route64PlanContext<'a> {
++        Route64PlanContext {
++            config: cfg, account: id, outer, inner,
++            fence: Route64OperationFence::new(Uuid::from_u128(10), 1, 2).unwrap(),
++            owner: Route64Owner::new(501, 123, 1).unwrap(),
++            revision: Route64CredentialRevision::new(7, 9).unwrap(),
++        }
++    }
++    fn network() -> Route64NetworkPlan {
++        Route64NetworkPlan::new(Some("172.16.0.2".parse().unwrap()), Some("2001:db8:1::2".parse().unwrap()),
++            1280, vec!["172.16.0.3".parse().unwrap(), "2001:db8:1::3".parse().unwrap()]).unwrap()
++    }
++    fn scope(ctx: &Route64PlanContext<'_>) -> Option<Route64PlanScope> {
++        let selection = Route64SelectionSnapshot::capture(ctx.config, ctx.account, ctx.outer, ctx.inner)?;
++        let bound = selection.bind(ctx.config, ctx.account, ctx.outer, ctx.inner, ctx.fence)?;
++        Route64PlanScope::prepare(bound, ctx, network())
++    }
++    fn request(ctx: &Route64PlanContext<'_>) -> Route64PhysicalRequest {
++        Route64PhysicalRequest { remote: ctx.outer, protocol: 17, purpose: Route64PhysicalPurpose::OuterUdp }
++    }
++    fn lease(n: u64) -> NonZeroU64 { NonZeroU64::new(n).unwrap() }
++    fn index(n: u32) -> NonZeroU32 { NonZeroU32::new(n).unwrap() }
++
++    #[test]
++    fn route64_typed_scope_rejects_profile_network_and_recursion() {
++        let (cfg, id, outer, inner) = fixture();
++        let ctx = context(&cfg, id, outer, inner);
++        assert!(scope(&ctx).is_some());
++        assert!(Route64Owner::new(0, 123, 1).is_none());
++        assert!(Route64Owner::new(501, 0, 1).is_none());
++        assert!(Route64Owner::new(501, 123, 0).is_none());
++        assert!(Route64CredentialRevision::new(0, 1).is_none());
++        assert!(Route64CredentialRevision::new(1, 0).is_none());
++        for invalid in [
++            SocketAddr::new(IpAddr::V6(*inner.ip()), 51820),
++            "127.0.0.1:51820".parse().unwrap(), "169.254.1.2:51820".parse().unwrap(),
++            "192.0.2.9:0".parse().unwrap(),
++        ] {
++            assert!(scope(&Route64PlanContext { outer: invalid, ..ctx }).is_none());
++        }
++        let changes: [fn(&mut AppConfig); 11] = [
++            |c| c.network.allow_lan = true,
++            |c| c.network.frontends.http = true,
++            |c| c.network.frontends.socks5 = true,
++            |c| c.network.frontends.tunnel = false,
++            |c| c.network.proxy.system_proxy = true,
++            |c| c.network.masque_connections = 2,
++            |c| c.network.mtu = 1400,
++            |c| c.network.dns_mode = DnsMode::System,
++            |c| c.network.dns_servers.clear(),
++            |c| c.network.geo_direct_countries.push("CN".into()),
++            |c| c.network.bypass_domains.push("fixture.invalid".into()),
++        ];
++        for change in changes {
++            let mut changed = cfg.clone();
++            change(&mut changed);
++            assert!(scope(&Route64PlanContext { config: &changed, ..ctx }).is_none());
++        }
++        let a = Some("172.16.0.2".parse().unwrap());
++        let d = "172.16.0.3".parse().unwrap();
++        assert!(Route64NetworkPlan::new(a, None, 1280, vec![d]).is_some());
++        assert!(Route64NetworkPlan::new(None, None, 1280, vec![d]).is_none());
++        assert!(Route64NetworkPlan::new(a, None, 1279, vec![d]).is_none());
++        assert!(Route64NetworkPlan::new(a, None, 1501, vec![d]).is_none());
++        assert!(Route64NetworkPlan::new(a, None, 1280, vec![]).is_none());
++        assert!(Route64NetworkPlan::new(a, None, 1280, vec![d,d]).is_none());
++        assert!(Route64NetworkPlan::new(a, None, 1280, vec!["::1".parse().unwrap()]).is_none());
++        assert!(Route64NetworkPlan::new(a, None, 1280, vec!["2001:db8::9".parse().unwrap()]).is_none());
++        assert!(Route64NetworkPlan::new(Some("0.0.0.0".parse().unwrap()), None, 1280, vec![d]).is_none());
++        assert!(Route64NetworkPlan::new(a, None, 1280, vec!["255.255.255.255".parse().unwrap()]).is_none());
++    }
++
++    #[test]
++    fn route64_typed_scope_rejects_physical_escape_and_mixed_context() {
++        let (cfg, id, outer, inner) = fixture();
++        let ctx = context(&cfg, id, outer, inner);
++        let mut s = scope(&ctx).unwrap();
++        let q = request(&ctx);
++        assert!(s.matches_outer_request(&ctx, q));
++        for purpose in [
++            Route64PhysicalPurpose::Masque, Route64PhysicalPurpose::Control,
++            Route64PhysicalPurpose::BootstrapDns, Route64PhysicalPurpose::Direct,
++            Route64PhysicalPurpose::EndpointProbe, Route64PhysicalPurpose::OpenVpnEndpoint,
++        ] {
++            let wrong = Route64PhysicalRequest { purpose, ..q };
++            assert!(!s.record_outer_grant(&ctx, wrong, lease(1)));
++        }
++        for wrong in [
++            Route64PhysicalRequest { protocol: 6, ..q },
++            Route64PhysicalRequest { remote: inner.into(), ..q },
++            Route64PhysicalRequest { remote: "192.0.2.9:51821".parse().unwrap(), ..q },
++        ] {
++            assert!(!s.record_outer_grant(&ctx, wrong, lease(1)));
++        }
++        for bad in [
++            Route64PlanContext { owner: Route64Owner::new(501, 123, 2).unwrap(), ..ctx },
++            Route64PlanContext { owner: Route64Owner::new(502, 123, 1).unwrap(), ..ctx },
++            Route64PlanContext { owner: Route64Owner::new(501, 124, 1).unwrap(), ..ctx },
++            Route64PlanContext { revision: Route64CredentialRevision::new(8, 9).unwrap(), ..ctx },
++            Route64PlanContext { revision: Route64CredentialRevision::new(7, 10).unwrap(), ..ctx },
++            Route64PlanContext { fence: Route64OperationFence::new(Uuid::from_u128(11), 1, 2).unwrap(), ..ctx },
++            Route64PlanContext { fence: Route64OperationFence::new(Uuid::from_u128(10), 2, 2).unwrap(), ..ctx },
++            Route64PlanContext { fence: Route64OperationFence::new(Uuid::from_u128(10), 1, 3).unwrap(), ..ctx },
++            Route64PlanContext { account: Uuid::new_v4(), ..ctx },
++            Route64PlanContext { inner: "[2606:4700:102::3]:443".parse().unwrap(), ..ctx },
++        ] {
++            assert!(!s.record_outer_grant(&bad, q, lease(1)));
++        }
++        let mut mutated = cfg.clone();
++        mutated.network.disable_quic = !mutated.network.disable_quic;
++        assert!(!s.record_outer_grant(&Route64PlanContext { config: &mutated, ..ctx }, q, lease(1)));
++        assert!(s.record_outer_grant(&ctx, q, lease(1)));
++        assert!(!s.record_outer_grant(&ctx, q, lease(2)));
++        assert!(!s.matches_outer_request(&ctx, q));
++        assert!(!s.matches_committed(&ctx));
++    }
++
++    #[test]
++    fn route64_typed_scope_orders_handoff_and_retirement() {
++        let (cfg, id, outer, inner) = fixture();
++        let ctx = context(&cfg, id, outer, inner);
++        let mut s = scope(&ctx).unwrap();
++        let q = request(&ctx);
++        let n = network();
++        assert!(!s.record_network(&ctx, lease(1), &n));
++        assert!(!s.record_kernel(&ctx, lease(1), index(1)));
++        assert!(!s.record_commit(&ctx, lease(1), index(1)));
++        assert!(s.record_outer_grant(&ctx, q, lease(1)));
++        assert!(!s.record_network(&ctx, lease(1), &n));
++        let stale = Route64PlanContext { revision: Route64CredentialRevision::new(7, 10).unwrap(), ..ctx };
++        assert!(!s.record_carrier(&stale, lease(1), inner));
++        assert!(!s.record_carrier(&ctx, lease(2), inner));
++        assert!(!s.record_carrier(&ctx, lease(1), "[2606:4700:102::3]:443".parse().unwrap()));
++        assert!(s.record_carrier(&ctx, lease(1), inner));
++        assert!(!s.record_carrier(&ctx, lease(1), inner));
++        let mut wrong = n.clone(); wrong.mtu = 1281;
++        assert!(!s.record_network(&ctx, lease(1), &wrong));
++        wrong = n.clone(); wrong.dns.reverse();
++        assert!(!s.record_network(&ctx, lease(1), &wrong));
++        wrong = n.clone(); wrong.ipv4 = Some("172.16.0.4".parse().unwrap());
++        assert!(!s.record_network(&ctx, lease(1), &wrong));
++        assert!(!s.record_network(&stale, lease(1), &n));
++        assert!(s.record_network(&ctx, lease(1), &n));
++        assert!(!s.record_network(&ctx, lease(1), &n));
++        assert!(!s.record_commit(&ctx, lease(1), index(1)));
++        assert!(!s.record_kernel(&stale, lease(1), index(1)));
++        assert!(s.record_kernel(&ctx, lease(1), index(1)));
++        assert!(!s.record_kernel(&ctx, lease(1), index(2)));
++        assert!(!s.record_commit(&ctx, lease(1), index(2)));
++        assert!(!s.record_commit(&stale, lease(1), index(1)));
++        assert!(s.record_commit(&ctx, lease(1), index(1)));
++        assert!(!s.record_commit(&ctx, lease(1), index(1)));
++        assert!(s.matches_committed(&ctx));
++        assert!(!s.matches_outer_request(&ctx, q));
++        assert!(!s.record_outer_grant(&ctx, q, lease(2)));
++        let mut changed = cfg.clone();
++        changed.network.disable_quic = !changed.network.disable_quic;
++        assert!(!s.matches_committed(&Route64PlanContext { config: &changed, ..ctx }));
++        let wrong_owner = Route64Owner::new(501, 123, 2).unwrap();
++        assert!(!s.begin_retire(wrong_owner, ctx.fence));
++        assert!(s.begin_retire(ctx.owner, ctx.fence));
++        assert!(!s.matches_committed(&ctx));
++        assert!(!s.finish_retire(ctx.owner, ctx.fence));
++        assert!(!s.record_release(ctx.owner, ctx.fence, lease(2)));
++        assert!(!s.record_release(wrong_owner, ctx.fence, lease(1)));
++        assert!(s.record_release(ctx.owner, ctx.fence, lease(1)));
++        assert!(!s.record_release(ctx.owner, ctx.fence, lease(1)));
++        assert!(s.finish_retire(ctx.owner, ctx.fence));
++        assert!(s.finish_retire(ctx.owner, ctx.fence));
++        assert!(!s.record_outer_grant(&ctx, q, lease(3)));
++        // Cancellation before a grant or during any of the startup phases
++        // permanently retires the exact operation; no direct retry occurs.
++        for phase in 0..5 {
++            let mut s = scope(&ctx).unwrap();
++            if phase >= 1 { assert!(s.record_outer_grant(&ctx, q, lease(1))); }
++            if phase >= 2 { assert!(s.record_carrier(&ctx, lease(1), inner)); }
++            if phase >= 3 { assert!(s.record_network(&ctx, lease(1), &n)); }
++            if phase >= 4 { assert!(s.record_kernel(&ctx, lease(1), index(1))); }
++            assert!(s.begin_retire(ctx.owner, ctx.fence));
++            assert!(!s.matches_outer_request(&ctx, q));
++            assert!(!s.record_carrier(&ctx, lease(1), inner));
++            assert!(!s.record_commit(&ctx, lease(1), index(1)));
++            if phase >= 1 {
++                assert!(!s.finish_retire(ctx.owner, ctx.fence));
++                assert!(s.record_release(ctx.owner, ctx.fence, lease(1)));
++            }
++            assert!(s.finish_retire(ctx.owner, ctx.fence));
++        }
++    }
++}
+diff --git a/crates/usque-agent/src/macos/backend/tests.rs b/crates/usque-agent/src/macos/backend/tests.rs
+--- a/crates/usque-agent/src/macos/backend/tests.rs
++++ b/crates/usque-agent/src/macos/backend/tests.rs
+@@ -192,6 +192,32 @@
+     assert!(!coordinator.backend().runner.reference);
+ }
+ 
++#[test]
++fn route64_typed_scope_does_not_open_ordinary_agent_outer_authorization() {
++    let (_dir, mut backend, fence) = fixture();
++    let outer: SocketAddr = "192.0.2.50:51820".parse().unwrap();
++    let wire = usque_ipc::agent_v1::TunnelPlan {
++        profile_id: Uuid::new_v4().to_string(),
++        endpoint: outer.to_string(),
++        endpoint_candidates: vec![outer.to_string()],
++        control_api_candidates: vec!["192.0.2.3:443".into()],
++        assigned_ipv4: "172.16.0.2/32".into(),
++        dns_servers: vec!["198.18.0.1".into()],
++        mtu: 1280,
++        split_dns: true,
++        defer_network_configuration: true,
++        ..Default::default()
++    };
++    backend.set_plan(ValidatedTunnelPlan::from_macos_prepare(wire).unwrap()).unwrap();
++    backend.apply_and_verify(fence, Step::Protection).unwrap();
++    assert!(backend.route64_stage.is_none());
++    // Even an endpoint admitted to the ordinary plan is NOT a Route64 grant.
++    assert!(backend.authorize_destination(outer, 17, MacosSocketPurpose::Route64Outer).is_err());
++    assert!(backend.leases.is_empty());
++    backend.restore_and_verify(fence, Step::Protection).unwrap();
++    assert!(backend.receipts().is_none());
++}
++
+ #[test]
+ fn staged_route64_outer_socket_is_exclusive_and_fenced() {
+     use crate::macos::transaction::{Coordinator, Owner, Store, Transaction};

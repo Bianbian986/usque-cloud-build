@@ -229,3 +229,40 @@ gate only. Because the Agent finalizer remains test-only and the local
 peer is synthetic, production startup authorization, real external
 Route64/WARP service compatibility, actual provider speed/egress,
 installed App and signed/released package remain unverified.
+
+
+### Typed Route64 plan/scope stage 1 (staged, not production handoff)
+
+First production-preparation work is deliberately non-authorizing: a new
+portable core type consumes the existing immutable bound selection and
+matches exact account/effective profile, distinct physical outer and inner
+IPv6 WARP addresses, authenticated-owner comparison fields, operation fence,
+and separate nonzero identity/front credential revision tokens. The revision
+tokens are pure comparison placeholders, not a new actual vault API or
+authorization. No secrets, serialization, socket, root mutation or production
+caller are introduced. The first scope is intentionally limited to one
+CONNECT-IP TUN consumer, no system proxy/chain/direct routing/physical DNS
+fallback or automatic startup. The expected assigned addresses, MTU and DNS
+are immutable and validated.
+
+A non-cloneable lifecycle records independently proved events: one exact
+outer UDP grant, authenticated inner carrier, exact network params, kernel
+descriptor index, commit; all order/duplicate/changed owner/fence/revision/
+peer/network failures are denied without mutating the local plan. The model
+permits retirement by the original exact owner even after the profile changes,
+but re-publication and retry are denied; release bookkeeping cannot claim that
+native routes, DNS, PF or utun have been restored. Actual Agent journaling,
+authenticated IPC, vault revision sampling, carrier verification and
+network-state readback remain separate future obligations.
+
+Independent standard Linux and native ARM64 Mac CI apply the exact original
+92-blobs plus this pure patch; ordinary Engine/Agent check and three exact
+core tests are mandatory on both. Mac additionally executes the existing
+Engine Route64 FeatureUnavailable/cancel regression and a FakeRunner test
+that the actual ordinary Agent still rejects Route64Outer even for a selected
+ordinary WARP endpoint. No sudo, root helper, provider, external test, real
+account or installed product is used. This narrow scope patch is not applied
+by any prior default, kernel fixture or production build workflow. The next
+stage must define an authenticated typed Prepare wire dialect and independently
+enforce and journal the root-owned exact scope; do not remove the product gate
+merely because these tests pass.

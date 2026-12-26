@@ -56,6 +56,7 @@ ROUTE64_QUIET_CORRECTION = (
 )
 ROUTE64_BOUNDARY = ("macos-route64-kernel-boundary-regression.patch", "b95923d95fd3563f0ee067904bafd20ee06f495f")
 ROUTE64_KERNEL = ("macos-route64-kernel-positive-fixture.patch", "1799c465b5954620c7f317ca726c21694ee562c5")
+ROUTE64_TYPED = ("route64-typed-plan-scope.patch", "de76d1597150ace54dfc9439b0927dc9104e6ed0")
 MARKER = (
     '+\n+#[cfg(all(feature = "macos-test-tun", feature = "wireguard"))]\n'
     '+#[tokio::test]\n'
@@ -76,8 +77,8 @@ def exact_suffix(patches):
     return ("\n".join(line[1:] for line in lines) + "\n").encode()
 
 
-def run(upstream, compile_candidate=False, compile_linux_portable=False, compile_mac_intel=False, verify_mac_arm=False, verify_mac_intel_utun=False, verify_mac_intel_route64=False, verify_mac_intel_bundle=False, verify_mac_arm_bundle=False, verify_mac_arm_utun=False, verify_mac_arm_route64=False, verify_mac_arm_route64_boundary=False, verify_mac_arm_route64_kernel=False):
-    if sum((compile_candidate, compile_linux_portable, compile_mac_intel, verify_mac_arm, verify_mac_intel_utun, verify_mac_intel_route64, verify_mac_intel_bundle, verify_mac_arm_bundle, verify_mac_arm_utun, verify_mac_arm_route64, verify_mac_arm_route64_boundary, verify_mac_arm_route64_kernel)) > 1:
+def run(upstream, compile_candidate=False, compile_linux_portable=False, compile_mac_intel=False, verify_mac_arm=False, verify_mac_intel_utun=False, verify_mac_intel_route64=False, verify_mac_intel_bundle=False, verify_mac_arm_bundle=False, verify_mac_arm_utun=False, verify_mac_arm_route64=False, verify_mac_arm_route64_boundary=False, verify_mac_arm_route64_kernel=False, verify_route64_typed_scope=False):
+    if sum((compile_candidate, compile_linux_portable, compile_mac_intel, verify_mac_arm, verify_mac_intel_utun, verify_mac_intel_route64, verify_mac_intel_bundle, verify_mac_arm_bundle, verify_mac_arm_utun, verify_mac_arm_route64, verify_mac_arm_route64_boundary, verify_mac_arm_route64_kernel, verify_route64_typed_scope)) > 1:
         raise ValueError("choose exactly one compile platform")
     if verify_mac_intel_bundle or verify_mac_arm_bundle:
         from run_native_combined_intel_bundle import require_host
@@ -85,6 +86,11 @@ def run(upstream, compile_candidate=False, compile_linux_portable=False, compile
     if verify_mac_intel_utun or verify_mac_intel_route64 or verify_mac_arm_utun or verify_mac_arm_route64 or verify_mac_arm_route64_boundary or verify_mac_arm_route64_kernel:
         from run_native_combined_openvpn_utun import require_host
         require_host('arm64' if (verify_mac_arm_utun or verify_mac_arm_route64 or verify_mac_arm_route64_boundary or verify_mac_arm_route64_kernel) else 'x86_64')
+    if verify_route64_typed_scope and (os.getenv("GITHUB_ACTIONS") != "true" or
+            os.getenv("RUNNER_ENVIRONMENT") != "github-hosted" or os.getuid() == 0 or
+            os.getenv("USQUE_TEST_LIVE_WARP") is not None or
+            not (platform.system() == "Linux" or (platform.system() == "Darwin" and platform.machine() == "arm64"))):
+        raise ValueError("typed scope check requires ordinary standard hosted Linux or native ARM64 Mac")
     if compile_linux_portable and (os.getenv("GITHUB_ACTIONS") != "true" or
                                     os.getenv("RUNNER_ENVIRONMENT") != "github-hosted" or
                                     platform.system() != "Linux" or os.getuid() == 0):
@@ -208,6 +214,12 @@ def run(upstream, compile_candidate=False, compile_linux_portable=False, compile
             print(f"KERNEL CHECK+APPLY {name}", flush=True)
             git("apply", "--check", kernel, cwd=clone)
             git("apply", kernel, cwd=clone)
+        if verify_route64_typed_scope:
+            name, sha = ROUTE64_TYPED
+            typed = checked_file(ROOT, "patches/" + name, sha)
+            print(f"TYPED CHECK+APPLY {name}", flush=True)
+            git("apply", "--check", typed, cwd=clone)
+            git("apply", typed, cwd=clone)
         for script in prepare:
             subprocess.run([sys.executable, str(script), str(clone)], check=True)
         git("add", "-N", ".", cwd=clone)
@@ -219,6 +231,29 @@ def run(upstream, compile_candidate=False, compile_linux_portable=False, compile
         elif verify_mac_intel_utun or verify_mac_intel_route64 or verify_mac_arm_utun or verify_mac_arm_route64 or verify_mac_arm_route64_boundary or verify_mac_arm_route64_kernel:
             from run_native_combined_openvpn_utun import run as run_hosted_fixture
             run_hosted_fixture(clone, route64=(verify_mac_intel_route64 or verify_mac_arm_route64 or verify_mac_arm_route64_boundary or verify_mac_arm_route64_kernel), architecture='arm64' if (verify_mac_arm_utun or verify_mac_arm_route64 or verify_mac_arm_route64_boundary or verify_mac_arm_route64_kernel) else 'x86_64', route64_boundary=verify_mac_arm_route64_boundary, route64_kernel=verify_mac_arm_route64_kernel)
+        elif verify_route64_typed_scope:
+            subprocess.run(["cargo", "+1.97.1", "check", "--locked",
+                            "-p", "usque-engine", "-p", "usque-agent"], cwd=clone, check=True)
+            tests = [
+                ("usque-core", "route64_plan_scope::tests::route64_typed_scope_rejects_profile_network_and_recursion", []),
+                ("usque-core", "route64_plan_scope::tests::route64_typed_scope_rejects_physical_escape_and_mixed_context", []),
+                ("usque-core", "route64_plan_scope::tests::route64_typed_scope_orders_handoff_and_retirement", []),
+            ]
+            if platform.system() == "Darwin":
+                tests.extend([
+                    ("usque-engine", "route64_startup_selection::tests::route64_release_gate_and_cancel_leave_startup_state_unchanged",
+                     ["--features", "macos-test-tun,wireguard"]),
+                    ("usque-agent", "macos::backend::tests::route64_typed_scope_does_not_open_ordinary_agent_outer_authorization", []),
+                ])
+            for package, name, features in tests:
+                print(f"RUN TYPED ROUTE64 {platform.system()} {package}::{name}", flush=True)
+                result = subprocess.run(["cargo", "+1.97.1", "test", "--locked", "-p", package,
+                    *features, "--lib", name, "--", "--exact", "--test-threads=1", "--nocapture"],
+                    cwd=clone, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=900)
+                print(result.stdout, end="", flush=True)
+                if result.returncode or result.stdout.count("test result: ok. 1 passed; 0 failed;") != 1:
+                    raise RuntimeError(f"typed scope exact one-pass requirement missing: {name}")
+            print(f"Typed Route64 non-authorizing {platform.system()} scope and {len(tests)} exact regressions passed; no production handoff, socket, external provider, kernel or release.", flush=True)
         elif compile_candidate:
             # Same restricted ordinary check as the original combination plan.
             subprocess.run(["cargo", "+1.97.1", "check", "--locked",
@@ -390,6 +425,7 @@ if __name__ == "__main__":
     parser.add_argument("--verify-mac-arm", action="store_true", help="hosted Apple Silicon compilation and seven ordinary IPC/owner tests, exact reverse-vector and three native loopback/auth regressions; no root or TUN acceptance")
     parser.add_argument("--verify-mac-intel-utun", action="store_true", help="one isolated hosted Intel root Agent / ordinary Engine local OpenVPN kernel-utun fixture; no external provider or release acceptance")
     parser.add_argument("--verify-mac-arm-utun", action="store_true", help="one isolated hosted native ARM64 root Agent / ordinary Engine local OpenVPN kernel-utun fixture; no external provider or release acceptance")
+    parser.add_argument("--verify-route64-typed-scope", action="store_true", help="ordinary hosted pure plan/scope tests and existing production deny boundaries; no I/O grant")
     parser.add_argument("--verify-mac-arm-route64-kernel", action="store_true", help="hosted ARM64 exact root Agent and ordinary UDP kernel-utun fixture; no live provider or release")
     parser.add_argument("--verify-mac-arm-route64-boundary", action="store_true", help="hosted ARM64 root Route64 kernel finalization negative boundary; no kernel utun or production acceptance")
     parser.add_argument("--verify-mac-arm-route64", action="store_true", help="one isolated hosted native ARM64 root Agent / ordinary Engine Route64 reverse logical packet mux; no kernel utun, external WARP or release acceptance")
@@ -397,4 +433,4 @@ if __name__ == "__main__":
     parser.add_argument("--verify-mac-intel-bundle", action="store_true", help="ordinary isolated hosted Intel Mac app build and metadata/signature inspection, never install, launch, or publish")
     parser.add_argument("--verify-mac-arm-bundle", action="store_true", help="ordinary isolated hosted Apple Silicon native app build and deployment floor audit; no install, launch, or publish")
     args = parser.parse_args()
-    run(args.upstream, compile_candidate=args.compile, compile_linux_portable=args.compile_linux_portable, compile_mac_intel=args.compile_mac_intel, verify_mac_arm=args.verify_mac_arm, verify_mac_intel_utun=args.verify_mac_intel_utun, verify_mac_intel_route64=args.verify_mac_intel_route64, verify_mac_intel_bundle=args.verify_mac_intel_bundle, verify_mac_arm_bundle=args.verify_mac_arm_bundle, verify_mac_arm_utun=args.verify_mac_arm_utun, verify_mac_arm_route64=args.verify_mac_arm_route64, verify_mac_arm_route64_boundary=args.verify_mac_arm_route64_boundary, verify_mac_arm_route64_kernel=args.verify_mac_arm_route64_kernel)
+    run(args.upstream, compile_candidate=args.compile, compile_linux_portable=args.compile_linux_portable, compile_mac_intel=args.compile_mac_intel, verify_mac_arm=args.verify_mac_arm, verify_mac_intel_utun=args.verify_mac_intel_utun, verify_mac_intel_route64=args.verify_mac_intel_route64, verify_mac_intel_bundle=args.verify_mac_intel_bundle, verify_mac_arm_bundle=args.verify_mac_arm_bundle, verify_mac_arm_utun=args.verify_mac_arm_utun, verify_mac_arm_route64=args.verify_mac_arm_route64, verify_mac_arm_route64_boundary=args.verify_mac_arm_route64_boundary, verify_mac_arm_route64_kernel=args.verify_mac_arm_route64_kernel, verify_route64_typed_scope=args.verify_route64_typed_scope)

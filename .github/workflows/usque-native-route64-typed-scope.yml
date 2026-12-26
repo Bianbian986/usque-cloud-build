@@ -1,0 +1,50 @@
+name: Native edition - Route64 typed plan scope (no production handoff)
+on:
+  push:
+    branches: [dev/usque-native-edition]
+    paths:
+      - '.github/workflows/usque-native-route64-typed-scope.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-route64-typed-scope
+  cancel-in-progress: false
+jobs:
+  typed-scope:
+    if: github.ref == 'refs/heads/dev/usque-native-edition'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GeorgeXie2333/usque-app
+          ref: f0358c5638929e7ad76565fcbdf3a38270498bda
+          path: upstream
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.97.1 --profile minimal
+      - name: Exact 92 plus typed scope, ordinary compile and explicit nonprivileged tests
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_ACTIONS" = true
+          test "$(id -u)" != 0
+          if [ "$(uname -s)" = Darwin ]; then test "$(uname -m)" = arm64; fi
+          test "$(git -C upstream rev-parse HEAD)" = f0358c5638929e7ad76565fcbdf3a38270498bda
+          python3 -m py_compile tools/check_native_combination_extended.py
+          python3 tools/check_native_combination_plan.py --validate-only
+          python3 tools/check_native_combination_extended.py upstream --verify-route64-typed-scope
+          echo 'No production Route64 handoff, root privilege, kernel or provider evidence.'
