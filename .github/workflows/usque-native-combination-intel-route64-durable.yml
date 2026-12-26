@@ -31,6 +31,7 @@ jobs:
         run: |
           rustup toolchain install 1.97.1 --profile minimal
           rustup target add --toolchain 1.97.1 x86_64-apple-darwin
+      # Render pinned sha2 hybrid-array digest as fixed two-digit hex per byte.
       - name: Exact extended combination and isolated Intel Route64 durable scope cross-process recovery
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}

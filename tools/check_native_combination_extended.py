@@ -60,7 +60,7 @@ ROUTE64_TYPED = ("route64-typed-plan-scope.patch", "de76d1597150ace54dfc9439b092
 ROUTE64_IPC = ("macos-route64-typed-ipc-prepare-fixture.patch", "a1f761f8c283aa98a6a8a0c02e5ac49373ca2b14")
 ROUTE64_FAULTS = ("macos-route64-ipc-fault-lifecycle-fixture.patch", "741a9c0970000e14efa40af77f3423e2e64005ae")
 ROUTE64_DISCONNECT = ("macos-route64-ipc-intel-disconnect-target.patch", "765233d84dc46ec5c33b51747f79ba578a7aa599")
-ROUTE64_DURABLE = ("macos-route64-durable-scope-recovery-fixture.patch", "e45e9aedbc55f21068fc7044b758e5ad675f74b4")
+ROUTE64_DURABLE = ("macos-route64-durable-scope-recovery-fixture.patch", "8ecc188efef7f62c4afdfc30a3f65de5667d4754")
 MARKER = (
     '+\n+#[cfg(all(feature = "macos-test-tun", feature = "wireguard"))]\n'
     '+#[tokio::test]\n'

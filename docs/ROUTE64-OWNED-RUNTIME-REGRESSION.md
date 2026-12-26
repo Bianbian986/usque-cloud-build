@@ -479,3 +479,11 @@ in this pinned test tree, not an installation upgrade from a previous
 released package. It does not make a new production sidecar schema,
 authorize automatic replay, implement actual Keychain record revisions,
 or enable any real provider/App/release. Pending actual hosted result.
+
+Initial durable [51936359545/job 160576697481](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51936359545/job/160576697481)
+applied the exact patch and reached actual Agent test compilation, which
+failed E0277 because the pinned sha2 hybrid Array does not implement
+LowerHex. The isolated fixture now renders exactly two hexadecimal digits
+per digest byte; SHA256 algorithm and byte-equality requirement are unchanged.
+No root crash/recovery test ran first time, so no runtime claim. A single
+corrected standard Intel run is warranted.

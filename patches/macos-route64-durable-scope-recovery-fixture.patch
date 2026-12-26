@@ -97,7 +97,7 @@ diff --git a/crates/usque-agent/src/macos/server.rs b/crates/usque-agent/src/mac
 +            // The sidecar contains only non-secret synthetic fixture metadata.
 +            // Compare raw bytes, including its persistent revision envelope.
 +            let bytes = fs::read(Self::path())?;
-+            Ok(format!("{:x}", Sha256::digest(bytes)))
++            Ok(Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect::<Vec<_>>().join(""))
 +        }
 +        fn record_commit(&mut self, lease_id: u64, transaction: &super::super::transaction::Transaction,
 +            native: &super::super::resources::NativeReceipts) -> io::Result<()> {
