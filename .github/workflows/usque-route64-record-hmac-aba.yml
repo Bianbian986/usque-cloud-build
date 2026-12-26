@@ -1,0 +1,59 @@
+name: Native edition - isolated Route64 supported HMAC and ABA boundary
+on:
+  push:
+    branches: [dev/usque-native-edition]
+    paths:
+      - '.github/workflows/usque-route64-record-hmac-aba.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-route64-record-hmac-aba
+  cancel-in-progress: false
+jobs:
+  hosted-linux-record:
+    if: github.ref == 'refs/heads/dev/usque-native-edition'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GeorgeXie2333/usque-app
+          ref: f0358c5638929e7ad76565fcbdf3a38270498bda
+          path: upstream
+          persist-credentials: false
+      - name: Install pinned Rust
+        run: rustup toolchain install 1.97.1 --profile minimal
+      - name: Independent authenticated persistent record revision fixture
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_ACTIONS" = true
+          test "$(uname -s)" = Linux
+          test "$(uname -m)" = x86_64
+          test "$(id -u)" != 0
+          test "$(git -C upstream rev-parse HEAD)" = f0358c5638929e7ad76565fcbdf3a38270498bda
+          test -z "$(git -C upstream status --porcelain)"
+          patch="$PWD/patches/macos-route64-persistent-record-hmac-aba-fixture.patch"
+          test "$(git hash-object "$patch")" = 645ec1f32fbb52bdbf5f95e8b58c89d0bdd715f0
+          cd upstream
+          git apply --check "$patch"
+          git apply "$patch"
+          cargo +1.97.1 test --locked -p usque-platform --lib macos_keychain::sealed::route64_persistent_revision_fixture::route64_persistent_record_revision_cross_process -- --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/route64-record-revision.log"
+          grep -F 'separate process unrelated: one actual test passed' "$RUNNER_TEMP/route64-record-revision.log"
+          grep -F 'separate process change: one actual test passed' "$RUNNER_TEMP/route64-record-revision.log"
+          grep -F 'separate process restore: one actual test passed' "$RUNNER_TEMP/route64-record-revision.log"
+          grep -F 'ABA boundary: authenticated original content matches original pin after independent restore; not a generation fence' "$RUNNER_TEMP/route64-record-revision.log"
+          grep -F 'separate process delete: one actual test passed' "$RUNNER_TEMP/route64-record-revision.log"
+          grep -F 'fresh authenticated packed record rejected stale pinned content despite old cache' "$RUNNER_TEMP/route64-record-revision.log"
+          grep -F 'tamper and deletion rejected; isolated sealed vault and test key removed' "$RUNNER_TEMP/route64-record-revision.log"
+          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/route64-record-revision.log"
+          if grep -F 'deprecated_constant_time' "$RUNNER_TEMP/route64-record-revision.log"; then exit 1; fi
+          echo 'Independent pinned upstream platform fixture only; not combined Route64 IPC/runtime, native login Keychain, monotonic revision, production authorization, provider or release.'
