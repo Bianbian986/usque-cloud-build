@@ -352,7 +352,7 @@ diff --git a/crates/usque-agent/src/macos/server.rs b/crates/usque-agent/src/mac
                      return Err(denied());
                  };
 +                if fault == "disconnect" && step == 4 {
-+                    check(reply.failure == p::MacosFailure::Io as i32 && descriptor.is_none() && reply.payload.is_none(),
++                    check(reply.failure == p::MacosFailure::RecoveryIncomplete as i32 && descriptor.is_none() && reply.payload.is_none(),
 +                        "actual injected Disconnect failure not returned to ordinary Engine")?;
 +                    {
 +                        let mut locked = service.lock().map_err(|_| denied())?;

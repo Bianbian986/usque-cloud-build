@@ -384,3 +384,18 @@ previous successful UDP reply marker. Each cycle proves cleanup before
 the next journal opens; no external peer, real credentials, installed
 App, production enablement or release. Pending actual hosted evidence;
 do not describe the fault gates as passed until raw logs prove them.
+
+First fault run [51929455829/job 160554922040](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51929455829/job/160554922040)
+applied the exact patch, compiled, and ran the real root wrapper. Decoded
+logs independently confirm startup cancellation and actual outer socket
+loss cycles each passed ordinary child one pass, zero fail, exact release
+and original native network snapshot cleanup; the outer-loss marker
+proved data-plane failure, no ordinary UDP reply, terminal repeated
+shutdown, and no replacement dial. Third cycle reached actual kernel
+Commit and injected Disconnect response; the root test expected Io, but
+the existing Agent map_error maps ordinary Other restoration errors to
+RecoveryIncomplete. The test stopped before the recovery assertions,
+and the deadline supervisor invoked administrator recovery. Correct the
+single fixture expectation to RecoveryIncomplete, with no production or
+fault injection change. A single corrected complete sequence is required
+to prove all three consecutive clean native namespace cycles.

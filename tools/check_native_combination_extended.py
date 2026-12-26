@@ -58,7 +58,7 @@ ROUTE64_BOUNDARY = ("macos-route64-kernel-boundary-regression.patch", "b95923d95
 ROUTE64_KERNEL = ("macos-route64-kernel-positive-fixture.patch", "1799c465b5954620c7f317ca726c21694ee562c5")
 ROUTE64_TYPED = ("route64-typed-plan-scope.patch", "de76d1597150ace54dfc9439b0927dc9104e6ed0")
 ROUTE64_IPC = ("macos-route64-typed-ipc-prepare-fixture.patch", "a1f761f8c283aa98a6a8a0c02e5ac49373ca2b14")
-ROUTE64_FAULTS = ("macos-route64-ipc-fault-lifecycle-fixture.patch", "3f9c21b0d6b41e83021d5a52e4841362c02d7e15")
+ROUTE64_FAULTS = ("macos-route64-ipc-fault-lifecycle-fixture.patch", "741a9c0970000e14efa40af77f3423e2e64005ae")
 MARKER = (
     '+\n+#[cfg(all(feature = "macos-test-tun", feature = "wireguard"))]\n'
     '+#[tokio::test]\n'
