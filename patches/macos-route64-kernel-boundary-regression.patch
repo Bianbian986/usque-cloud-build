@@ -1,0 +1,47 @@
+diff --git a/crates/usque-agent/src/macos/server.rs b/crates/usque-agent/src/macos/server.rs
+--- a/crates/usque-agent/src/macos/server.rs
++++ b/crates/usque-agent/src/macos/server.rs
+@@ -1720,4 +1720,43 @@
+                             check(*rules != startup_rules, "descriptor did not add a PF permit")?;
+                             state.backend_mut().verify_protection()?;
++                            if mode == "reverse" {
++                                // This is a real root Agent after its exact audited outer
++                                // descriptor grant. A valid ordinary WARP plan is not an
++                                // authorized Route64 finalization dialect. Exercise the
++                                // same backend calls used by Op::Configure without
++                                // poisoning the active IPC session with an intentional error.
++                                let exact = Fence::try_from(fence.clone())?;
++                                let wire = p::TunnelPlan {
++                                    profile_id: Uuid::new_v4().to_string(),
++                                    endpoint: "192.0.2.20:443".into(),
++                                    endpoint_candidates: vec!["192.0.2.20:443".into()],
++                                    control_api_candidates: vec!["192.0.2.21:443".into()],
++                                    assigned_ipv4: "172.16.0.2/32".into(),
++                                    dns_servers: vec!["172.16.0.3".into()],
++                                    mtu: 1280, split_dns: true,
++                                    ..Default::default()
++                                };
++                                let plan: crate::plan::ValidatedTunnelPlan =
++                                    wire.clone().try_into().map_err(io::Error::other)?;
++                                let before = state.backend().receipts().and_then(|r| r.pf.as_ref())
++                                    .ok_or_else(denied)?.intended_rules.clone();
++                                check(!state.backend_mut().finalize_standalone_fixture(exact, wire)?,
++                                    "standalone OpenVPN finalizer incorrectly claimed Route64")?;
++                                let error = state.backend_mut().finalize_plan(plan)
++                                    .expect_err("Route64 protection-only scope accepted an unstaged WARP plan");
++                                check(error.kind() == io::ErrorKind::Other
++                                    && error.to_string() == "macOS native session unavailable",
++                                    "unexpected Route64 finalization failure")?;
++                                check(state.backend().descriptor(exact).is_err(),
++                                    "Route64 protection-only scope exposed a kernel utun")?;
++                                let receipt = state.backend().receipts().ok_or_else(denied)?;
++                                check(receipt.fence == exact && receipt.interface.is_none()
++                                    && receipt.routes.is_empty() && receipt.dns.is_empty()
++                                    && receipt.control_api_candidates.is_empty()
++                                    && receipt.pf.as_ref().is_some_and(|pf| pf.intended_rules == before),
++                                    "rejected Route64 finalize changed protected resource receipts")?;
++                                state.backend_mut().verify_protection()?;
++                                eprintln!("root Route64 scope rejected valid unstaged WARP finalization; no utun, route or DNS receipt");
++                            }
+                         }
+                         (3, Some(Reply::Empty(_))) => {

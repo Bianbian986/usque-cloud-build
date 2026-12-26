@@ -108,3 +108,45 @@ mode needs a fresh isolated hosted root fixture run, separate from echo, then
 a separate ordinary kernel UDP socket result. Production connection and
 external provider remain gated; no user device, credential or external
 endpoint was used.
+
+
+### Native ARM64 kernel boundary follow-up (staged, not acceptance)
+
+The exact 92-blob ARM64 logical reverse fixture succeeded in run
+51897271523 (job 160452255491) with the pinned upstream, quiet vault,
+authenticated WG/H3, reverse logical packet mux and root/child cleanup.
+It did **not** obtain a kernel utun. The real root backend's Route64
+stage installs a protection-only transaction and one exact outer UDP
+grant; `plan` remains absent. In contrast, the ordinary WARP finalizer
+requires a previously staged deferred plan, and the hosted standalone
+OpenVPN finalizer only handles its own distinct scope. The existing
+fixed reverse vectors also cannot admit genuine kernel-created
+packets unchanged (IPv4 ID, TTL, and source port may differ).
+
+The new opt-in hosted ARM64 negative regression adds only one exact
+test-only patch to the independent 92-blob stack. After the ordinary
+Engine receives an audited exact Route64 outer descriptor, the actual
+root backend runs the same two finalizer calls used by Configure on
+a syntactically validated ordinary WARP plan with synthetic addresses.
+It requires standalone finalization to decline, ordinary finalization
+to reject with its precise unavailable reason, the utun descriptor
+lookup to fail, no interface/DNS/route/control candidates in the
+durable receipt, and unchanged verified protection rules. Then the
+existing authenticated reverse logical mux and bounded cleanup still
+have to pass. The runner requires the new marker once as well as
+both one-pass root and ordinary-child results. This is a negative
+backend boundary, not a full intentional-error IPC request or
+positive kernel data test; the direct backend calls avoid poisoning
+the active IPC transaction. No synthetic address is dialed, no
+user device, credential, package, release, or external provider is used.
+
+The next positive fixture requires a separately fenced Route64 plan
+hand-off that preserves the already authorized outer peer independently
+from the inner WARP destination, then exact Agent Configure/OpenTun/
+Commit and the shared Darwin packet pump. The controlled peer must
+validate the fixed application tuple, payload, lengths and IPv4/UDP
+checksums without requiring the kernel-generated ID/TTL byte vector;
+invalid tuples must not get a reply. Require an ordinary bound UDP
+socket to receive independently constructed reverse payload, then
+exact grant/utun/route/DNS cleanup. Keep the existing fixed logical
+vector and production denial gates intact.

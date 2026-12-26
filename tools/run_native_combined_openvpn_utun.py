@@ -35,6 +35,7 @@ ROUTE64_MARKERS = (
     "ordinary Engine verified authenticated Route64 WG/H3 IP roundtrip and real Agent cleanup",
     "root Agent actual dispatcher and Engine Route64 closure verified",
 )
+ROUTE64_BOUNDARY_MARKER = "root Route64 scope rejected valid unstaged WARP finalization; no utun, route or DNS receipt"
 PINNED = "f0358c5638929e7ad76565fcbdf3a38270498bda"
 
 
@@ -126,11 +127,17 @@ def build(clone, package, features, env):
     return artifact_path(result.stdout.splitlines(), package.replace("-", "_"), clone / "target")
 
 
-def run(clone, *, route64=False, architecture="x86_64"):
+def run(clone, *, route64=False, architecture="x86_64", route64_boundary=False):
     if type(route64) is not bool:
         raise ValueError("fixture selection is a fixed boolean")
+    if type(route64_boundary) is not bool or (route64_boundary and (not route64 or architecture != "arm64")):
+        raise ValueError("Route64 boundary requires the explicit native ARM64 fixture")
     require_host(architecture)
     check_fixture_tree(clone, route64=route64)
+    if route64_boundary:
+        source = (clone / "crates/usque-agent/src/macos/server.rs").read_text(encoding="utf-8")
+        if source.count(ROUTE64_BOUNDARY_MARKER) != 1:
+            raise ValueError("expected exact Route64 kernel boundary regression missing")
     for path in (OLD_HELPER, OLD_DATA, HELPER, DATA):
         absent(path)
     env = dict(os.environ, CARGO_TARGET_DIR=str(clone / "target"), CARGO_PROFILE_TEST_DEBUG="0")
@@ -158,6 +165,8 @@ def run(clone, *, route64=False, architecture="x86_64"):
                     "0755", str(recovery), str(HELPER / "usque-agent")], check=True)
     test = ROUTE64_TEST if route64 else TEST
     markers = ROUTE64_MARKERS if route64 else MARKERS
+    if route64_boundary:
+        markers += (ROUTE64_BOUNDARY_MARKER,)
     # Explicitly select reverse IPv4 UDP/IP payload over the local WG/IPv6/H3
     # fixture; this is the logical packet mux, never a kernel utun claim.
     mode = ["USQUE_ROUTE64_PEER_MODE=reverse"] if route64 else []
@@ -165,7 +174,8 @@ def run(clone, *, route64=False, architecture="x86_64"):
            "USQUE_DISPOSABLE_MAC=1", "GITHUB_ACTIONS=true", "RUNNER_ENVIRONMENT=github-hosted",
            f"USQUE_REAL_ENGINE_TEST_BINARY={engine}", *mode, str(agent),
            "--ignored", "--exact", test, "--test-threads=1", "--nocapture", "--color=never"]
-    label = "ROUTE64 REVERSE LOGICAL MUX" if route64 else "KERNEL UTUN"
+    label = ("ROUTE64 KERNEL NEGATIVE BOUNDARY" if route64_boundary else
+             "ROUTE64 REVERSE LOGICAL MUX" if route64 else "KERNEL UTUN")
     print("RUN EXACT COMBINED HOSTED " + architecture + " " + label + " " + test, flush=True)
     # The already-reviewed, namespace-adjusted deadline supervisor keeps
     # local recovery independent of the Actions control connection.
@@ -179,6 +189,8 @@ def run(clone, *, route64=False, architecture="x86_64"):
             or any(log.count(marker) != 1 for marker in markers)):
         raise RuntimeError("exact root Agent and ordinary Engine " + label + " acceptance not proved")
     if route64:
+        if route64_boundary:
+            print("Root-owned Route64 protection-only grant demonstrably cannot finalize a WARP plan or issue a kernel utun; the positive kernel gate remains open.", flush=True)
         # A stale/echo child may not masquerade as the explicitly selected
         # reverse fixture, nor can an unrelated OpenVPN TUN marker count.
         if any(marker in log for marker in MARKERS):
