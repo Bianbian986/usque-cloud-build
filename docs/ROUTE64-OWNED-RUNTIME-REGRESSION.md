@@ -289,3 +289,44 @@ actual native receipts. Only in a disposable test build should root
 fixture direct staging be replaced by the real authenticated Prepare
 operation, keeping release-gated normal builds and previous local kernel
 UDP evidence distinct from actual real-service compatibility.
+
+
+### Actual typed Prepare IPC in isolated hosted fixture (staged)
+
+An independent ARM64 hosted fixture combines the exact 92 prior patches,
+the verified positive kernel fixture, typed plan/scope patch and a new
+reserved `MacosPrepareRoute64` wire dialect. The ordinary release Agent
+always returns ReleaseGated for this op, even if ordinary WARP is enabled.
+The actual production Engine's Route64 connect remains FeatureUnavailable;
+there is no production caller or physical Route64Outer grant.
+
+The root harness supplies an independent in-memory expectation for only
+its already bound local UDP socket, fixed synthetic registered account,
+inner IPv6 WARP metadata, identity/front revisions, MTU, addresses and
+DNS. It performs no direct backend staging, PF mutation, or transaction
+Prepare before the actual authenticated wire op. After the expected child
+is audited, the expectation is bound to that exact owner and connection.
+Wrong owner/connection, stale fence, changed account/peer/MTU/address or
+revision must fail in the same handler without native receipts. The
+actual framed request alone consumes the expectation, constructs a typed
+scope, and calls the real owner/fence transaction Prepare. The root
+journal and PF receipts are independently checked before a physical
+lease is granted.
+
+The ordinary synthetic test Vault adapter counts complete identity
+replacements and pin deletion, stores a separate front import with
+mutation revision, and compares both current local revisions before
+constructing non-secret metadata; the actual quiet identity load uses
+the existing production loader in a test-local vault. The root expected
+revisions (4,2) are deterministic fixture inputs independently known
+from that sequence, not a real keychain edit-revision API or proof
+that root can independently read private credentials. No key, token,
+raw import, secret hash or real account crosses IPC. The exact typed
+scope records actual outer lease, authenticated-Engine carrier handoff,
+native Configure/OpenTun/Commit and actual release; the root checks its
+real native receipts and initial network snapshot. Prior logical/kernel
+modes remain unchanged. Persisting the full non-secret scope metadata
+across real production crashes and implementing actual production vault
+revision adapters remain separate blockers; existing journal already
+retains actual owner/fence and PF/native receipt evidence. No external
+service, real credentials, installed app or release is authorized.

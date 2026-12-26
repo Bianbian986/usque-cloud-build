@@ -1,0 +1,779 @@
+diff --git a/proto/usque/agent/v1/agent.proto b/proto/usque/agent/v1/agent.proto
+--- a/proto/usque/agent/v1/agent.proto
++++ b/proto/usque/agent/v1/agent.proto
+@@ -813,10 +813,25 @@
+   string profile_id = 2;
+   string udp_endpoint = 3;
+ }
++// Reserved Route64 preparation dialect. Ordinary release builds reject it.
++// Only non-secret selected metadata crosses this boundary; the authenticated
++// Engine retains the identity and front key records.
++message MacosPrepareRoute64 {
++  MacosFence fence = 1;
++  string profile_id = 2;
++  string outer_udp_endpoint = 3;
++  string inner_warp_endpoint = 4;
++  uint64 identity_revision = 5;
++  uint64 front_revision = 6;
++  uint32 mtu = 7;
++  repeated string dns_servers = 8;
++  string identity_ipv4 = 9;
++  string identity_ipv6 = 10;
++}
+ message MacosConfigure {
+   MacosFence fence = 1;
+   TunnelPlan plan = 2;
+ }
+ message MacosSocketRequest {
+   MacosFence fence = 1;
+   string remote_endpoint = 2;
+@@ -894,9 +909,10 @@
+     MacosHostnameEndpointCandidates set_hostname_endpoint_candidates = 24;
+     MacosAcquireProbeLease acquire_probe_lease = 25;
+     MacosReleaseProbeLease release_probe_lease = 26;
+     MacosStandaloneOpenVpnPrepare prepare_standalone_open_vpn = 27;
++    MacosPrepareRoute64 prepare_route64 = 28;
+   }
+ }
+ enum MacosFailure {
+   MACOS_FAILURE_UNSPECIFIED = 0;
+   MACOS_FAILURE_PROTOCOL = 1;
+diff --git a/crates/usque-engine/src/route64_startup_selection.rs b/crates/usque-engine/src/route64_startup_selection.rs
+--- a/crates/usque-engine/src/route64_startup_selection.rs
++++ b/crates/usque-engine/src/route64_startup_selection.rs
+@@ -89,15 +89,75 @@
+     }
+ }
+ 
++// The revision adapter is isolated to the actual hosted test vault. It
++// maintains local mutation revisions for complete identity replacements and
++// the distinct front import; no credential or digest is sent through IPC.
++#[cfg(all(test, feature = "macos-test-tun"))]
++struct FixtureRoute64RevisionVault {
++    inner: crate::tests::MemoryVault,
++    identity: tokio::sync::Mutex<u64>,
++    front: tokio::sync::Mutex<(u64, zeroize::Zeroizing<String>)>,
++}
++#[cfg(all(test, feature = "macos-test-tun"))]
++impl FixtureRoute64RevisionVault {
++    fn new(raw: &str) -> Self {
++        Self { inner: crate::tests::MemoryVault::default(), identity: tokio::sync::Mutex::new(0),
++            front: tokio::sync::Mutex::new((1, zeroize::Zeroizing::new(raw.to_owned()))) }
++    }
++    async fn front_snapshot(&self) -> (u64, zeroize::Zeroizing<String>) {
++        let record = self.front.lock().await;
++        (record.0, zeroize::Zeroizing::new(record.1.to_string()))
++    }
++    async fn replace_front(&self, raw: &str) {
++        let mut record = self.front.lock().await;
++        record.0 = record.0.checked_add(1).expect("fixture revision exhaustion");
++        record.1 = zeroize::Zeroizing::new(raw.to_owned());
++    }
++    async fn revisions(&self) -> (u64, u64) {
++        (*self.identity.lock().await, self.front.lock().await.0)
++    }
++    fn advance(revision: &mut u64) -> Result<(), usque_platform::VaultError> {
++        *revision = revision.checked_add(1).ok_or_else(|| usque_platform::VaultError::Unavailable("fixture credential revision exhausted".into()))?;
++        Ok(())
++    }
++}
++#[cfg(all(test, feature = "macos-test-tun"))]
++#[async_trait::async_trait]
++impl usque_platform::SecretVault for FixtureRoute64RevisionVault {
++    async fn put(&self, profile_id: Uuid, record: usque_platform::SecretRecord, value: &[u8]) -> Result<(), usque_platform::VaultError> {
++        use usque_platform::SecretVault;
++        let mut revision = self.identity.lock().await;
++        Self::advance(&mut revision)?;
++        self.inner.put(profile_id, record, value).await
++    }
++    async fn get(&self, profile_id: Uuid, record: usque_platform::SecretRecord) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, usque_platform::VaultError> {
++        use usque_platform::SecretVault;
++        let _guard = self.identity.lock().await;
++        self.inner.get(profile_id, record).await
++    }
++    async fn delete(&self, profile_id: Uuid, record: usque_platform::SecretRecord) -> Result<(), usque_platform::VaultError> {
++        use usque_platform::SecretVault;
++        let mut revision = self.identity.lock().await;
++        Self::advance(&mut revision)?;
++        self.inner.delete(profile_id, record).await
++    }
++    async fn replace_identity(&self, profile_id: Uuid, records: Vec<(usque_platform::SecretRecord, zeroize::Zeroizing<Vec<u8>>)>) -> Result<(), usque_platform::VaultError> {
++        use usque_platform::SecretVault;
++        let mut revision = self.identity.lock().await;
++        Self::advance(&mut revision)?;
++        self.inner.replace_identity(profile_id, records).await
++    }
++}
++
+ // This adapter exists only inside a disposable hosted Engine test. Product
+ // connect remains gated above, including when an exact selection passes.
+ #[cfg(all(test, feature = "macos-test-tun"))]
+ pub(crate) async fn fixture_prepare_registered_front(
+     raw: &str, outer: SocketAddr, inner: SocketAddrV6,
+     identity: &usque_core::WarpIdentity,
+ ) -> (WireGuardIpv6Front, usque_transport::MasqueTlsIdentity, FixtureRoute64Approval) {
+-    use crate::tests::{MemoryVault, test_identity};
++    use crate::tests::test_identity;
+     use crate::{SecretVault, SecretRecord};
+     use std::sync::Arc;
+     use usque_core::{ManagedEndpointIps, storage::ConfigStore};
+     for (name, value) in [
+@@ -130,13 +190,27 @@
+     // Use the immutable selected logical TUN profile when the owned mux fixture runs.
+     config.network.frontends = usque_core::FrontendSettings { tunnel: true, socks5: false, http: false };
+     config.network.mtu = 1280;
+     config.network.allow_lan = false;
++    config.network.proxy.system_proxy = false;
++    config.network.masque_connections = 1;
++    config.network.dns_mode = usque_core::DnsMode::Tunnel;
++    config.network.dns_servers = vec!["172.16.0.3".parse().unwrap()];
+     store.save(&config).unwrap();
+-    let vault = Arc::new(MemoryVault::default());
++    let vault = Arc::new(FixtureRoute64RevisionVault::new(raw));
++    let first_front = vault.front_snapshot().await;
++    assert_eq!(first_front.0, 1);
++    vault.replace_front(raw).await;
++    let (front_revision, front_raw) = vault.front_snapshot().await;
++    assert_ne!(first_front.0, front_revision);
++    assert_eq!(front_revision, 2);
++    drop(first_front);
++    // The immutable selected front is parsed from the actual local revisioned
++    // record, not directly from unbound UI import bytes.
+     let service = ControlService::open_with_vault(store, vault.clone()).unwrap();
+     let saved = std::fs::read(&config_path).unwrap();
+     let snapshot = service.config_snapshot().await;
+-    let selected = PreparedRoute64Selection::prepare(&config, id, raw, outer, inner).ok().unwrap();
++    let selected = PreparedRoute64Selection::prepare(&config, id, &front_raw, outer, inner).ok().unwrap();
++    drop(front_raw);
+     let mut changed = config.clone();
+     changed.identity_bindings.insert(id, IdentityProvider::zero_trust("other-fixture-team").unwrap());
+     assert!(selected.revalidate(&changed, id, outer, inner).is_err());
+@@ -182,7 +256,7 @@
+     // must not authorize interaction, read a replacement key or acquire a lease.
+     let locked_store = ConfigStore::new(dir.path().join("locked.json"));
+     locked_store.save(&config).unwrap();
+-    let locked = ControlService::open_with_vault(locked_store, Arc::new(vault.locked_route64_fixture().await)).unwrap();
++    let locked = ControlService::open_with_vault(locked_store, Arc::new(vault.inner.locked_route64_fixture().await)).unwrap();
+     // A staged selection cannot inherit interactive keychain permission
+     // from an enclosing request; the quiet scope must cover every vault read.
+     let locked_result = usque_platform::macos_keychain::INTERACTIVE.scope(true, async {
+@@ -195,7 +269,16 @@
+     eprintln!("Route64 staged vault read denied interaction-required identity even under interactive caller scope");
+     assert!(locked.macos_reserved.lock().await.is_none());
+     assert!(locked.data_plane.lock().await.is_none());
++    let revision = vault.revisions().await;
++    assert_eq!(revision, (4, front_revision));
+     let tls = service.fixture_route64_identity(&selected, id, outer, inner, CancellationToken::new()).await.unwrap().unwrap();
++    let identity_from_vault = usque_platform::macos_keychain::without_interaction(service.load_warp_identity(id)).await.unwrap();
++    assert_eq!(identity_from_vault.assigned_ipv4, identity.assigned_ipv4);
++    assert_eq!(identity_from_vault.assigned_ipv6, identity.assigned_ipv6);
++    assert_eq!(vault.revisions().await, revision);
++    let identity_ipv4 = identity_from_vault.assigned_ipv4;
++    let identity_ipv6 = identity_from_vault.assigned_ipv6;
++    drop(identity_from_vault);
+     assert_eq!(service.config_snapshot().await, snapshot);
+     assert_eq!(std::fs::read(dir.path().join("config.json")).unwrap(), saved);
+     assert!(service.macos_reserved.lock().await.is_none());
+@@ -206,7 +289,8 @@
+     // separately authorized root fixture. No production caller can do this.
+     let approved_config = service.config.read().await.clone();
+     selected.revalidate(&approved_config, id, outer, inner).unwrap();
+-    let approval = FixtureRoute64Approval { config: approved_config, account: id, outer, inner, snapshot: selected.snapshot };
++    let approval = FixtureRoute64Approval { config: approved_config, account: id, outer, inner, snapshot: selected.snapshot,
++        vault, revision, identity_ipv4, identity_ipv6 };
+     (selected.front, tls, approval)
+ }
+ 
+@@ -216,27 +300,45 @@
+ #[cfg(all(test, feature = "macos-test-tun"))]
+ pub(crate) struct FixtureRoute64Approval {
+     config: AppConfig, account: Uuid, outer: SocketAddr, inner: SocketAddrV6,
+     snapshot: Route64SelectionSnapshot,
++    vault: std::sync::Arc<FixtureRoute64RevisionVault>, revision: (u64, u64),
++    identity_ipv4: std::net::Ipv4Addr, identity_ipv6: std::net::Ipv6Addr,
+ }
+ #[cfg(all(test, feature = "macos-test-tun"))]
+ pub(crate) struct FixtureRoute64Operation {
+     config: AppConfig, account: Uuid, outer: SocketAddr, inner: SocketAddrV6,
+     bound: usque_core::route64_selection::BoundRoute64Selection,
++    vault: std::sync::Arc<FixtureRoute64RevisionVault>, revision: (u64, u64),
++    identity_ipv4: std::net::Ipv4Addr, identity_ipv6: std::net::Ipv6Addr,
+ }
+ #[cfg(all(test, feature = "macos-test-tun"))]
+ impl FixtureRoute64Approval {
+     pub(crate) fn bind(self, fence: usque_core::route64_selection::Route64OperationFence) -> Option<FixtureRoute64Operation> {
+-        let Self {config, account, outer, inner, snapshot} = self;
++        let Self {config, account, outer, inner, snapshot, vault, revision, identity_ipv4, identity_ipv6} = self;
+         let bound = snapshot.bind(&config, account, outer, inner, fence)?;
+-        Some(FixtureRoute64Operation {config, account, outer, inner, bound})
++        Some(FixtureRoute64Operation {config, account, outer, inner, bound, vault, revision, identity_ipv4, identity_ipv6})
+     }
+ }
+ #[cfg(all(test, feature = "macos-test-tun"))]
+ impl FixtureRoute64Operation {
+     pub(crate) fn profile(&self, fence: usque_core::route64_selection::Route64OperationFence) -> Option<&usque_core::Profile> {
+         self.bound.verified_profile(&self.config, self.account, self.outer, self.inner, fence)
+     }
++    pub(crate) async fn prepare_wire(&self, wire_fence: usque_ipc::agent_v1::MacosFence,
++        fence: usque_core::route64_selection::Route64OperationFence) -> Option<usque_ipc::agent_v1::MacosPrepareRoute64> {
++        let exact = usque_core::route64_selection::Route64OperationFence::new(
++            Uuid::parse_str(&wire_fence.session_id).ok()?, wire_fence.configuration, wire_fence.network)?;
++        if exact != fence || self.vault.revisions().await != self.revision { return None; }
++        let profile = self.profile(fence)?;
++        Some(usque_ipc::agent_v1::MacosPrepareRoute64 {
++            fence: Some(wire_fence), profile_id: self.account.to_string(),
++            outer_udp_endpoint: self.outer.to_string(), inner_warp_endpoint: self.inner.to_string(),
++            identity_revision: self.revision.0, front_revision: self.revision.1,
++            mtu: u32::from(profile.mtu), dns_servers: profile.dns_servers.iter().map(ToString::to_string).collect(),
++            identity_ipv4: self.identity_ipv4.to_string(), identity_ipv6: self.identity_ipv6.to_string(),
++        })
++    }
+ }
+ 
+ #[cfg(all(test, feature = "macos-test-tun"))]
+ impl ControlService {
+diff --git a/crates/usque-agent/src/macos/backend.rs b/crates/usque-agent/src/macos/backend.rs
+--- a/crates/usque-agent/src/macos/backend.rs
++++ b/crates/usque-agent/src/macos/backend.rs
+@@ -136,7 +136,114 @@
+     pub socket_lease_ids: Vec<u64>,
+ }
+ 
++// Test-only independently constructed expectation. The wire must match
++// exactly; no user account, secret, provider access or production scope.
++#[cfg(test)]
++struct Route64IpcFixtureScope {
++    config: usque_core::AppConfig,
++    account: uuid::Uuid,
++    outer: SocketAddr,
++    inner: std::net::SocketAddrV6,
++    fence: usque_core::route64_selection::Route64OperationFence,
++    owner: usque_core::route64_plan_scope::Route64Owner,
++    revision: usque_core::route64_plan_scope::Route64CredentialRevision,
++    network: usque_core::route64_plan_scope::Route64NetworkPlan,
++    scope: usque_core::route64_plan_scope::Route64PlanScope,
++    lease: Option<std::num::NonZeroU64>,
++    index: Option<std::num::NonZeroU32>,
++}
++#[cfg(test)]
++impl Route64IpcFixtureScope {
++    fn construct(owner: super::transaction::Owner, fence: Fence, wire: &usque_ipc::agent_v1::MacosPrepareRoute64) -> Option<Self> {
++        use usque_core::{AppConfig, EndpointSelection, FrontendSettings, IdentityProvider, IpPolicy, ManagedEndpointIps, TransportPolicy, DnsMode};
++        use usque_core::route64_plan_scope::{Route64PlanContext, Route64Owner, Route64CredentialRevision, Route64NetworkPlan, Route64PlanScope};
++        use usque_core::route64_selection::{Route64OperationFence, Route64SelectionSnapshot};
++        let account = uuid::Uuid::parse_str(&wire.profile_id).ok()?;
++        let outer: SocketAddr = wire.outer_udp_endpoint.parse().ok()?;
++        let inner: std::net::SocketAddrV6 = wire.inner_warp_endpoint.parse().ok()?;
++        let operation = Route64OperationFence::new(fence.session, fence.configuration, fence.network)?;
++        let owner = Route64Owner::new(owner.uid, owner.pid, owner.pid_version)?;
++        let revision = Route64CredentialRevision::new(wire.identity_revision, wire.front_revision)?;
++        let dns = wire.dns_servers.iter().map(|s| s.parse()).collect::<Result<Vec<_>,_>>().ok()?;
++        let mtu = u16::try_from(wire.mtu).ok()?;
++        let network = Route64NetworkPlan::new(Some(wire.identity_ipv4.parse().ok()?), None, mtu, dns)?;
++        let mut config = AppConfig::default();
++        if config.active_profile_id != Some(account) { return None; }
++        config.identity_bindings.insert(account, IdentityProvider::zero_trust("fixture-team").ok()?);
++        config.account_mut(account)?.managed_endpoint_ips = Some(ManagedEndpointIps {
++            ipv4: "162.159.197.2".parse().ok()?, ipv6: *inner.ip(),
++        });
++        config.network.endpoint.selection = EndpointSelection::Custom;
++        config.network.endpoint.port = inner.port();
++        config.network.endpoint.sni = "owned-path.test".into();
++        config.network.ip_policy = IpPolicy::Ipv6Only;
++        config.network.transport = TransportPolicy::Http3;
++        config.network.frontends = FrontendSettings { tunnel: true, socks5: false, http: false };
++        config.network.allow_lan = false;
++        config.network.proxy.system_proxy = false;
++        config.network.masque_connections = 1;
++        config.network.mtu = mtu;
++        config.network.dns_mode = DnsMode::Tunnel;
++        config.network.dns_servers = wire.dns_servers.iter().map(|s| s.parse()).collect::<Result<Vec<_>,_>>().ok()?;
++        let ctx = Route64PlanContext { config: &config, account, outer, inner, fence: operation, owner, revision };
++        let bound = Route64SelectionSnapshot::capture(&config, account, outer, inner)?
++            .bind(&config, account, outer, inner, operation)?;
++        let scope = Route64PlanScope::prepare(bound, &ctx, network.clone())?;
++        Some(Self { config, account, outer, inner, fence: operation, owner, revision, network, scope, lease: None, index: None })
++    }
++    fn outer_matches(&self, remote: SocketAddr, protocol: u8) -> bool {
++        use usque_core::route64_plan_scope::{Route64PlanContext, Route64PhysicalRequest, Route64PhysicalPurpose};
++        let ctx = Route64PlanContext { config: &self.config, account: self.account, outer: self.outer, inner: self.inner,
++            fence: self.fence, owner: self.owner, revision: self.revision };
++        self.scope.matches_outer_request(&ctx, Route64PhysicalRequest { remote, protocol, purpose: Route64PhysicalPurpose::OuterUdp })
++    }
++    fn record_outer(&mut self, remote: SocketAddr, protocol: u8, lease: u64) -> bool {
++        use usque_core::route64_plan_scope::{Route64PlanContext, Route64PhysicalRequest, Route64PhysicalPurpose};
++        let Some(id) = std::num::NonZeroU64::new(lease) else { return false; };
++        let ctx = Route64PlanContext { config: &self.config, account: self.account, outer: self.outer, inner: self.inner,
++            fence: self.fence, owner: self.owner, revision: self.revision };
++        if !self.scope.record_outer_grant(&ctx, Route64PhysicalRequest { remote, protocol, purpose: Route64PhysicalPurpose::OuterUdp }, id) {
++            return false;
++        }
++        self.lease = Some(id);
++        true
++    }
++    // The audited fixture Engine reports readiness only after the actual
++    // authenticated local WG/H3 carrier; the root independently checks the
++    // exact immutable native plan and lease. This is not root TLS inspection.
++    fn record_network(&mut self) -> bool {
++        use usque_core::route64_plan_scope::Route64PlanContext;
++        let Some(id) = self.lease else { return false; };
++        let ctx = Route64PlanContext { config: &self.config, account: self.account, outer: self.outer, inner: self.inner,
++            fence: self.fence, owner: self.owner, revision: self.revision };
++        self.scope.record_carrier(&ctx, id, self.inner) && self.scope.record_network(&ctx, id, &self.network)
++    }
++    fn record_kernel(&mut self, index: u32) -> bool {
++        use usque_core::route64_plan_scope::Route64PlanContext;
++        let (Some(id), Some(index)) = (self.lease, std::num::NonZeroU32::new(index)) else { return false; };
++        let ctx = Route64PlanContext { config: &self.config, account: self.account, outer: self.outer, inner: self.inner,
++            fence: self.fence, owner: self.owner, revision: self.revision };
++        if !self.scope.record_kernel(&ctx, id, index) { return false; }
++        self.index = Some(index);
++        true
++    }
++    fn record_commit(&mut self) -> bool {
++        use usque_core::route64_plan_scope::Route64PlanContext;
++        let (Some(id), Some(index)) = (self.lease, self.index) else { return false; };
++        let ctx = Route64PlanContext { config: &self.config, account: self.account, outer: self.outer, inner: self.inner,
++            fence: self.fence, owner: self.owner, revision: self.revision };
++        self.scope.record_commit(&ctx, id, index) && self.scope.matches_committed(&ctx)
++    }
++    fn record_release(&mut self, id: u64) -> bool {
++        let Some(lease) = std::num::NonZeroU64::new(id) else { return false; };
++        if self.lease != Some(lease) || !self.scope.begin_retire(self.owner, self.fence)
++            || !self.scope.record_release(self.owner, self.fence, lease) { return false; }
++        self.lease = None;
++        true
++    }
++}
++
+ pub struct NativeBackend<R: Runner = NativeRunner> {
+     store: SecureStore<NativeReceipts>,
+     receipts: Option<NativeReceipts>,
+     runner: R,
+@@ -145,8 +252,14 @@
+     #[cfg(test)]
+     standalone_stage: Option<StandaloneOpenVpnScope>,
+     #[cfg(test)]
+     route64_stage: Option<(Fence, SocketAddr)>,
++    #[cfg(test)]
++    route64_expected_wire: Option<usque_ipc::agent_v1::MacosPrepareRoute64>,
++    #[cfg(test)]
++    route64_expected_caller: Option<(super::transaction::Owner, uuid::Uuid)>,
++    #[cfg(test)]
++    route64_ipc_scope: Option<Route64IpcFixtureScope>,
+     device: Option<Utun>,
+     leases: BTreeMap<u64, PhysicalSocket>,
+     next_lease: u64,
+     active: bool,
+@@ -175,8 +288,14 @@
+             #[cfg(test)]
+             standalone_stage: None,
+             #[cfg(test)]
+             route64_stage: None,
++            #[cfg(test)]
++            route64_expected_wire: None,
++            #[cfg(test)]
++            route64_expected_caller: None,
++            #[cfg(test)]
++            route64_ipc_scope: None,
+             device: None,
+             leases: BTreeMap::new(),
+             next_lease: 0,
+             active: false,
+@@ -227,8 +346,65 @@
+         };
+         (retained, network.ok())
+     }
++    // Root fixture supplies only a local allowlist expectation before the
++    // ordinary child connects. This does NOT stage protection or grant a
++    // socket. Actual audited Prepare IPC must consume it.
+     #[cfg(test)]
++    pub(super) fn expect_route64_ipc_fixture(&mut self, fence: Fence, outer: SocketAddr) -> io::Result<()> {
++        if self.route64_expected_wire.is_some() || self.route64_ipc_scope.is_some()
++            || self.route64_stage.is_some() || self.receipts.is_some() || self.plan.is_some() { return Err(unavailable()); }
++        self.route64_expected_wire = Some(usque_ipc::agent_v1::MacosPrepareRoute64 {
++            fence: Some(fence.into()), profile_id: usque_core::DEFAULT_PROFILE_ID.to_string(),
++            outer_udp_endpoint: outer.to_string(), inner_warp_endpoint: "[2606:4700:102::2]:443".into(),
++            // Deterministic deployed fixture: three complete identity writes,
++            // one pin deletion, one front import and one front replacement.
++            identity_revision: 4, front_revision: 2, mtu: 1280,
++            dns_servers: vec!["172.16.0.3".into()],
++            identity_ipv4: "172.16.0.2".into(), identity_ipv6: "2001:db8:1::2".into(),
++        });
++        Ok(())
++    }
++    #[cfg(test)]
++    pub(super) fn bind_route64_ipc_expected_caller(&mut self, owner: super::transaction::Owner, connection: uuid::Uuid) -> io::Result<()> {
++        if self.route64_expected_wire.is_none() || self.route64_expected_caller.is_some()
++            || self.route64_stage.is_some() || owner.uid == 0 || owner.pid == 0 || owner.pid_version == 0 || connection.is_nil() {
++            return Err(unavailable());
++        }
++        self.route64_expected_caller = Some((owner, connection));
++        Ok(())
++    }
++    #[cfg(test)]
++    pub(super) fn route64_fixture_wire_matches(&self, wire: &usque_ipc::agent_v1::MacosPrepareRoute64) -> bool {
++        self.route64_stage.is_none() && self.route64_ipc_scope.is_none() && self.receipts.is_none()
++            && self.plan.is_none() && self.route64_expected_wire.as_ref() == Some(wire)
++    }
++    #[cfg(test)]
++    pub(super) fn stage_route64_ipc_fixture(&mut self, owner: super::transaction::Owner, connection: uuid::Uuid, fence: Fence,
++        wire: &usque_ipc::agent_v1::MacosPrepareRoute64) -> io::Result<()> {
++        if !super::TEST_TUN_ENABLED || std::env::var("USQUE_ROUTE64_PEER_MODE").as_deref() != Ok("kernel-ipc")
++            || self.route64_expected_caller != Some((owner, connection)) || !self.route64_fixture_wire_matches(wire) { return Err(unavailable()); }
++        for (name, value) in [("USQUE_DISPOSABLE_MAC", "1"), ("GITHUB_ACTIONS", "true"), ("RUNNER_ENVIRONMENT", "github-hosted")] {
++            if std::env::var(name).as_deref() != Ok(value) { return Err(unavailable()); }
++        }
++        let scope = Route64IpcFixtureScope::construct(owner, fence, wire).ok_or_else(unavailable)?;
++        self.stage_route64_start(fence, scope.outer)?;
++        self.route64_expected_wire = None;
++        self.route64_expected_caller = None;
++        self.route64_ipc_scope = Some(scope);
++        Ok(())
++    }
++    #[cfg(test)]
++    pub(super) fn record_route64_ipc_kernel(&mut self, index: u32) -> io::Result<()> {
++        if self.route64_ipc_scope.as_mut().is_some_and(|scope| !scope.record_kernel(index)) { return Err(unavailable()); }
++        Ok(())
++    }
++    #[cfg(test)]
++    pub(super) fn record_route64_ipc_commit(&mut self) -> io::Result<()> {
++        if self.route64_ipc_scope.as_mut().is_some_and(|scope| !scope.record_commit()) { return Err(unavailable()); }
++        Ok(())
++    }
++    #[cfg(test)]
+     pub(super) fn stage_route64_start(&mut self, fence: Fence, peer: SocketAddr) -> io::Result<()> {
+         self.require_certain()?;
+         if self.plan.is_some() || self.receipts.is_some() || self.standalone_stage.is_some()
+             || self.route64_stage.is_some() || fence.session.is_nil() || fence.configuration == 0
+@@ -276,7 +452,7 @@
+     #[cfg(test)]
+     pub(super) fn finalize_route64_kernel_fixture(&mut self, fence: Fence, wire: &usque_ipc::agent_v1::TunnelPlan) -> io::Result<bool> {
+         let Some((expected, outer)) = self.route64_stage else { return Ok(false); };
+-        if std::env::var("USQUE_ROUTE64_PEER_MODE").as_deref() != Ok("kernel") { return Ok(false); }
++        if !matches!(std::env::var("USQUE_ROUTE64_PEER_MODE").as_deref(), Ok("kernel" | "kernel-ipc")) { return Ok(false); }
+         for (name, value) in [("USQUE_DISPOSABLE_MAC", "1"), ("GITHUB_ACTIONS", "true"), ("RUNNER_ENVIRONMENT", "github-hosted")] {
+             if std::env::var(name).as_deref() != Ok(value) { return Err(unavailable()); }
+         }
+@@ -293,7 +469,8 @@
+         // registered account identifier. Only the fixed IPv4 application
+         // test tuple is configured; the carrier's inner IPv6 stays separate.
+         let plan = ValidatedTunnelPlan {
+-            profile_id: fence.session, endpoint: outer, endpoint_candidates: vec![outer],
++            profile_id: self.route64_ipc_scope.as_ref().map_or(fence.session, |scope| scope.account),
++            endpoint: outer, endpoint_candidates: vec![outer],
+             control_api_candidates: vec![], mtu: 1280,
+             dns_servers: vec!["172.16.0.3".parse().unwrap()], split_exclusions: vec![],
+             allow_lan: false, kill_switch: false, split_dns: false,
+@@ -303,11 +480,12 @@
+         };
+         if *wire != plan.to_proto() { return Err(unavailable()); }
+         plan.validate_network_fields().map_err(io::Error::other)?;
+         self.verify_protection()?;
++        if self.route64_ipc_scope.as_mut().is_some_and(|scope| !scope.record_network()) { return Err(unavailable()); }
+         self.plan = Some(plan);
+         Ok(true)
+     }
+     // Disposable fixture only: immutable dialect, no WARP control candidates.
+     #[cfg(test)]
+     pub(super) fn finalize_standalone_fixture(&mut self, fence: Fence, wire: usque_ipc::agent_v1::TunnelPlan) -> io::Result<bool> {
+         let Some(scope) = self.standalone_stage else { return Ok(false); };
+@@ -440,9 +618,16 @@
+                 {
+                     probe.socket_lease_ids.push(id);
+                 }
++                #[cfg(test)]
++                if purpose == MacosSocketPurpose::Route64Outer
++                    && self.route64_ipc_scope.as_mut().is_some_and(|scope| !scope.record_outer(remote, protocol, id))
++                {
++                    self.release_socket(fence, id)?;
++                    return Err(unavailable());
++                }
+                 Ok((id, descriptor, permit))
+             }
+             Err(error) => {
+                 self.release_socket(fence, id)?;
+                 Err(error)
+             }
+@@ -471,10 +656,12 @@
+         // The exact permit is durably absent. An already closed TCP peer or
+         // an unpublished socket must not prevent completing this cleanup.
+         let _ = self.leases[&id].shutdown();
+         self.leases.remove(&id);
++        #[cfg(test)]
++        if self.route64_ipc_scope.as_mut().is_some_and(|scope| !scope.record_release(id)) { return Err(unavailable()); }
+         Ok(())
+     }
+     pub fn endpoint_candidates(
+         &mut self,
+         hostname: &str,
+         candidates: Vec<SocketAddr>,
+@@ -631,7 +818,8 @@
+             let allowed = self.receipts.as_ref().is_some_and(|r|
+                 fence == r.fence && r.control_api_candidates.is_empty())
+                 && self.network.is_some() && self.plan.is_none() && self.leases.is_empty()
+-                && remote == peer && protocol == 17 && purpose == MacosSocketPurpose::Route64Outer;
++                && remote == peer && protocol == 17 && purpose == MacosSocketPurpose::Route64Outer
++                && self.route64_ipc_scope.as_ref().is_none_or(|scope| scope.outer_matches(remote, protocol));
+             return if allowed { Ok(()) } else { Err(io::Error::new(
+                 io::ErrorKind::PermissionDenied, "outside staged Route64 outer socket scope")) };
+         }
+@@ -1120,9 +1308,11 @@
+         #[cfg(test)]
+         if step == Step::Protection && self.receipts.is_none() {
+             self.standalone_stage = None;
+             self.route64_stage = None;
++            self.route64_ipc_scope = None;
++            self.route64_expected_wire = None; self.route64_expected_caller = None;
+         }
+         self.require_certain()?;
+         let Some(receipts) = self.receipts.as_ref() else {
+             return Ok(());
+         };
+@@ -1248,7 +1438,7 @@
+                 self.network = None;
+                 self.plan = None;
+                 #[cfg(test)]
+-                { self.standalone_stage = None; self.route64_stage = None; }
++                { self.standalone_stage = None; self.route64_stage = None; self.route64_ipc_scope = None; self.route64_expected_wire = None; self.route64_expected_caller = None; }
+             }
+         }
+         Ok(())
+diff --git a/crates/usque-agent/src/macos/backend/tests.rs b/crates/usque-agent/src/macos/backend/tests.rs
+--- a/crates/usque-agent/src/macos/backend/tests.rs
++++ b/crates/usque-agent/src/macos/backend/tests.rs
+@@ -125,8 +125,11 @@
+         network: None,
+         plan: None,
+         standalone_stage: None,
+         route64_stage: None,
++        route64_expected_wire: None,
++        route64_expected_caller: None,
++        route64_ipc_scope: None,
+         device: None,
+         leases: BTreeMap::new(),
+         next_lease: 0,
+         active: false,
+diff --git a/crates/usque-agent/src/macos/server.rs b/crates/usque-agent/src/macos/server.rs
+--- a/crates/usque-agent/src/macos/server.rs
++++ b/crates/usque-agent/src/macos/server.rs
+@@ -493,8 +493,31 @@
+                     )?;
+                 }
+             }
++            Op::PrepareRoute64(value) => {
++                // Reserved wire dialect is always denied in ordinary builds,
++                // irrespective of ordinary WARP release capability.
++                #[cfg(not(test))]
++                { let _ = value; return Err(p::MacosFailure::ReleaseGated); }
++                #[cfg(test)]
++                {
++                    if !super::TEST_TUN_ENABLED || std::env::var("USQUE_ROUTE64_PEER_MODE").as_deref() != Ok("kernel-ipc") {
++                        return Err(p::MacosFailure::ReleaseGated);
++                    }
++                    let fence = parse(value.fence.clone())?;
++                    if fence.network != self.network_generation { return Err(p::MacosFailure::StaleFence); }
++                    if self.proxy.as_mut().is_none_or(|proxy| proxy.pending()) { return Err(p::MacosFailure::RecoveryIncomplete); }
++                    let state = self.state.as_mut().ok_or(p::MacosFailure::RecoveryIncomplete)?;
++                    if state.state().is_some() || self.owner_connection.is_some() { return Err(p::MacosFailure::Busy); }
++                    // The test-only root expectation is separate from the
++                    // authenticated request. Only this actual operation stages
++                    // the scope and writes the ordinary owner/fence journal.
++                    state.backend_mut().stage_route64_ipc_fixture(owner, connection, fence, &value).map_err(map_error)?;
++                    self.owner_connection = Some(connection);
++                    state.prepare(owner, fence, false).map_err(map_error)?;
++                }
++            }
+             Op::Prepare(value) => {
+                 let fence = parse(value.fence)?;
+                 if fence.network != self.network_generation {
+                     return Err(p::MacosFailure::StaleFence);
+                 }
+@@ -537,8 +560,10 @@
+                     .backend_mut()
+                     .unchanged_network(fence)
+                     .map_err(map_error)?;
+                 state.commit(owner, fence).map_err(map_error)?;
++                #[cfg(test)]
++                state.backend_mut().record_route64_ipc_commit().map_err(map_error)?;
+                 state.backend_mut().set_active();
+             }
+             Op::Disconnect(value) => {
+                 let fence = parse(Some(value))?;
+@@ -567,10 +592,12 @@
+                     .as_ref()
+                     .unwrap()
+                     .backend()
+                     .descriptor(fence)
+                     .map_err(map_error)?;
++                #[cfg(test)]
++                self.state.as_mut().unwrap().backend_mut().record_route64_ipc_kernel(index).map_err(map_error)?;
+                 return Ok((
+                     Reply::Descriptor(p::MacosDescriptor {
+                         fence: Some(fence.into()),
+                         interface_name: name,
+                         interface_index: index,
+@@ -1732,8 +1759,9 @@
+                 .ok_or_else(|| io::Error::other("missing ordinary user identity"))
+         };
+         let mode = std::env::var("USQUE_ROUTE64_PEER_MODE").unwrap_or_else(|_| "echo".to_owned());
+-        check(matches!(mode.as_str(), "echo" | "reverse" | "kernel"), "unknown Route64 fixture mode")?;
+-        let kernel = mode == "kernel";
++        check(matches!(mode.as_str(), "echo" | "reverse" | "kernel" | "kernel-ipc"), "unknown Route64 fixture mode")?;
++        let ipc = mode == "kernel-ipc";
++        let kernel = mode == "kernel" || ipc;
+         let uid = ordinary_id("SUDO_UID")?;
+         let gid = ordinary_id("SUDO_GID")?;
+         let binary = std::env::var_os("USQUE_REAL_ENGINE_TEST_BINARY")
+@@ -1766,11 +1794,17 @@
+         let fence: p::MacosFence = Fence {
+             session: Uuid::new_v4(), configuration: 1, network: 1,
+         }.into();
+         let controlled_peer = UdpSocket::bind((local_ip, 0))?;
+         let endpoint = controlled_peer.local_addr()?;
+         let peer_fd = controlled_peer.as_raw_fd();
++        if ipc {
++            let mut locked = service.lock().map_err(|_| denied())?;
++            let state = locked.state.as_mut().ok_or_else(denied)?;
++            state.backend_mut().expect_route64_ipc_fixture(Fence::try_from(fence.clone())?, endpoint)?;
++            check(state.state().is_none() && state.backend().receipts().is_none(), "expectation mutated native state before IPC")?;
++        }
+ 
+         struct ChildGuard(Child);
+         impl Drop for ChildGuard {
+             fn drop(&mut self) {
+                 if !matches!(self.0.try_wait(), Ok(Some(_))) {
+@@ -1854,7 +1888,11 @@
+             let mut startup_rules = String::new();
+             // The kernel branch inserts real Configure/OpenTun/Commit after
+             // the already authenticated owned outer grant and before release.
+-            let steps: &[usize] = if kernel { &[0, 1, 2, 6, 7, 8, 3, 4, 5] } else { &[0, 1, 2, 3, 4, 5] };
++            if ipc {
++                let mut locked = service.lock().map_err(|_| denied())?;
++                locked.state.as_mut().ok_or_else(denied)?.backend_mut().bind_route64_ipc_expected_caller(owner, connection)?;
++            }
++            let steps: &[usize] = if ipc { &[0, 9, 1, 2, 6, 7, 8, 3, 4, 5] } else if kernel { &[0, 1, 2, 6, 7, 8, 3, 4, 5] } else { &[0, 1, 2, 3, 4, 5] };
+             for &step in steps {
+                 let frame = darwin_fd::receive_frame(&stream, peer)?;
+                 check(frame.descriptor.is_none() && darwin_fd::peer_identity(&stream)? == peer,
+@@ -1865,8 +1903,35 @@
+                     return Err(denied());
+                 };
+                 match (step, body.operation.ok_or_else(denied)?) {
+                     (0 | 1 | 5, Op::Status(_)) => {}
++                    (9, Op::PrepareRoute64(value)) => {
++                        check(ipc && value.fence.as_ref() == Some(&fence), "wrong typed Route64 Prepare fence")?;
++                        let mut locked = service.lock().map_err(|_| denied())?;
++                        let other = Owner { pid_version: owner.pid_version.wrapping_add(1), ..owner };
++                        check(locked.execute(other, connection, Op::PrepareRoute64(value.clone())).is_err(), "unaudited owner accepted")?;
++                        check(locked.execute(owner, Uuid::new_v4(), Op::PrepareRoute64(value.clone())).is_err(), "unexpected connection accepted")?;
++                        let mut variants = Vec::new();
++                        let mut wrong = value.clone(); wrong.identity_revision += 1; variants.push(wrong);
++                        let mut wrong = value.clone(); wrong.front_revision += 1; variants.push(wrong);
++                        let mut wrong = value.clone(); wrong.outer_udp_endpoint = "[2001:db8::9]:443".into(); variants.push(wrong);
++                        let mut wrong = value.clone(); wrong.inner_warp_endpoint = "[2606:4700:102::3]:443".into(); variants.push(wrong);
++                        let mut wrong = value.clone(); wrong.profile_id = Uuid::new_v4().to_string(); variants.push(wrong);
++                        let mut wrong = value.clone(); wrong.mtu += 1; variants.push(wrong);
++                        let mut wrong = value.clone(); wrong.identity_ipv6 = "2001:db8:1::4".into(); variants.push(wrong);
++                        let mut wrong = value.clone(); wrong.fence.as_mut().unwrap().configuration += 1; variants.push(wrong);
++                        // Test the same handler with altered metadata using the
++                        // actual audited child owner, avoiding intentional error
++                        // responses closing the ordinary child's IPC stream.
++                        for wrong in variants {
++                            check(locked.execute(owner, connection, Op::PrepareRoute64(wrong)).is_err(), "altered typed Prepare accepted")?;
++                            let state = locked.state.as_ref().ok_or_else(denied)?;
++                            check(state.state().is_none() && state.backend().receipts().is_none() && locked.owner_connection.is_none(),
++                                "rejected typed Prepare mutated native state")?;
++                        }
++                        check(locked.state.as_ref().ok_or_else(denied)?.backend().route64_fixture_wire_matches(&value),
++                            "received Prepare does not match root expectation")?;
++                    }
+                     (2, Op::CreateSocket(value)) => {
+                         check(value.fence.as_ref() == Some(&fence)
+                             && value.remote_endpoint.parse::<SocketAddr>().ok() == Some(endpoint)
+                             && value.protocol == 17 && value.purpose == p::MacosSocketPurpose::Route64Outer as i32,
+@@ -1905,10 +1970,20 @@
+                             check(status.fence.as_ref() == Some(&fence) && status.caller_owns_transaction
+                                 && status.phase == p::AgentPhase::Preparing as i32, "ownership not confirmed")?;
+                         }
++                        (9, Some(Reply::Empty(_))) => {
++                            let receipt = state.backend().receipts().ok_or_else(denied)?;
++                            let exact = Fence::try_from(fence.clone())?;
++                            check(ipc && state.state().is_some_and(|t| t.owner == owner && t.fence == exact && t.phase == Phase::Preparing)
++                                && receipt.fence == exact && receipt.control_api_candidates.is_empty() && receipt.interface.is_none()
++                                && receipt.routes.is_empty() && receipt.dns.is_empty(), "typed Prepare did not create exact protection-only journal")?;
++                            startup_rules = receipt.pf.as_ref().ok_or_else(denied)?.intended_rules.clone();
++                            state.backend_mut().verify_protection()?;
++                            eprintln!("real authenticated Route64 Prepare IPC bound exact owner, fence and revision metadata before grant");
++                        }
+                         (2, Some(Reply::Descriptor(info))) => {
+                             check(descriptor.is_some() && info.fence.as_ref() == Some(&fence)
+                                 && info.remote_endpoint.parse::<SocketAddr>().ok() == Some(endpoint)
+                                 && info.lease_id != 0 && info.protocol == 17, "wrong real Agent descriptor reply")?;
+                             lease = Some(info.lease_id);
+                             let rules = &state.backend().receipts().and_then(|r| r.pf.as_ref())
+                                 .ok_or_else(denied)?.intended_rules;
+@@ -1917,8 +1992,8 @@
+                             if kernel {
+                                 let exact = Fence::try_from(fence.clone())?;
+                                 let mut wrong = p::TunnelPlan {
+-                                    profile_id: fence.session_id.clone(), endpoint: endpoint.to_string(),
+-                                    endpoint_candidates: vec![endpoint.to_string()], mtu: 1500,
++                                    profile_id: if ipc { usque_core::DEFAULT_PROFILE_ID.to_string() } else { fence.session_id.clone() },
++                                    endpoint: endpoint.to_string(), endpoint_candidates: vec![endpoint.to_string()], mtu: 1500,
+                                     dns_servers: vec!["172.16.0.3".into()], assigned_ipv4: "172.16.0.2/32".into(),
+                                     ..Default::default()
+                                 };
+@@ -1960,8 +2035,8 @@
+                         _ => return Err(io::Error::other("unexpected Agent response")),
+                     }
+                 }
+-                if step == 0 {
+-                    // Test-only root staging after the actual clean Status, bound to the exact audited owner.
++                if step == 0 && !ipc {
++                    // Legacy fixture only; typed IPC mode cannot directly stage here.
+                     let mut service = service.lock().map_err(|_| denied())?;
+                     let state = service.state.as_mut().ok_or_else(denied)?;
+                     let exact = Fence::try_from(fence.clone())?;
+diff --git a/crates/usque-engine/src/macos_agent/request_tests.rs b/crates/usque-engine/src/macos_agent/request_tests.rs
+--- a/crates/usque-engine/src/macos_agent/request_tests.rs
++++ b/crates/usque-engine/src/macos_agent/request_tests.rs
+@@ -1604,8 +1604,9 @@
+     use usque_transport::{PhysicalSocketPurpose, SocketProtector, Route64FrontSession, Route64DataPlaneFixture};
+     use usque_core::route64_selection::Route64OperationFence;
+     let mode = std::env::var("USQUE_ROUTE64_PEER_MODE").unwrap_or_else(|_| "echo".to_owned());
+-    assert!(matches!(mode.as_str(), "echo" | "reverse" | "kernel"));
+-    let kernel = mode == "kernel";
++    assert!(matches!(mode.as_str(), "echo" | "reverse" | "kernel" | "kernel-ipc"));
++    let ipc = mode == "kernel-ipc";
++    let kernel = mode == "kernel" || ipc;
+     let reverse = mode != "echo";
+     let peer_fd: i32 = std::env::var("USQUE_ROUTE64_PEER_FD").unwrap().parse().unwrap();
+     // SAFETY: root fixture passes only the dedicated UDP descriptor through exec.
+@@ -1639,8 +1640,16 @@
+         fence.configuration, fence.network.checked_add(1).unwrap()).unwrap();
+     let approved = approval.bind(operation).unwrap();
+     assert!(approved.profile(stale).is_none());
+     assert!(approved.profile(operation).is_some());
++    let plan_profile_id = if ipc {
++        assert!(approved.prepare_wire(fence.clone(), stale).await.is_none());
++        let wire = approved.prepare_wire(fence.clone(), operation).await.unwrap();
++        let profile_id = wire.profile_id.clone();
++        client.empty(Operation::PrepareRoute64(wire)).await.unwrap();
++        eprintln!("ordinary Engine sent typed Route64 Prepare with current local vault revisions");
++        profile_id
++    } else { fence.session_id.clone() };
+     let protector = crate::macos_socket::MacSocketProtector::new(
+         client.clone(), fence.clone(), &network, vec![], None,
+     ).unwrap();
+     let prepared = client.status().await.unwrap();
+@@ -1709,8 +1718,8 @@
+         assert!(approved.profile(operation).is_some());
+         if kernel {
+             let plan = p::TunnelPlan {
+-                profile_id: fence.session_id.clone(),
++                profile_id: plan_profile_id.clone(),
+                 endpoint: endpoint.to_string(), endpoint_candidates: vec![endpoint.to_string()],
+                 mtu: 1280, dns_servers: vec!["172.16.0.3".into()],
+                 assigned_ipv4: "172.16.0.2/32".into(),
+                 ..Default::default()
