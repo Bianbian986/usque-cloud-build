@@ -31,6 +31,7 @@ jobs:
         run: |
           rustup toolchain install 1.97.1 --profile minimal
           rustup target add --toolchain 1.97.1 aarch64-apple-darwin
+      # Full contextual patch hunks regenerated against the exact combined tree.
       - name: Exact extended combination and root-owned Route64 kernel ordinary UDP
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}

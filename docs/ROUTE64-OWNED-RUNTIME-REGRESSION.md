@@ -202,3 +202,12 @@ release; the root test checks exact native route/DNS/utun/PF receipts,
 active Commit and cleanup against the initial snapshot. This is a
 positive test-only gate; until the new hosted ARM64 job proves both
 root and ordinary child passed, no positive kernel evidence is claimed.
+
+First positive run 51922600618/job 160533166187 failed on git apply
+--check before compile (server and Engine approximate hunk contexts).
+All 92 pinned patches were reconstructed for the five touched source
+files, including the existing suffix projection/restore. Every intended
+old hunk was located, and the corrected positive patch has exact line
+positions, full leading and trailing context, and merged adjacent
+hunks. No runtime result existed for the first attempt. A separate
+corrected hosted run is required.
