@@ -1,0 +1,325 @@
+diff --git a/crates/usque-agent/src/macos/server.rs b/crates/usque-agent/src/macos/server.rs
+--- a/crates/usque-agent/src/macos/server.rs
++++ b/crates/usque-agent/src/macos/server.rs
+@@ -1107,9 +1107,162 @@
+     Ok(())
+ }
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++
++    // Test-only independent non-secret sidecar. The ordinary recovery
++    // executable must be able to recover the existing strict journals
++    // without knowing this record or changing their schema.
++    #[cfg(feature = "macos-test-tun")]
++    #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++    #[serde(deny_unknown_fields)]
++    struct Route64ScopeReceipt {
++        schema: u32,
++        fence: Fence,
++        owner: Owner,
++        connection: Uuid,
++        profile: Uuid,
++        outer: std::net::SocketAddr,
++        inner: std::net::SocketAddrV6,
++        identity_revision: u64,
++        front_revision: u64,
++        identity_ipv4: std::net::Ipv4Addr,
++        identity_ipv6: std::net::Ipv6Addr,
++        mtu: u16,
++        dns: Vec<std::net::IpAddr>,
++        baseline: super::super::network::Network,
++        // Both absent at intent, both present only after actual Commit.
++        lease_id: Option<u64>,
++        interface: Option<super::super::resources::InterfaceReceipt>,
++    }
++    #[cfg(feature = "macos-test-tun")]
++    impl super::super::journal::Evidence for Route64ScopeReceipt {
++        fn validate(&self) -> io::Result<()> {
++            use super::super::resources::{interface_name, usable_address};
++            let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid non-secret Route64 fixture scope receipt");
++            if self.schema != 1 || self.fence.session.is_nil() || self.fence.configuration == 0 || self.fence.network == 0
++                || self.owner.uid == 0 || self.owner.pid == 0 || self.owner.pid_version == 0
++                || self.connection.is_nil() || self.profile.is_nil() || self.identity_revision == 0 || self.front_revision == 0
++                || !usable_address(self.outer.ip()) || self.outer.port() == 0
++                || !usable_address((*self.inner.ip()).into()) || self.inner.port() == 0
++                || self.inner.scope_id() != 0 || self.inner.flowinfo() != 0 || self.outer.ip() == std::net::IpAddr::V6(*self.inner.ip())
++                || !usable_address(self.identity_ipv6.into())
++                || usque_core::route64_plan_scope::Route64NetworkPlan::new(Some(self.identity_ipv4), None, self.mtu, self.dns.clone()).is_none() {
++                return Err(invalid());
++            }
++            self.baseline.validate()?;
++            match (self.lease_id, &self.interface) {
++                (None, None) => {}
++                (Some(id), Some(interface)) if id != 0 && interface.index != 0
++                    && interface.name.starts_with("utun") && interface_name(&interface.name)
++                    && !interface.restored && interface.addresses == vec![ipnet::IpNet::from(std::net::IpAddr::V4(self.identity_ipv4))] => {}
++                _ => return Err(invalid()),
++            }
++            Ok(())
++        }
++    }
++    #[cfg(feature = "macos-test-tun")]
++    impl Route64ScopeReceipt {
++        fn path() -> std::path::PathBuf {
++            Path::new(super::super::STATE_DIRECTORY).join("route64-fixture-scope.json")
++        }
++        fn open() -> io::Result<SecureStore<Self>> {
++            require_root()?;
++            for (name, value) in [("USQUE_DISPOSABLE_MAC", "1"), ("GITHUB_ACTIONS", "true"),
++                ("RUNNER_ENVIRONMENT", "github-hosted"), ("USQUE_ROUTE64_PEER_MODE", "kernel-ipc")] {
++                if std::env::var(name).as_deref() != Ok(value) { return Err(denied()); }
++            }
++            let path = Self::path();
++            super::super::journal::verify_root_parents(&path)?;
++            SecureStore::for_test(path)
++        }
++        fn intent(wire: &p::MacosPrepareRoute64, owner: Owner, connection: Uuid,
++            baseline: super::super::network::Network) -> io::Result<Self> {
++            use super::super::journal::Evidence;
++            let value = Self {
++                schema: 1, fence: Fence::try_from(wire.fence.clone().ok_or_else(denied)?)?, owner, connection,
++                profile: Uuid::parse_str(&wire.profile_id).map_err(io::Error::other)?,
++                outer: wire.outer_udp_endpoint.parse().map_err(io::Error::other)?,
++                inner: wire.inner_warp_endpoint.parse().map_err(io::Error::other)?,
++                identity_revision: wire.identity_revision, front_revision: wire.front_revision,
++                identity_ipv4: wire.identity_ipv4.parse().map_err(io::Error::other)?,
++                identity_ipv6: wire.identity_ipv6.parse().map_err(io::Error::other)?,
++                mtu: u16::try_from(wire.mtu).map_err(io::Error::other)?,
++                dns: wire.dns_servers.iter().map(|s| s.parse()).collect::<Result<_,_>>().map_err(io::Error::other)?,
++                baseline, lease_id: None, interface: None,
++            };
++            value.validate()?;
++            Ok(value)
++        }
++        fn digest() -> io::Result<String> {
++            use sha2::{Digest, Sha256};
++            // The sidecar contains only non-secret synthetic fixture metadata.
++            // Compare raw bytes, including its persistent revision envelope.
++            let bytes = fs::read(Self::path())?;
++            Ok(format!("{:x}", Sha256::digest(bytes)))
++        }
++        fn record_commit(&mut self, lease_id: u64, transaction: &super::super::transaction::Transaction,
++            native: &super::super::resources::NativeReceipts) -> io::Result<()> {
++            use super::super::journal::Evidence;
++            if self.lease_id.is_some() || self.interface.is_some() || transaction.owner != self.owner
++                || transaction.fence != self.fence || transaction.phase != Phase::Active || native.fence != self.fence
++                || native.control_api_candidates.len() != 0 || native.routes.is_empty() || native.dns.is_empty()
++                || native.pf.as_ref().is_none_or(|r| r.restored) {
++                return Err(denied());
++            }
++            self.lease_id = Some(lease_id);
++            self.interface = native.interface.clone();
++            self.validate()
++        }
++    }
++
++    #[cfg(feature = "macos-test-tun")]
+     #[test]
++    #[ignore = "real Route64 native sidecar crash evidence; disposable hosted root macOS only"]
++    fn route64_ipc_durable_scope_crash_root() -> io::Result<()> {
++        if std::env::var("USQUE_ROUTE64_PEER_MODE").as_deref() != Ok("kernel-ipc") { return Err(denied()); }
++        run_route64_root_fixture("durable-recovery", false)
++    }
++
++    #[cfg(feature = "macos-test-tun")]
++    #[test]
++    #[ignore = "independent process readback after ordinary native recovery; disposable hosted root macOS only"]
++    fn route64_ipc_durable_scope_verify_after_recovery() -> io::Result<()> {
++        use super::super::journal::Evidence;
++        let _service_lock = super::super::journal::service_lock()?;
++        let mut store = Route64ScopeReceipt::open()?;
++        let receipt = store.load()?.ok_or_else(denied)?;
++        receipt.validate()?;
++        if receipt.lease_id.is_none() || receipt.interface.is_none()
++            || receipt.profile != usque_core::DEFAULT_PROFILE_ID || receipt.identity_revision != 4 || receipt.front_revision != 2
++            || receipt.inner != "[2606:4700:102::2]:443".parse().unwrap() {
++            return Err(denied());
++        }
++        let mut state = open_state()?;
++        if state.state().is_some() || state.backend().receipts().is_some() || state.backend_mut().preflight()? != receipt.baseline {
++            return Err(io::Error::other("ordinary recovery did not restore exact original native network"));
++        }
++        let digest = Route64ScopeReceipt::digest()?;
++        // Strict schema/tamper failures cannot overwrite the committed evidence.
++        let mut wrong = receipt.clone(); wrong.schema += 1;
++        assert!(store.save_value(Some(&wrong)).is_err());
++        let mut wrong = receipt.clone(); wrong.front_revision = 0;
++        assert!(store.save_value(Some(&wrong)).is_err());
++        let mut wrong = receipt.clone(); wrong.outer = wrong.inner.into();
++        assert!(store.save_value(Some(&wrong)).is_err());
++        let mut json = serde_json::to_value(&receipt).map_err(io::Error::other)?;
++        json.as_object_mut().ok_or_else(denied)?.insert("unexpected".into(), serde_json::Value::Null);
++        assert!(serde_json::from_value::<Route64ScopeReceipt>(json).is_err());
++        assert_eq!(Route64ScopeReceipt::digest()?, digest);
++        state.recover_as_administrator()?;
++        if state.state().is_some() || state.backend().receipts().is_some() { return Err(denied()); }
++        eprintln!("ROUTE64_SCOPE_AFTER_ORDINARY_RECOVERY_SHA256={digest}");
++        store.save_value(None)?;
++        if store.load()?.is_some() { return Err(denied()); }
++        eprintln!("new root process verified unchanged sidecar and clean native journals before sidecar retirement");
++        Ok(())
++    }
++    #[test]
+     fn standalone_openvpn_wire_dispatch_denies_missing_state_and_replay() {
+         let service = Mutex::new(Service {
+             proxy: None,
+@@ -1782,8 +1935,8 @@
+         check(matches!(mode.as_str(), "echo" | "reverse" | "kernel" | "kernel-ipc"), "unknown Route64 fixture mode")?;
+         let ipc = mode == "kernel-ipc";
+         let kernel = mode == "kernel" || ipc;
+-        check(matches!(fault, "none" | "cancel" | "outer-loss" | "disconnect")
++        check(matches!(fault, "none" | "cancel" | "outer-loss" | "disconnect" | "durable-recovery")
+             && (fault == "none" || ipc) && (!reuse_clean_namespace || ipc), "invalid Route64 fault mode")?;
+         let uid = ordinary_id("SUDO_UID")?;
+         let gid = ordinary_id("SUDO_GID")?;
+         let binary = std::env::var_os("USQUE_REAL_ENGINE_TEST_BINARY")
+@@ -1910,8 +2063,10 @@
+             let connection = Uuid::new_v4();
+             let mut sequence = 0;
+             let mut lease = None;
+             let mut startup_rules = String::new();
++            let mut durable_store: Option<SecureStore<Route64ScopeReceipt>> = None;
++            let mut durable_receipt: Option<Route64ScopeReceipt> = None;
+             // The kernel branch inserts real Configure/OpenTun/Commit after
+             // the already authenticated owned outer grant and before release.
+             if ipc {
+                 let mut locked = service.lock().map_err(|_| denied())?;
+@@ -1920,7 +2075,8 @@
+             let steps: &[usize] = match fault {
+                 "cancel" => &[0, 9, 1, 2, 3, 4, 5],
+                 "outer-loss" => &[0, 9, 1, 2, 6, 7, 8, 10, 3, 4, 5],
+                 "disconnect" => &[0, 9, 1, 2, 6, 7, 8, 3, 4],
++                "durable-recovery" => &[0, 9, 1, 2, 6, 7, 8, 11],
+                 _ if ipc => &[0, 9, 1, 2, 6, 7, 8, 3, 4, 5],
+                 _ if kernel => &[0, 1, 2, 6, 7, 8, 3, 4, 5],
+                 _ => &[0, 1, 2, 3, 4, 5],
+@@ -1936,7 +2092,8 @@
+                 };
+                 match (step, body.operation.ok_or_else(denied)?) {
+                     (0 | 1 | 5, Op::Status(_)) => {}
+                     (10, Op::Status(_)) => check(fault == "outer-loss", "unexpected active fault status")?,
++                    (11, Op::Status(_)) => check(fault == "durable-recovery", "unexpected durable scope status")?,
+                     (9, Op::PrepareRoute64(value)) => {
+                         check(ipc && value.fence.as_ref() == Some(&fence), "wrong typed Route64 Prepare fence")?;
+                         let mut locked = service.lock().map_err(|_| denied())?;
+@@ -1963,8 +2120,18 @@
+                                 "rejected typed Prepare mutated native state")?;
+                         }
+                         }
+                         check(locked.state.as_ref().ok_or_else(denied)?.backend().route64_fixture_wire_matches(&value),
+                             "received Prepare does not match root expectation")?;
++                        if fault == "durable-recovery" {
++                            check(!Route64ScopeReceipt::path().exists(), "existing durable fixture sidecar")?;
++                            let intent = Route64ScopeReceipt::intent(&value, owner, connection, physical.clone())?;
++                            let mut store = Route64ScopeReceipt::open()?;
++                            store.save_value(Some(&intent))?;
++                            check(store.load()?.as_ref() == Some(&intent), "sidecar pre-Prepare intent readback failed")?;
++                            durable_store = Some(store);
++                            durable_receipt = Some(intent);
++                            eprintln!("root non-secret Route64 scope intent durably saved before authenticated Prepare");
++                        }
+                     }
+                     (2, Op::CreateSocket(value)) => {
+                         check(value.fence.as_ref() == Some(&fence)
+@@ -2086,8 +2253,23 @@
+                         (8, Some(Reply::Empty(_))) => {
+                             check(kernel && state.state().is_some_and(|t| t.phase == Phase::Active), "Route64 real commit absent")?;
+                             state.backend_mut().verify_protection()?;
+                             eprintln!("real root Agent committed exact Route64 kernel network plan");
++                            if fault == "durable-recovery" {
++                                let receipt = durable_receipt.as_mut().ok_or_else(denied)?;
++                                receipt.record_commit(lease.ok_or_else(denied)?, state.state().ok_or_else(denied)?,
++                                    state.backend().receipts().ok_or_else(denied)?)?;
++                                let store = durable_store.as_mut().ok_or_else(denied)?;
++                                store.save_value(Some(receipt))?;
++                                check(store.load()?.as_ref() == Some(&*receipt), "sidecar committed readback failed")?;
++                                let digest = Route64ScopeReceipt::digest()?;
++                                eprintln!("ROUTE64_SCOPE_BEFORE_CRASH_SHA256={digest}");
++                            }
+                         }
++                        (11, Some(Reply::Status(status))) => {
++                            check(fault == "durable-recovery" && status.phase == p::AgentPhase::Active as i32
++                                && status.caller_owns_transaction && durable_receipt.as_ref().is_some_and(|r| r.lease_id.is_some()),
++                                "child did not acknowledge real committed native scope")?;
++                        }
+                         (10, Some(Reply::Status(status))) => {
+                             check(fault == "outer-loss" && status.phase == p::AgentPhase::Active as i32
+                                 && status.caller_owns_transaction, "outer fault must occur after real kernel commit")?;
+@@ -2124,14 +2306,26 @@
+                     service.owner_connection = Some(connection);
+                 }
+                 darwin_fd::send_frame(&stream, &encode_frame(&response).map_err(io::Error::other)?,
+                     descriptor.as_ref())?;
++                if fault == "durable-recovery" && step == 11 {
++                    // Kill ONLY the exact audited child spawned by this root
++                    // fixture. No graceful stop or release RPC is issued.
++                    child.0.kill()?;
++                    break;
++                }
+             }
+             let deadline = Instant::now() + Duration::from_secs(10);
+             loop {
+                 if let Some(status) = child.0.try_wait()? {
+-                    check(status.success(), "Engine authenticated transport test failed")?;
++                    if fault == "durable-recovery" {
++                        use std::os::unix::process::ExitStatusExt;
++                        check(status.signal() == Some(libc::SIGKILL), "expected exact child abrupt termination")?;
++                        eprintln!("root terminated exact audited ordinary Engine after Commit without release or Disconnect");
++                    } else {
++                        check(status.success(), "Engine authenticated transport test failed")?;
++                    }
+                     break;
+                 }
+                 check(Instant::now() < deadline, "Engine fixture did not exit after disconnect")?;
+                 thread::sleep(Duration::from_millis(20));
+             }
+@@ -2146,8 +2340,17 @@
+             )))?;
+             return Err(error);
+         }
++        if fault == "durable-recovery" {
++            check(state.state().is_some_and(|t| t.phase == Phase::Active) && state.backend().receipts().is_some(),
++                "crash fixture lost actual native recovery journal before process exit")?;
++            state.backend_mut().verify_protection()?;
++            eprintln!("root process leaving actual active native journals for independent ordinary recovery");
++            // Exiting this test executable drops root-owned descriptors but
++            // deliberately does not call owner_lost/Disconnect/recover.
++            return Ok(());
++        }
+         check(state.backend_mut().preflight()? == physical, "network snapshot differs after disconnect")?;
+         if fault == "none" {
+             eprintln!("root Agent actual dispatcher and Engine Route64 closure verified");
+         } else {
+             eprintln!("Route64 actual fault cycle {fault} ended with original network snapshot and clean native journal");
+diff --git a/crates/usque-engine/src/macos_agent/request_tests.rs b/crates/usque-engine/src/macos_agent/request_tests.rs
+--- a/crates/usque-engine/src/macos_agent/request_tests.rs
++++ b/crates/usque-engine/src/macos_agent/request_tests.rs
+@@ -1609,7 +1609,7 @@
+     let kernel = mode == "kernel" || ipc;
+     let reverse = mode != "echo";
+     let fault = std::env::var("USQUE_ROUTE64_FAULT_MODE").unwrap_or_else(|_| "none".to_owned());
+-    assert!(matches!(fault.as_str(), "none" | "cancel" | "outer-loss" | "disconnect"));
++    assert!(matches!(fault.as_str(), "none" | "cancel" | "outer-loss" | "disconnect" | "durable-recovery"));
+     assert!(fault == "none" || ipc);
+     let peer_fd: i32 = std::env::var("USQUE_ROUTE64_PEER_FD").unwrap().parse().unwrap();
+     // SAFETY: root fixture passes only the dedicated UDP descriptor through exec.
+@@ -1754,8 +1754,18 @@
+             client.empty(Operation::Configure(p::MacosConfigure { fence: Some(fence.clone()), plan: Some(plan) })).await.unwrap();
+             let (info, fd) = client.descriptor(Operation::OpenTun(fence.clone())).await.unwrap();
+             super::verify_utun(&fd, &info).unwrap();
+             client.empty(Operation::Commit(fence.clone())).await.unwrap();
++            if fault == "durable-recovery" {
++                eprintln!("ordinary Engine acknowledged real committed Route64 kernel scope before abrupt termination");
++                let status = client.status().await.unwrap();
++                assert_eq!(status.phase, p::AgentPhase::Active as i32);
++                // Root kills this exact process while it still owns the
++                // actual carrier, lease and kernel descriptor; destructors
++                // and graceful Disconnect must not run.
++                tokio::time::sleep(Duration::from_secs(30)).await;
++                panic!("durable fixture child was not terminated");
++            }
+             let io = owned.runtime.attach_tun().unwrap();
+             let cancellation = CancellationToken::new();
+             let (failure, observed) = tokio::sync::watch::channel(None);
+             let pump = crate::macos_tun_io::spawn_with(

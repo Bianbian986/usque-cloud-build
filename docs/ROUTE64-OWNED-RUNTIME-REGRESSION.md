@@ -435,3 +435,47 @@ fault lifecycle remains unverified because corrected ARM job
 160559026210 cancelled before execution. Do not call mixed-architecture
 individual evidence full ARM lifecycle, external provider or production
 acceptance.
+
+
+### Independent durable non-secret scope receipt / ordinary recovery compatibility (staged)
+
+A new targeted standard Intel hosted test-only mode keeps the exact 92,
+kernel, typed, authenticated IPC and corrected fault patches; it does not
+rerun prior positive or fault cases. Scope metadata is deliberately a
+separate versioned root-owned `SecureStore` sidecar in the fresh isolated
+namespace. The existing strict transaction/native receipts schema and
+ordinary non-test recovery binary remain unchanged. The scope contains
+only non-secret synthetic profile, audited owner+connection, exact fence,
+outer/inner peers, test-vault revisions, assigned addresses, MTU/DNS and
+original native physical snapshot. Intent is atomically persisted and read
+back **before** real authenticated Prepare, then actual lease and interface
+are persisted/read back only after real Agent Commit. No key, secret hash,
+access token or raw import is written.
+
+The actual ordinary test Engine acknowledges the real kernel Commit and
+active Status. Root kills only that exact audited spawned child process;
+no ReleaseSocket/Disconnect or graceful destructor path is used. Root
+test then exits normally with actual active native receipts and PF
+protection retained, dropping its descriptors but deliberately not
+performing recovery. The existing independent local deadline watchdog
+encloses the entire crash/recovery/readback sequence, so on interruption
+it still performs administrator recovery; the fixed sequence always
+invokes the ordinary non-test Agent `--recover-state` in a separate local
+process even if the crash stage fails. No host other than the disposable
+runner is changed.
+
+A fresh root test process then reopens the existing actual journals,
+requires Clean and exact baseline physical network readback after the
+ordinary recovery binary, reopens the independently persisted committed
+sidecar, rejects invalid schema/revision/recursive peer and unknown
+fields without altering it, and retires the sidecar only after verified
+native cleanup. The runner requires an exact SHA256 equality of the
+**non-secret sidecar envelope bytes** before abrupt termination and after
+ordinary recovery, two exact root one-pass outputs (the ordinary child
+is intentionally SIGKILLed, not counted as pass), actual separate
+recovery marker and no previous fault/success UDP markers. This is
+compatibility evidence for the actual ordinary recovery implementation
+in this pinned test tree, not an installation upgrade from a previous
+released package. It does not make a new production sidecar schema,
+authorize automatic replay, implement actual Keychain record revisions,
+or enable any real provider/App/release. Pending actual hosted result.

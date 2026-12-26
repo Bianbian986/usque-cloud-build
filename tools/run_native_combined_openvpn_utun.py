@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import stat
 import subprocess
 import sys
@@ -65,6 +66,14 @@ ROUTE64_DISCONNECT_MARKERS = (
     "ordinary Engine observed real disconnect failure and closed owner stream",
     "actual lost-owner handler recovered failed Disconnect and repeated native recovery was idempotent",
     "Route64 actual fault cycle disconnect ended with original network snapshot and clean native journal",
+)
+ROUTE64_DURABLE_MARKERS = (
+    "root non-secret Route64 scope intent durably saved before authenticated Prepare",
+    "ordinary Engine acknowledged real committed Route64 kernel scope before abrupt termination",
+    "root terminated exact audited ordinary Engine after Commit without release or Disconnect",
+    "root process leaving actual active native journals for independent ordinary recovery",
+    "ordinary non-test recovery binary completed in a separate process",
+    "new root process verified unchanged sidecar and clean native journals before sidecar retirement",
 )
 PINNED = "f0358c5638929e7ad76565fcbdf3a38270498bda"
 
@@ -157,21 +166,27 @@ def build(clone, package, features, env):
     return artifact_path(result.stdout.splitlines(), package.replace("-", "_"), clone / "target")
 
 
-def run(clone, *, route64=False, architecture="x86_64", route64_boundary=False, route64_kernel=False, route64_ipc=False, route64_faults=False, route64_disconnect_only=False):
+def run(clone, *, route64=False, architecture="x86_64", route64_boundary=False, route64_kernel=False, route64_ipc=False, route64_faults=False, route64_disconnect_only=False, route64_durable=False):
     if type(route64) is not bool:
         raise ValueError("fixture selection is a fixed boolean")
     if type(route64_boundary) is not bool or (route64_boundary and (not route64 or architecture != "arm64")):
         raise ValueError("Route64 boundary requires the explicit native ARM64 fixture")
     if type(route64_disconnect_only) is not bool or (route64_disconnect_only and (not route64_ipc or route64_faults or architecture != "x86_64")):
         raise ValueError("targeted disconnect recovery requires explicit isolated Intel-only mode")
-    if type(route64_kernel) is not bool or (route64_kernel and (not route64 or route64_boundary or (architecture != "arm64" and not route64_disconnect_only))):
-        raise ValueError("Route64 kernel requires explicit ARM64 fixture, except the distinct Intel Disconnect target")
+    if type(route64_durable) is not bool or (route64_durable and (not route64_ipc or route64_faults or route64_disconnect_only or architecture != "x86_64")):
+        raise ValueError("durable scope recovery requires explicit isolated Intel-only mode")
+    if type(route64_kernel) is not bool or (route64_kernel and (not route64 or route64_boundary or (architecture != "arm64" and not (route64_disconnect_only or route64_durable)))):
+        raise ValueError("Route64 kernel requires explicit ARM64 fixture, except distinct Intel recovery targets")
     if type(route64_ipc) is not bool or (route64_ipc and not route64_kernel):
         raise ValueError("Route64 IPC requires explicit isolated kernel mode")
     if type(route64_faults) is not bool or (route64_faults and not route64_ipc):
         raise ValueError("fault lifecycle requires explicit isolated Route64 IPC mode")
     require_host(architecture)
     check_fixture_tree(clone, route64=route64)
+    if route64_durable:
+        source = (clone / "crates/usque-agent/src/macos/server.rs").read_text(encoding="utf-8")
+        if any(source.count("fn " + name + "()") != 1 for name in ("route64_ipc_durable_scope_crash_root", "route64_ipc_durable_scope_verify_after_recovery")):
+            raise ValueError("expected exact separate durable scope tests missing")
     if route64_disconnect_only:
         source = (clone / "crates/usque-agent/src/macos/server.rs").read_text(encoding="utf-8")
         if source.count("fn route64_ipc_disconnect_recovery_real_root_and_engine()") != 1:
@@ -231,6 +246,8 @@ def run(clone, *, route64=False, architecture="x86_64", route64_boundary=False, 
         markers = ROUTE64_FAULT_MARKERS
     if route64_disconnect_only:
         markers = ROUTE64_DISCONNECT_MARKERS + ROUTE64_IPC_MARKERS + (ROUTE64_KERNEL_MARKERS[0],)
+    if route64_durable:
+        markers = ROUTE64_DURABLE_MARKERS + ROUTE64_IPC_MARKERS + (ROUTE64_KERNEL_MARKERS[0],)
     # Explicitly select reverse IPv4 UDP/IP payload over the local WG/IPv6/H3
     # fixture; this is the logical packet mux, never a kernel utun claim.
     mode = ["USQUE_ROUTE64_PEER_MODE=kernel-ipc" if route64_ipc else "USQUE_ROUTE64_PEER_MODE=kernel" if route64_kernel else "USQUE_ROUTE64_PEER_MODE=reverse"] if route64 else []
@@ -238,7 +255,14 @@ def run(clone, *, route64=False, architecture="x86_64", route64_boundary=False, 
            "USQUE_DISPOSABLE_MAC=1", "GITHUB_ACTIONS=true", "RUNNER_ENVIRONMENT=github-hosted",
            f"USQUE_REAL_ENGINE_TEST_BINARY={engine}", *mode, str(agent),
            "--ignored", "--exact", test, "--test-threads=1", "--nocapture", "--color=never"]
-    label = ("ROUTE64 INTEL TARGETED DISCONNECT RECOVERY" if route64_disconnect_only else
+    if route64_durable:
+        # The independent local watchdog encloses the entire crash/recover/readback
+        # sequence, not just the crash stage. Failure/timeout still invokes its
+        # existing administrator recovery path without Actions network access.
+        sequence = Path(__file__).resolve().with_name("run_route64_durable_scope_sequence.py")
+        cmd = [sys.executable, str(clone / "tool/macos_tun_deadline.py"), sys.executable, str(sequence), str(agent), str(engine)]
+    label = ("ROUTE64 INTEL DURABLE SCOPE PROCESS RECOVERY" if route64_durable else
+             "ROUTE64 INTEL TARGETED DISCONNECT RECOVERY" if route64_disconnect_only else
              "ROUTE64 AUTHENTICATED IPC FAULT LIFECYCLE" if route64_faults else
              "ROUTE64 AUTHENTICATED PREPARE IPC KERNEL UDP" if route64_ipc else
              "ROUTE64 KERNEL POSITIVE UDP" if route64_kernel else
@@ -258,6 +282,11 @@ def run(clone, *, route64=False, architecture="x86_64", route64_boundary=False, 
             or any(log.count(marker) != 1 for marker in markers)):
         raise RuntimeError("exact root Agent and ordinary Engine " + label + " acceptance not proved")
     if route64:
+        if route64_durable:
+            before = re.findall(r"ROUTE64_SCOPE_BEFORE_CRASH_SHA256=([0-9a-f]{64})", log)
+            after = re.findall(r"ROUTE64_SCOPE_AFTER_ORDINARY_RECOVERY_SHA256=([0-9a-f]{64})", log)
+            if len(before) != 1 or before != after or ROUTE64_KERNEL_MARKERS[1] in log or any(m in log for m in ROUTE64_FAULT_MARKERS):
+                raise RuntimeError("durable scope did not prove byte-identical cross-process sidecar and independent native cleanup")
         if route64_disconnect_only:
             if ROUTE64_KERNEL_MARKERS[1] in log or any(m in log for m in ROUTE64_FAULT_MARKERS[:5]):
                 raise RuntimeError("targeted Disconnect verification must not repeat other fault or success UDP cases")
@@ -272,7 +301,9 @@ def run(clone, *, route64=False, architecture="x86_64", route64_boundary=False, 
         # reverse fixture, nor can an unrelated OpenVPN TUN marker count.
         if any(marker in log for marker in MARKERS):
             raise RuntimeError("unexpected OpenVPN fixture ran with Route64")
-        if route64_disconnect_only:
+        if route64_durable:
+            print("Exact hosted Intel durable non-secret Route64 scope sidecar and separate ordinary native recovery passed; no production scope replay or external acceptance.", flush=True)
+        elif route64_disconnect_only:
             print("Exact hosted Intel targeted Disconnect recovery passed; ARM64 consecutive lifecycle acceptance still separate.", flush=True)
         elif route64_faults:
             print(f"Exact combined {architecture} three consecutive authenticated Route64 fault lifecycle cases passed; no production, external or release acceptance.", flush=True)
