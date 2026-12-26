@@ -150,3 +150,14 @@ invalid tuples must not get a reply. Require an ordinary bound UDP
 socket to receive independently constructed reverse payload, then
 exact grant/utun/route/DNS cleanup. Keep the existing fixed logical
 vector and production denial gates intact.
+
+The first run 51909576523/job 160491493762 applied all exact patches,
+compiled the actual ARM64 test and entered the real root fixture. It
+failed on the test input parser's `SplitDnsServers` error before reaching
+the intended negative finalization. The ordinary plan's IPv4 split DNS
+must be the Engine-owned literal `198.18.0.1` (upstream plan validator and
+its existing test), not the Route64 service address. The fixture corrects
+only that literal and its exact blob pin; no product behavior changes.
+The deadline supervisor invoked administrator recovery after failure.
+The corrected boundary must pass a fresh single hosted run before any
+claim of boundary verification.

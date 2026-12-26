@@ -31,6 +31,7 @@ jobs:
         run: |
           rustup toolchain install 1.97.1 --profile minimal
           rustup target add --toolchain 1.97.1 aarch64-apple-darwin
+      # Plan validator requires the Engine-owned IPv4 split-DNS address (synthetic, not dialed).
       - name: Exact extended combination and root-owned Route64 kernel negative boundary
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}

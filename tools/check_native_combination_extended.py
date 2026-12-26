@@ -54,7 +54,7 @@ ROUTE64_PENDING = (
 ROUTE64_QUIET_CORRECTION = (
     "macos-route64-quiet-vault-read.patch", "5918d4a29db6ef7fd7a65027ec9bc2a44759b05e",
 )
-ROUTE64_BOUNDARY = ("macos-route64-kernel-boundary-regression.patch", "44ca228d73d4d995b9c130e6c6acf1edf784cb6e")
+ROUTE64_BOUNDARY = ("macos-route64-kernel-boundary-regression.patch", "b95923d95fd3563f0ee067904bafd20ee06f495f")
 MARKER = (
     '+\n+#[cfg(all(feature = "macos-test-tun", feature = "wireguard"))]\n'
     '+#[tokio::test]\n'

@@ -17,7 +17,7 @@ diff --git a/crates/usque-agent/src/macos/server.rs b/crates/usque-agent/src/mac
 +                                    endpoint_candidates: vec!["192.0.2.20:443".into()],
 +                                    control_api_candidates: vec!["192.0.2.21:443".into()],
 +                                    assigned_ipv4: "172.16.0.2/32".into(),
-+                                    dns_servers: vec!["172.16.0.3".into()],
++                                    dns_servers: vec!["198.18.0.1".into()],
 +                                    mtu: 1280, split_dns: true,
 +                                    ..Default::default()
 +                                };
