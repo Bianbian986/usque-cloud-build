@@ -330,3 +330,19 @@ across real production crashes and implementing actual production vault
 revision adapters remain separate blockers; existing journal already
 retains actual owner/fence and PF/native receipt evidence. No external
 service, real credentials, installed app or release is authorized.
+
+Corrected direct-staging removal fixture
+[51926716480/job 160546261087](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51926716480/job/160546261087)
+at e0ca47a931d52f6be59e49e73e4631ed491c480f completed SUCCESS, all job
+steps successful. Actual decoded raw log confirms KERNEL, TYPED and IPC
+patch application; ordinary Engine and Agent compile with new Route64
+Prepare still release-gated; native arm64 fixture and recovery binaries;
+the mandatory real authenticated Route64 Prepare IPC owner/fence/revision
+marker and ordinary Engine current-vault-revisions marker; actual root
+kernel network commit; ordinary application reverse UDP via kernel utun
+and shared Darwin pump; root and ordinary-child tests each exactly one
+pass/zero failures, and verified Agent cleanup. This is the first real
+audited framed Prepare IPC positive result, in a disposable **test-only**
+dialect, with the controlled local carrier. It does not prove production
+handoff, actual keychain revision API, durable full scope metadata across
+crash, real external Route64/WARP, installed App, throughput or release.
