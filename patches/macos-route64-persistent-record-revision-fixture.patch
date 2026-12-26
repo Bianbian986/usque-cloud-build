@@ -1,0 +1,149 @@
+diff --git a/crates/usque-platform/src/macos_keychain/sealed.rs b/crates/usque-platform/src/macos_keychain/sealed.rs
+--- a/crates/usque-platform/src/macos_keychain/sealed.rs
++++ b/crates/usque-platform/src/macos_keychain/sealed.rs
+@@ -543,3 +543,145 @@
+         assert!(Contents::decode(&reserved.encode()).is_err());
+     }
+ }
++
++// This fixture is deliberately not connected to production authorization.
++// Content revisions are local keyed comparisons, not monotonic generations.
++#[cfg(test)]
++mod route64_persistent_revision_fixture {
++    use super::*;
++    use super::super::{account::AccountKeychain, SecretRecord};
++    use ring::hmac;
++    use std::process::Command;
++    use uuid::Uuid;
++
++    // Substitute *only* the OS key holder. The real packed identity and
++    // authenticated sealed vault implementation remain in use. This path is
++    // newly allocated by the parent test; the login Keychain is never opened.
++    struct TemporaryKeyHolder(PathBuf);
++    impl KeychainStore for TemporaryKeyHolder {
++        fn get(&mut self, name: &str) -> Result<Option<Bytes>, VaultError> {
++            if name != KEY_ACCOUNT { return Ok(None); }
++            match fs::read(&self.0) {
++                Ok(bytes) => Ok(Some(Zeroizing::new(bytes))),
++                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
++                Err(e) => Err(storage(e)),
++            }
++        }
++        fn add(&mut self, name: &str, value: &[u8]) -> Result<(), VaultError> {
++            assert_eq!(name, KEY_ACCOUNT);
++            let mut file = OpenOptions::new().write(true).create_new(true)
++                .mode(0o600).custom_flags(OPEN_FLAGS).open(&self.0).map_err(storage)?;
++            file.write_all(value).map_err(storage)?;
++            file.sync_all().map_err(storage)
++        }
++        fn put(&mut self, _: &str, _: &[u8]) -> Result<(), VaultError> {
++            Err(invalid())
++        }
++        fn delete(&mut self, name: &str) -> Result<(), VaultError> {
++            assert_ne!(name, KEY_ACCOUNT);
++            Ok(())
++        }
++    }
++    fn vault(dir: &Path) -> SealedKeychain {
++        SealedKeychain::new(Box::new(TemporaryKeyHolder(dir.join("fixture-key"))),
++            Some(dir.to_owned()))
++    }
++    fn account(dir: &Path) -> AccountKeychain {
++        AccountKeychain::new(Box::new(vault(dir)), Some(dir.to_owned()))
++    }
++    // No cached field/identity read, legacy migration, key creation, or network.
++    // Authentication, fresh packed record selection, and comparison are under
++    // the same sealed-file lock. The keyed token is never printed or persisted.
++    fn current_revision(dir: &Path, id: Uuid) -> Result<hmac::Tag, VaultError> {
++        let mut backend = vault(dir);
++        let key = backend.key(false)?;
++        let _guard = lock(dir)?;
++        let bytes = read_sealed(dir)?.ok_or_else(invalid)?;
++        let contents = open(&key, &bytes)?;
++        let name = format!("{id}/identity-v1");
++        let Lookup::Value(value) = contents.lookup(&name) else { return Err(invalid()); };
++        let derivation = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &key[..]),
++            b"USQUE test-only Route64 content revision key v1");
++        let revision_key = hmac::Key::new(hmac::HMAC_SHA256, derivation.as_ref());
++        let mut mac = hmac::Context::with_key(&revision_key);
++        mac.update(b"packed identity v1\0");
++        mac.update(id.as_bytes());
++        mac.update(&value);
++        Ok(mac.sign())
++    }
++    fn same_revision(dir: &Path, id: Uuid, pinned: &hmac::Tag) -> Result<bool, VaultError> {
++        let live = current_revision(dir, id)?;
++        Ok(ring::constant_time::verify_slices_are_equal(live.as_ref(), pinned.as_ref()).is_ok())
++    }
++    fn identity(token: &[u8]) -> Vec<(SecretRecord, Bytes)> {
++        super::super::account::FIELDS.into_iter()
++            .map(|field| (field, Zeroizing::new(if field == SecretRecord::AccessToken {
++                token.to_vec()
++            } else { field.key().as_bytes().to_vec() }))).collect()
++    }
++    #[test]
++    #[ignore = "subprocess only; spawned by the isolated parent fixture"]
++    fn route64_record_revision_editor() {
++        let dir = PathBuf::from(std::env::var_os("USQUE_REVISION_FIXTURE_DIR").unwrap());
++        let id: Uuid = std::env::var("USQUE_REVISION_FIXTURE_ID").unwrap().parse().unwrap();
++        let step = std::env::var("USQUE_REVISION_FIXTURE_STEP").unwrap();
++        let mut editor = account(&dir);
++        match step.as_str() {
++            "unrelated" => editor.replace_identity(Uuid::new_v4(), identity(b"unrelated")).unwrap(),
++            "change" => editor.put(&format!("{id}/{}", SecretRecord::AccessToken.key()), b"fixture-changed-token").unwrap(),
++            "delete" => editor.delete_identity(id).unwrap(),
++            _ => panic!("unexpected fixture step"),
++        }
++        println!("independent editor completed {step}");
++    }
++    #[test]
++    fn route64_persistent_record_revision_cross_process() {
++        let dir = tempfile::tempdir().unwrap();
++        let id = Uuid::new_v4();
++        let scope = dir.path();
++        let mut writer = account(scope);
++        writer.replace_identity(id, identity(b"fixture-original-token")).unwrap();
++        let field = format!("{id}/{}", SecretRecord::AccessToken.key());
++        // Explicitly prime the ordinary account cache before another process edits.
++        assert_eq!(writer.get(&field).unwrap().unwrap().as_slice(), b"fixture-original-token");
++        let pinned = current_revision(scope, id).unwrap();
++        assert!(same_revision(scope, id, &pinned).unwrap());
++        let child = |step: &str| {
++            let result = Command::new(std::env::current_exe().unwrap())
++                .args(["--exact", "macos_keychain::sealed::route64_persistent_revision_fixture::route64_record_revision_editor",
++                    "--ignored", "--nocapture"])
++                .env("USQUE_REVISION_FIXTURE_DIR", scope)
++                .env("USQUE_REVISION_FIXTURE_ID", id.to_string())
++                .env("USQUE_REVISION_FIXTURE_STEP", step)
++                .output().unwrap();
++            let stdout = String::from_utf8(result.stdout).unwrap();
++            assert!(result.status.success(), "child editor failed");
++            assert!(stdout.contains("1 passed; 0 failed"));
++            assert!(stdout.contains(&format!("independent editor completed {step}")));
++            println!("separate process {step}: one actual test passed");
++        };
++        child("unrelated");
++        assert!(same_revision(scope, id, &pinned).unwrap());
++        child("change");
++        assert_eq!(writer.get(&field).unwrap().unwrap().as_slice(), b"fixture-original-token");
++        assert!(!same_revision(scope, id, &pinned).unwrap());
++        let fresh = current_revision(scope, id).unwrap();
++        assert!(same_revision(scope, id, &fresh).unwrap());
++        println!("fresh authenticated packed record rejected stale pinned content despite old cache");
++        let sealed_path = scope.join(FILE_NAME);
++        let original = fs::read(&sealed_path).unwrap();
++        assert!(!original.windows(b"fixture-changed-token".len()).any(|w| w == b"fixture-changed-token"));
++        let mut corrupt = original.clone();
++        *corrupt.last_mut().unwrap() ^= 1;
++        fs::write(&sealed_path, corrupt).unwrap();
++        assert!(same_revision(scope, id, &fresh).is_err());
++        fs::write(&sealed_path, original).unwrap();
++        child("delete");
++        assert!(same_revision(scope, id, &fresh).is_err());
++        drop(writer);
++        let removed = scope.to_owned();
++        dir.close().unwrap();
++        assert!(!removed.exists());
++        println!("tamper and deletion rejected; isolated sealed vault and test key removed");
++    }
++}
