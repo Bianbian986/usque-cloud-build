@@ -1,0 +1,366 @@
+diff --git a/crates/usque-core/src/chain_exit/store.rs b/crates/usque-core/src/chain_exit/store.rs
+--- a/crates/usque-core/src/chain_exit/store.rs
++++ b/crates/usque-core/src/chain_exit/store.rs
+@@ -68,6 +68,60 @@
+     secrets: ImportSecrets,
+ }
+ 
++/// Opaque non-secret selection of a persisted IPv6 upstream front record.
++/// This is data, not permission to dial, and is deliberately separate from
++/// the existing WARP chain-exit selection semantics.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct StoredRoute64FrontPin {
++    profile_id: Uuid,
++    revision: Uuid,
++    edit_revision: Uuid,
++    outer: SocketAddr,
++    inner: std::net::SocketAddrV6,
++}
++fn front_denied() -> ImportError {
++    ImportError::new(0, "selection", "route64_front_binding_invalid")
++}
++impl StoredRoute64FrontPin {
++    pub fn from_summary(summary: &ChainProfileSummary, outer: SocketAddr,
++        inner: std::net::SocketAddrV6) -> Result<Self, ImportError> {
++        if summary.source != ChainSource::WireguardCustom
++            || summary.protocol != ChainProtocol::Wireguard
++            || summary.id.is_nil() || summary.revision.is_nil() || summary.edit_revision.is_nil()
++            || summary.endpoint.address() != Some(outer)
++        {
++            return Err(front_denied());
++        }
++        Ok(Self { profile_id: summary.id, revision: summary.revision,
++            edit_revision: summary.edit_revision, outer, inner })
++    }
++    pub fn profile_id(&self) -> Uuid { self.profile_id }
++    pub fn revision(&self) -> Uuid { self.revision }
++    pub fn edit_revision(&self) -> Uuid { self.edit_revision }
++    pub fn endpoints(&self) -> (SocketAddr, std::net::SocketAddrV6) { (self.outer, self.inner) }
++}
++/// Non-cloneable secret-owning snapshot; no IPC serialization. A later
++/// consumer must supply the current trusted selection and operation generation,
++/// then reread the encrypted record before consuming the validated front.
++/// This does not freeze storage after the lock is released or authorize I/O.
++pub struct StoredRoute64FrontSnapshot {
++    pin: StoredRoute64FrontPin,
++    generation: u64,
++    front: WireGuardIpv6Front,
++}
++impl StoredRoute64FrontSnapshot {
++    pub fn consume_current(self, store: &ChainProfileStore<'_>, selected: &StoredRoute64FrontPin,
++        generation: u64, is_current: impl Fn(u64) -> bool) -> Result<WireGuardIpv6Front, ImportError> {
++        if self.generation != generation || self.pin != *selected || !is_current(generation) {
++            return Err(front_denied());
++        }
++        // Discard the older secret owner, consume only the fresh validated one.
++        let refreshed = store.route64_front_snapshot(&self.pin, selected, generation, is_current)?;
++        Ok(refreshed.front)
++    }
++}
++
+ pub struct ChainProfileStore<'a> {
+     directory: PathBuf,
+     cipher: &'a dyn ProfileCipher,
+@@ -317,6 +371,37 @@
+         let parsed = ValidatedProfile::parse(settings.source, &record.secrets)?;
+         Ok((record.summary, parsed, record.secrets))
+     }
++    /// Fresh authenticated storage read under the catalogue mutation lock.
++    /// The selected value is supplied by the trusted caller's current front
++    /// selection, not inferred by finding any old profile with the same name.
++    pub fn route64_front_snapshot(&self, pinned: &StoredRoute64FrontPin,
++        selected: &StoredRoute64FrontPin, generation: u64,
++        is_current: impl Fn(u64) -> bool) -> Result<StoredRoute64FrontSnapshot, ImportError> {
++        if pinned != selected || generation == 0 || !is_current(generation)
++            || pinned.profile_id.is_nil() || pinned.revision.is_nil() || pinned.edit_revision.is_nil()
++        {
++            return Err(front_denied());
++        }
++        let _guard = self.lock()?;
++        let record = self.read(pinned.profile_id)?;
++        if record.summary.source != ChainSource::WireguardCustom
++            || record.summary.protocol != ChainProtocol::Wireguard
++            || record.summary.revision != pinned.revision
++            || record.summary.edit_revision != pinned.edit_revision
++            || record.summary.endpoint.address() != Some(pinned.outer)
++            || record.secrets.proxy.is_some() || !record.secrets.username.is_empty()
++            || !record.secrets.password.is_empty() || !record.secrets.private_key_password.is_empty()
++        {
++            return Err(front_denied());
++        }
++        let front = WireGuardIpv6Front::prepare(&record.secrets.configuration, pinned.inner)
++            .map_err(|_| front_denied())?;
++        if front.endpoints() != pinned.endpoints() || !is_current(generation) {
++            return Err(front_denied());
++        }
++        Ok(StoredRoute64FrontSnapshot { pin: *pinned, generation, front })
++    }
++
+     pub fn rename(
+         &self,
+         id: Uuid,
+diff --git a/crates/usque-engine/src/desktop_chain.rs b/crates/usque-engine/src/desktop_chain.rs
+--- a/crates/usque-engine/src/desktop_chain.rs
++++ b/crates/usque-engine/src/desktop_chain.rs
+@@ -434,3 +434,260 @@
+         );
+     }
+ }
++
++// Route64 stored front candidate is deliberately separate from any network
++// startup, OS Keychain, or product feature flag. These tests substitute only
++// the key holder; production DesktopProfileCipher and ChainProfileStore do
++// the real authenticated encryption, locking, validation and atomic writes.
++#[cfg(test)]
++mod route64_front_revision_fixture {
++    use super::*;
++    use std::{
++        fs::{self, OpenOptions},
++        io::{Read, Write},
++        net::{SocketAddr, SocketAddrV6},
++        os::unix::fs::{MetadataExt, OpenOptionsExt},
++        path::{Path, PathBuf},
++        process::Command,
++    };
++    use usque_core::chain_exit::{
++        ChainProfileSummary, ChainSource, ImportSecrets,
++        store::{ChainProfileStore, StoredRoute64FrontPin, StoredRoute64FrontSnapshot},
++    };
++    use usque_platform::VaultError;
++
++    struct TemporaryKeyVault { file: PathBuf, locked: bool }
++    fn inaccessible() -> VaultError { VaultError::Unavailable("isolated fixture key storage unavailable".into()) }
++    #[async_trait::async_trait]
++    impl SecretVault for TemporaryKeyVault {
++        async fn get(&self, id: Uuid, record: SecretRecord) -> Result<Option<Zeroizing<Vec<u8>>>, VaultError> {
++            if self.locked { return Err(VaultError::InteractionRequired); }
++            if id != KEY_ID || record != SecretRecord::ChainEncryptionKey { return Err(inaccessible()); }
++            let mut file = match OpenOptions::new().read(true)
++                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(&self.file) {
++                Ok(file) => file,
++                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
++                Err(_) => return Err(inaccessible()),
++            };
++            let meta = file.metadata().map_err(|_| inaccessible())?;
++            if !meta.is_file() || meta.len() != 32 || meta.mode() & 0o777 != 0o600
++                || meta.uid() != unsafe { libc::geteuid() } {
++                return Err(inaccessible());
++            }
++            let mut key = Zeroizing::new(Vec::with_capacity(32));
++            file.read_to_end(&mut key).map_err(|_| inaccessible())?;
++            if key.len() != 32 { return Err(inaccessible()); }
++            Ok(Some(key))
++        }
++        async fn put(&self, id: Uuid, record: SecretRecord, value: &[u8]) -> Result<(), VaultError> {
++            if self.locked || id != KEY_ID || record != SecretRecord::ChainEncryptionKey || value.len() != 32 {
++                return Err(inaccessible());
++            }
++            let mut file = OpenOptions::new().write(true).create_new(true)
++                .mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
++                .open(&self.file).map_err(|_| inaccessible())?;
++            file.write_all(value).map_err(|_| inaccessible())?;
++            file.sync_all().map_err(|_| inaccessible())
++        }
++        async fn delete(&self, _: Uuid, _: SecretRecord) -> Result<(), VaultError> {
++            Err(inaccessible())
++        }
++    }
++    fn fixture_cipher(dir: &Path, locked: bool) -> DesktopProfileCipher {
++        DesktopProfileCipher::new(Arc::new(TemporaryKeyVault { file: dir.join("fixture-key"), locked }))
++    }
++    fn old_outer() -> SocketAddr { "[2001:db8:3::9]:51820".parse().unwrap() }
++    fn new_outer() -> SocketAddr { "[2001:db8:4::9]:51821".parse().unwrap() }
++    fn inner() -> SocketAddrV6 { "[2001:db8:2::3]:443".parse().unwrap() }
++    fn configuration(outer: SocketAddr) -> String {
++        format!("[Interface]\nPrivateKey = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\nAddress = 2001:db8:1::2/128\n[Peer]\nPublicKey = AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=\nEndpoint = {outer}\nAllowedIPs = 2001:db8:2::/64\n")
++    }
++    fn pin(summary: &ChainProfileSummary, outer: SocketAddr) -> StoredRoute64FrontPin {
++        StoredRoute64FrontPin::from_summary(summary, outer, inner()).unwrap()
++    }
++    // This small selector file is non-secret test metadata only, not a
++    // product setting. Reimport changes the explicitly selected record.
++    fn save_selected(dir: &Path, selected: &StoredRoute64FrontPin) {
++        let mut file = tempfile::Builder::new().prefix("front-pin-").tempfile_in(dir).unwrap();
++        file.write_all(&serde_json::to_vec(selected).unwrap()).unwrap();
++        file.as_file().sync_all().unwrap();
++        file.persist(dir.join("selected.json")).unwrap();
++    }
++    fn selected(dir: &Path) -> StoredRoute64FrontPin {
++        serde_json::from_slice(&fs::read(dir.join("selected.json")).unwrap()).unwrap()
++    }
++    fn summary(store: &ChainProfileStore<'_>, id: Uuid) -> ChainProfileSummary {
++        store.list().unwrap().into_iter().find(|s| s.id == id).unwrap()
++    }
++    fn operation_is_current(g: u64) -> bool { g == 7 }
++    fn snapshot(store: &ChainProfileStore<'_>, pin: &StoredRoute64FrontPin) -> StoredRoute64FrontSnapshot {
++        store.route64_front_snapshot(pin, pin, 7, operation_is_current).unwrap()
++    }
++    fn valid_front(store: &ChainProfileStore<'_>, pin: &StoredRoute64FrontPin) {
++        let front = snapshot(store, pin).consume_current(store, pin, 7, operation_is_current).unwrap();
++        assert_eq!(front.endpoints(), pin.endpoints());
++        assert!(front.profile().allows(std::net::IpAddr::V6(*inner().ip())));
++        assert!(front.profile().addresses.iter().any(|address| address.addr().is_ipv6()));
++    }
++    #[test]
++    #[ignore = "independent process only; starts with a dedicated synthetic encrypted front fixture"]
++    fn route64_front_editor_process() {
++        let dir = PathBuf::from(std::env::var_os("USQUE_FRONT_REVISION_FIXTURE_DIR").unwrap());
++        let action = std::env::var("USQUE_FRONT_REVISION_FIXTURE_ACTION").unwrap();
++        let cipher = fixture_cipher(&dir, false);
++        let store = ChainProfileStore::new(&dir, &cipher);
++        let old = selected(&dir);
++        let old_summary = summary(&store, old.profile_id());
++        assert_eq!(old_summary.revision, old.revision());
++        assert_eq!(old_summary.edit_revision, old.edit_revision());
++        match action.as_str() {
++            "reopen" => valid_front(&store, &old),
++            "rename" => {
++                let updated = store.rename(old.profile_id(), old.edit_revision(), "Synthetic renamed front").unwrap();
++                save_selected(&dir, &pin(&updated, old.endpoints().0));
++            }
++            "credential-edit" => {
++                let mut update = ImportSecrets::default();
++                update.password = "synthetic unsupported front authentication".into();
++                let updated = store.update_credentials(old.profile_id(), old.edit_revision(), update).unwrap();
++                save_selected(&dir, &pin(&updated, old.endpoints().0));
++            }
++            "clear-edit" => {
++                let updated = store.update_credentials(old.profile_id(), old.edit_revision(), ImportSecrets::default()).unwrap();
++                save_selected(&dir, &pin(&updated, old.endpoints().0));
++            }
++            "reimport" => {
++                let updated = store.import(ChainSource::WireguardCustom, "Synthetic replacement front",
++                    ImportSecrets::new(configuration(new_outer()))).unwrap();
++                assert_ne!(updated.id, old.profile_id());
++                save_selected(&dir, &pin(&updated, new_outer()));
++                // Importing a separate record must not erase unrelated profiles.
++                assert!(store.list().unwrap().iter().any(|s| s.id == old.profile_id()));
++            }
++            "delete" => store.remove(old.profile_id(), old.edit_revision(), &[]).unwrap(),
++            _ => panic!("unexpected isolated front editor action"),
++        }
++        println!("independent encrypted front process {action} completed");
++    }
++    #[test]
++    fn route64_real_encrypted_front_revision_cross_process() {
++        let dir = tempfile::tempdir().unwrap();
++        let scope = dir.path();
++        let cipher = fixture_cipher(scope, false);
++        let store = ChainProfileStore::new(scope, &cipher);
++        let imported = store.import(ChainSource::WireguardCustom, "Synthetic IPv6 front",
++            ImportSecrets::new(configuration(old_outer()))).unwrap();
++        let initial = pin(&imported, old_outer());
++        save_selected(scope, &initial);
++        valid_front(&store, &initial);
++        let profile_file = scope.join("chain-profiles").join(format!("{}.profile", imported.id));
++        let encrypted = fs::read(&profile_file).unwrap();
++        assert!(encrypted.starts_with(MAGIC));
++        assert!(!encrypted.windows(b"PrivateKey".len()).any(|w| w == b"PrivateKey"));
++        assert!(!encrypted.windows(b"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".len())
++            .any(|w| w == b"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="));
++        // Fresh cipher cannot read a locked key. No fallback key generation.
++        let locked = fixture_cipher(scope, true);
++        let locked_store = ChainProfileStore::new(scope, &locked);
++        assert!(locked_store.route64_front_snapshot(&initial, &initial, 7, operation_is_current).is_err());
++        assert_eq!(fs::read(&profile_file).unwrap(), encrypted);
++        let mut damaged = encrypted.clone();
++        *damaged.last_mut().unwrap() ^= 1;
++        fs::write(&profile_file, damaged.clone()).unwrap();
++        assert!(store.route64_front_snapshot(&initial, &initial, 7, operation_is_current).is_err());
++        assert_eq!(fs::read(&profile_file).unwrap(), damaged);
++        fs::write(&profile_file, &encrypted).unwrap();
++        let bad_inner = StoredRoute64FrontPin::from_summary(&imported, old_outer(),
++            "[2001:db8:9::3]:443".parse().unwrap()).unwrap();
++        assert!(store.route64_front_snapshot(&bad_inner, &bad_inner, 7, operation_is_current).is_err());
++        assert!(StoredRoute64FrontPin::from_summary(&imported, new_outer(), inner()).is_err());
++        let mut forged = serde_json::to_value(initial).unwrap();
++        forged["outer"] = serde_json::Value::String(new_outer().to_string());
++        let forged: StoredRoute64FrontPin = serde_json::from_value(forged).unwrap();
++        assert!(store.route64_front_snapshot(&forged, &forged, 7, operation_is_current).is_err());
++        assert!(store.route64_front_snapshot(&initial, &initial, 0, |_| true).is_err());
++        assert!(snapshot(&store, &initial).consume_current(&store, &initial, 8, |_| true).is_err());
++        assert!(snapshot(&store, &initial).consume_current(&store, &initial, 7, |_| false).is_err());
++        for bad in [configuration(old_outer()).replace("2001:db8:1::2/128", "10.1.0.2/32"),
++            configuration(old_outer()).replace("2001:db8:2::/64", "2001:db8:8::/64")] {
++            let invalid = store.import(ChainSource::WireguardCustom, "Stored invalid front topology",
++                ImportSecrets::new(bad)).unwrap();
++            let selected = pin(&invalid, old_outer());
++            assert!(store.route64_front_snapshot(&selected, &selected, 7, operation_is_current).is_err());
++        }
++        let wrong_role = store.import(ChainSource::WarpWireguard, "Stored wrong role",
++            ImportSecrets::new(configuration(old_outer()))).unwrap();
++        assert!(StoredRoute64FrontPin::from_summary(&wrong_role, old_outer(), inner()).is_err());
++        println!("actual encrypted profile gate denied locked/tampered record, wrong role, topology and operation");
++
++        let child = |action: &str| {
++            let outcome = Command::new(std::env::current_exe().unwrap()).args([
++                "--exact", "desktop_chain::route64_front_revision_fixture::route64_front_editor_process",
++                "--ignored", "--nocapture"])
++                .env("USQUE_FRONT_REVISION_FIXTURE_DIR", scope)
++                .env("USQUE_FRONT_REVISION_FIXTURE_ACTION", action).output().unwrap();
++            let stdout = String::from_utf8(outcome.stdout).unwrap();
++            assert!(outcome.status.success(), "independent encrypted front subprocess failed");
++            assert!(stdout.contains("1 passed; 0 failed"));
++            assert!(stdout.contains(&format!("independent encrypted front process {action} completed")));
++            println!("separate process {action}: one actual test passed");
++        };
++        child("reopen");
++        let held_a = snapshot(&store, &initial);
++        child("rename");
++        let renamed = selected(scope);
++        assert_eq!(renamed.profile_id(), initial.profile_id());
++        assert_eq!(renamed.revision(), initial.revision());
++        assert_ne!(renamed.edit_revision(), initial.edit_revision());
++        // Ordinary protocol revision remains valid. Front gate must not
++        // accept earlier credential/edit revision, even with same config.
++        assert!(store.load(&imported.selection()).is_ok());
++        assert!(held_a.consume_current(&store, &initial, 7, operation_is_current).is_err());
++        assert!(store.route64_front_snapshot(&initial, &initial, 7, operation_is_current).is_err());
++        assert!(store.route64_front_snapshot(&initial, &renamed, 7, operation_is_current).is_err());
++        valid_front(&store, &renamed);
++        let held_renamed = snapshot(&store, &renamed);
++        println!("real cross-process edit rejected stale front despite unchanged protocol revision");
++
++        child("credential-edit");
++        let unsupported = selected(scope);
++        assert_eq!(unsupported.revision(), renamed.revision());
++        assert_ne!(unsupported.edit_revision(), renamed.edit_revision());
++        assert!(held_renamed.consume_current(&store, &renamed, 7, operation_is_current).is_err());
++        assert!(store.route64_front_snapshot(&unsupported, &unsupported, 7, operation_is_current).is_err());
++        child("clear-edit");
++        let cleared = selected(scope);
++        assert_ne!(cleared.edit_revision(), renamed.edit_revision());
++        assert_ne!(cleared.edit_revision(), unsupported.edit_revision());
++        assert!(store.route64_front_snapshot(&renamed, &renamed, 7, operation_is_current).is_err());
++        valid_front(&store, &cleared);
++        println!("actual unsupported credential edit failed closed and clearing did not revive old revision");
++
++        let held_old = snapshot(&store, &cleared);
++        child("reimport");
++        let replacement = selected(scope);
++        assert_ne!(replacement.profile_id(), cleared.profile_id());
++        assert_ne!(replacement.revision(), cleared.revision());
++        // The prior object remains valid if explicitly re-selected; it cannot
++        // be used as the current front after the real replacement is selected.
++        assert!(store.list().unwrap().iter().any(|s| s.id == cleared.profile_id()));
++        assert!(store.route64_front_snapshot(&cleared, &replacement, 7, operation_is_current).is_err());
++        assert!(held_old.consume_current(&store, &replacement, 7, operation_is_current).is_err());
++        valid_front(&store, &replacement);
++        println!("actual reimport selected new encrypted record and rejected previous selection while old object remains");
++        let held_replacement = snapshot(&store, &replacement);
++        child("delete");
++        assert!(store.route64_front_snapshot(&replacement, &replacement, 7, operation_is_current).is_err());
++        assert!(held_replacement.consume_current(&store, &replacement, 7, operation_is_current).is_err());
++        assert!(store.list().unwrap().iter().any(|s| s.id == cleared.profile_id()));
++        println!("actual deleted selected front failed closed without fallback to retained old profile");
++        drop(store);
++        drop(locked_store);
++        drop(locked);
++        drop(cipher);
++        let removed = scope.to_owned();
++        dir.close().unwrap();
++        assert!(!removed.exists());
++        println!("isolated encrypted front records and temporary key removed");
++    }
++}

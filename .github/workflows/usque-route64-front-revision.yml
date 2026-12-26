@@ -1,0 +1,78 @@
+name: Native edition - actual encrypted Route64 front revision persistence
+on:
+  push:
+    branches: [dev/usque-native-edition]
+    paths:
+      - '.github/workflows/usque-route64-front-revision.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-route64-front-revision
+  cancel-in-progress: false
+jobs:
+  hosted-front-record:
+    if: github.ref == 'refs/heads/dev/usque-native-edition'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            system: Linux
+            architecture: x86_64
+          - runner: macos-26
+            system: Darwin
+            architecture: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GeorgeXie2333/usque-app
+          ref: f0358c5638929e7ad76565fcbdf3a38270498bda
+          path: upstream
+          persist-credentials: false
+      - name: Pinned Rust
+        run: rustup toolchain install 1.97.1 --profile minimal
+      - name: Actual encrypted stored IPv6 front revision and cross-process stale rejection
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          CARGO_PROFILE_TEST_DEBUG: '0'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_ACTIONS" = true
+          test "$(uname -s)" = "${{ matrix.system }}"
+          test "$(uname -m)" = "${{ matrix.architecture }}"
+          test "$(id -u)" != 0
+          test "$(git -C upstream rev-parse HEAD)" = f0358c5638929e7ad76565fcbdf3a38270498bda
+          test -z "$(git -C upstream status --porcelain)"
+          preflight="$PWD/patches/route64-front-preflight.patch"
+          patch="$PWD/patches/route64-persistent-front-revision-candidate.patch"
+          test "$(git hash-object "$preflight")" = adc97fcc678568b4587a4202bbbcf29599b0e5f0
+          test "$(git hash-object "$patch")" = 15ce9148d7e9c78c1070ee2c19bcb79569bc5648
+          cd upstream
+          git apply --check "$preflight"
+          git apply "$preflight"
+          git apply --check "$patch"
+          git apply "$patch"
+          git add -N .
+          git diff --check
+          cargo +1.97.1 check --locked -p usque-engine
+          echo 'Ordinary Engine compiled; stored front candidate grants no network I/O.'
+          cargo +1.97.1 test --locked -p usque-engine --lib desktop_chain::route64_front_revision_fixture::route64_real_encrypted_front_revision_cross_process -- --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/route64-front-revision.log"
+          for action in reopen rename credential-edit clear-edit reimport delete; do
+            grep -F "separate process $action: one actual test passed" "$RUNNER_TEMP/route64-front-revision.log"
+          done
+          grep -F 'actual encrypted profile gate denied locked/tampered record, wrong role, topology and operation' "$RUNNER_TEMP/route64-front-revision.log"
+          grep -F 'real cross-process edit rejected stale front despite unchanged protocol revision' "$RUNNER_TEMP/route64-front-revision.log"
+          grep -F 'actual unsupported credential edit failed closed and clearing did not revive old revision' "$RUNNER_TEMP/route64-front-revision.log"
+          grep -F 'actual reimport selected new encrypted record and rejected previous selection while old object remains' "$RUNNER_TEMP/route64-front-revision.log"
+          grep -F 'actual deleted selected front failed closed without fallback to retained old profile' "$RUNNER_TEMP/route64-front-revision.log"
+          grep -F 'isolated encrypted front records and temporary key removed' "$RUNNER_TEMP/route64-front-revision.log"
+          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/route64-front-revision.log"
+          echo 'Independent non-authorizing stored front revision only; not production selection, actual login Keychain, outer/inner connectivity, installation or release.'
