@@ -55,6 +55,7 @@ ROUTE64_QUIET_CORRECTION = (
     "macos-route64-quiet-vault-read.patch", "5918d4a29db6ef7fd7a65027ec9bc2a44759b05e",
 )
 ROUTE64_BOUNDARY = ("macos-route64-kernel-boundary-regression.patch", "b95923d95fd3563f0ee067904bafd20ee06f495f")
+ROUTE64_KERNEL = ("macos-route64-kernel-positive-fixture.patch", "2178789ddde0363d13431bffb326ea67b030921a")
 MARKER = (
     '+\n+#[cfg(all(feature = "macos-test-tun", feature = "wireguard"))]\n'
     '+#[tokio::test]\n'
@@ -75,15 +76,15 @@ def exact_suffix(patches):
     return ("\n".join(line[1:] for line in lines) + "\n").encode()
 
 
-def run(upstream, compile_candidate=False, compile_linux_portable=False, compile_mac_intel=False, verify_mac_arm=False, verify_mac_intel_utun=False, verify_mac_intel_route64=False, verify_mac_intel_bundle=False, verify_mac_arm_bundle=False, verify_mac_arm_utun=False, verify_mac_arm_route64=False, verify_mac_arm_route64_boundary=False):
-    if sum((compile_candidate, compile_linux_portable, compile_mac_intel, verify_mac_arm, verify_mac_intel_utun, verify_mac_intel_route64, verify_mac_intel_bundle, verify_mac_arm_bundle, verify_mac_arm_utun, verify_mac_arm_route64, verify_mac_arm_route64_boundary)) > 1:
+def run(upstream, compile_candidate=False, compile_linux_portable=False, compile_mac_intel=False, verify_mac_arm=False, verify_mac_intel_utun=False, verify_mac_intel_route64=False, verify_mac_intel_bundle=False, verify_mac_arm_bundle=False, verify_mac_arm_utun=False, verify_mac_arm_route64=False, verify_mac_arm_route64_boundary=False, verify_mac_arm_route64_kernel=False):
+    if sum((compile_candidate, compile_linux_portable, compile_mac_intel, verify_mac_arm, verify_mac_intel_utun, verify_mac_intel_route64, verify_mac_intel_bundle, verify_mac_arm_bundle, verify_mac_arm_utun, verify_mac_arm_route64, verify_mac_arm_route64_boundary, verify_mac_arm_route64_kernel)) > 1:
         raise ValueError("choose exactly one compile platform")
     if verify_mac_intel_bundle or verify_mac_arm_bundle:
         from run_native_combined_intel_bundle import require_host
         require_host("arm64" if verify_mac_arm_bundle else "x86_64")
-    if verify_mac_intel_utun or verify_mac_intel_route64 or verify_mac_arm_utun or verify_mac_arm_route64 or verify_mac_arm_route64_boundary:
+    if verify_mac_intel_utun or verify_mac_intel_route64 or verify_mac_arm_utun or verify_mac_arm_route64 or verify_mac_arm_route64_boundary or verify_mac_arm_route64_kernel:
         from run_native_combined_openvpn_utun import require_host
-        require_host('arm64' if (verify_mac_arm_utun or verify_mac_arm_route64 or verify_mac_arm_route64_boundary) else 'x86_64')
+        require_host('arm64' if (verify_mac_arm_utun or verify_mac_arm_route64 or verify_mac_arm_route64_boundary or verify_mac_arm_route64_kernel) else 'x86_64')
     if compile_linux_portable and (os.getenv("GITHUB_ACTIONS") != "true" or
                                     os.getenv("RUNNER_ENVIRONMENT") != "github-hosted" or
                                     platform.system() != "Linux" or os.getuid() == 0):
@@ -201,6 +202,12 @@ def run(upstream, compile_candidate=False, compile_linux_portable=False, compile
             print(f"BOUNDARY CHECK+APPLY {name}", flush=True)
             git("apply", "--check", boundary, cwd=clone)
             git("apply", boundary, cwd=clone)
+        if verify_mac_arm_route64_kernel:
+            name, sha = ROUTE64_KERNEL
+            kernel = checked_file(ROOT, "patches/" + name, sha)
+            print(f"KERNEL CHECK+APPLY {name}", flush=True)
+            git("apply", "--check", kernel, cwd=clone)
+            git("apply", kernel, cwd=clone)
         for script in prepare:
             subprocess.run([sys.executable, str(script), str(clone)], check=True)
         git("add", "-N", ".", cwd=clone)
@@ -209,9 +216,9 @@ def run(upstream, compile_candidate=False, compile_linux_portable=False, compile
         if verify_mac_intel_bundle or verify_mac_arm_bundle:
             from run_native_combined_intel_bundle import run as run_bundle
             run_bundle(clone, "arm64" if verify_mac_arm_bundle else "x86_64")
-        elif verify_mac_intel_utun or verify_mac_intel_route64 or verify_mac_arm_utun or verify_mac_arm_route64 or verify_mac_arm_route64_boundary:
+        elif verify_mac_intel_utun or verify_mac_intel_route64 or verify_mac_arm_utun or verify_mac_arm_route64 or verify_mac_arm_route64_boundary or verify_mac_arm_route64_kernel:
             from run_native_combined_openvpn_utun import run as run_hosted_fixture
-            run_hosted_fixture(clone, route64=(verify_mac_intel_route64 or verify_mac_arm_route64 or verify_mac_arm_route64_boundary), architecture='arm64' if (verify_mac_arm_utun or verify_mac_arm_route64 or verify_mac_arm_route64_boundary) else 'x86_64', route64_boundary=verify_mac_arm_route64_boundary)
+            run_hosted_fixture(clone, route64=(verify_mac_intel_route64 or verify_mac_arm_route64 or verify_mac_arm_route64_boundary or verify_mac_arm_route64_kernel), architecture='arm64' if (verify_mac_arm_utun or verify_mac_arm_route64 or verify_mac_arm_route64_boundary or verify_mac_arm_route64_kernel) else 'x86_64', route64_boundary=verify_mac_arm_route64_boundary, route64_kernel=verify_mac_arm_route64_kernel)
         elif compile_candidate:
             # Same restricted ordinary check as the original combination plan.
             subprocess.run(["cargo", "+1.97.1", "check", "--locked",
@@ -383,10 +390,11 @@ if __name__ == "__main__":
     parser.add_argument("--verify-mac-arm", action="store_true", help="hosted Apple Silicon compilation and seven ordinary IPC/owner tests, exact reverse-vector and three native loopback/auth regressions; no root or TUN acceptance")
     parser.add_argument("--verify-mac-intel-utun", action="store_true", help="one isolated hosted Intel root Agent / ordinary Engine local OpenVPN kernel-utun fixture; no external provider or release acceptance")
     parser.add_argument("--verify-mac-arm-utun", action="store_true", help="one isolated hosted native ARM64 root Agent / ordinary Engine local OpenVPN kernel-utun fixture; no external provider or release acceptance")
+    parser.add_argument("--verify-mac-arm-route64-kernel", action="store_true", help="hosted ARM64 exact root Agent and ordinary UDP kernel-utun fixture; no live provider or release")
     parser.add_argument("--verify-mac-arm-route64-boundary", action="store_true", help="hosted ARM64 root Route64 kernel finalization negative boundary; no kernel utun or production acceptance")
     parser.add_argument("--verify-mac-arm-route64", action="store_true", help="one isolated hosted native ARM64 root Agent / ordinary Engine Route64 reverse logical packet mux; no kernel utun, external WARP or release acceptance")
     parser.add_argument("--verify-mac-intel-route64", action="store_true", help="one isolated hosted Intel root Agent / ordinary Engine Route64 reverse logical packet mux; no kernel utun, external WARP or release acceptance")
     parser.add_argument("--verify-mac-intel-bundle", action="store_true", help="ordinary isolated hosted Intel Mac app build and metadata/signature inspection, never install, launch, or publish")
     parser.add_argument("--verify-mac-arm-bundle", action="store_true", help="ordinary isolated hosted Apple Silicon native app build and deployment floor audit; no install, launch, or publish")
     args = parser.parse_args()
-    run(args.upstream, compile_candidate=args.compile, compile_linux_portable=args.compile_linux_portable, compile_mac_intel=args.compile_mac_intel, verify_mac_arm=args.verify_mac_arm, verify_mac_intel_utun=args.verify_mac_intel_utun, verify_mac_intel_route64=args.verify_mac_intel_route64, verify_mac_intel_bundle=args.verify_mac_intel_bundle, verify_mac_arm_bundle=args.verify_mac_arm_bundle, verify_mac_arm_utun=args.verify_mac_arm_utun, verify_mac_arm_route64=args.verify_mac_arm_route64, verify_mac_arm_route64_boundary=args.verify_mac_arm_route64_boundary)
+    run(args.upstream, compile_candidate=args.compile, compile_linux_portable=args.compile_linux_portable, compile_mac_intel=args.compile_mac_intel, verify_mac_arm=args.verify_mac_arm, verify_mac_intel_utun=args.verify_mac_intel_utun, verify_mac_intel_route64=args.verify_mac_intel_route64, verify_mac_intel_bundle=args.verify_mac_intel_bundle, verify_mac_arm_bundle=args.verify_mac_arm_bundle, verify_mac_arm_utun=args.verify_mac_arm_utun, verify_mac_arm_route64=args.verify_mac_arm_route64, verify_mac_arm_route64_boundary=args.verify_mac_arm_route64_boundary, verify_mac_arm_route64_kernel=args.verify_mac_arm_route64_kernel)

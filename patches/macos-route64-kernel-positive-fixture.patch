@@ -1,0 +1,275 @@
+diff --git a/crates/usque-agent/src/macos/backend.rs b/crates/usque-agent/src/macos/backend.rs
+--- a/crates/usque-agent/src/macos/backend.rs
++++ b/crates/usque-agent/src/macos/backend.rs
+@@ -270,3 +270,40 @@
++    // Only the audited disposable Route64 root fixture may use this dialect.
++    // The outer UDP grant is already owned; the inner endpoint is never a
++    // physical candidate. No caller-supplied network option is accepted.
++    #[cfg(test)]
++    pub(super) fn finalize_route64_kernel_fixture(&mut self, fence: Fence, wire: &usque_ipc::agent_v1::TunnelPlan) -> io::Result<bool> {
++        let Some((expected, outer)) = self.route64_stage else { return Ok(false); };
++        if std::env::var("USQUE_ROUTE64_PEER_MODE").as_deref() != Ok("kernel") { return Ok(false); }
++        for (name, value) in [("USQUE_DISPOSABLE_MAC", "1"), ("GITHUB_ACTIONS", "true"), ("RUNNER_ENVIRONMENT", "github-hosted")] {
++            if std::env::var(name).as_deref() != Ok(value) { return Err(unavailable()); }
++        }
++        self.check(fence)?;
++        if !super::TEST_TUN_ENABLED || expected != fence || self.plan.is_some() || self.device.is_some()
++            || self.leases.len() != 1 || !self.leases.values().all(|s| s.permit.remote == outer && s.permit.protocol == 17) {
++            return Err(unavailable());
++        }
++        let receipt = self.receipts.as_ref().ok_or_else(unavailable)?;
++        if receipt.interface.is_some() || !receipt.routes.is_empty() || !receipt.dns.is_empty() || !receipt.control_api_candidates.is_empty() {
++            return Err(unavailable());
++        }
++        // Fence.session is a fixture-only plan identifier, NOT a real
++        // registered account identifier. Only the fixed IPv4 application
++        // test tuple is configured; the carrier's inner IPv6 stays separate.
++        let plan = ValidatedTunnelPlan {
++            profile_id: fence.session, endpoint: outer, endpoint_candidates: vec![outer],
++            control_api_candidates: vec![], mtu: 1280,
++            dns_servers: vec!["172.16.0.3".parse().unwrap()], split_exclusions: vec![],
++            allow_lan: false, kill_switch: false, split_dns: false,
++            assigned_ipv4: Some("172.16.0.2/32".parse().unwrap()), assigned_ipv6: None,
++            vpn_chain: false, defer_network_configuration: false,
++            automatic_endpoint_policy: None, preset_endpoint_policy: None, hostname_endpoint_policy: None,
++        };
++        if *wire != plan.to_proto() { return Err(unavailable()); }
++        plan.validate_network_fields().map_err(io::Error::other)?;
++        self.verify_protection()?;
++        self.plan = Some(plan);
++        Ok(true)
++    }
+     // Disposable fixture only: immutable dialect, no WARP control candidates.
+     #[cfg(test)]
+     pub(super) fn finalize_standalone_fixture(&mut self, fence: Fence, wire: usque_ipc::agent_v1::TunnelPlan) -> io::Result<bool> {
+diff --git a/crates/usque-agent/src/macos/server.rs b/crates/usque-agent/src/macos/server.rs
+--- a/crates/usque-agent/src/macos/server.rs
++++ b/crates/usque-agent/src/macos/server.rs
+@@ -540,5 +540,6 @@
+                 #[cfg(test)]
+-                let standalone = state.backend_mut().finalize_standalone_fixture(fence, wire.clone()).map_err(map_error)?;
++                let fixture = state.backend_mut().finalize_route64_kernel_fixture(fence, &wire).map_err(map_error)?
++                    || state.backend_mut().finalize_standalone_fixture(fence, wire.clone()).map_err(map_error)?;
+                 #[cfg(not(test))]
+-                let standalone = false;
+-                if !standalone {
++                let fixture = false;
++                if !fixture {
+@@ -1580,2 +1581,3 @@
+-        check(matches!(mode.as_str(), "echo" | "reverse"), "unknown Route64 fixture mode")?;
++        check(matches!(mode.as_str(), "echo" | "reverse" | "kernel"), "unknown Route64 fixture mode")?;
++        let kernel = mode == "kernel";
+         let uid = ordinary_id("SUDO_UID")?;
+@@ -1689,4 +1691,5 @@
+             let mut startup_rules = String::new();
+-            // Initial Status, test-only root scope, owned Status, exact descriptor,
+-            // ReleaseSocket (after native worker shutdown), Disconnect, clean Status.
+-            for step in 0..6 {
++            // The kernel branch inserts real Configure/OpenTun/Commit after
++            // the already authenticated owned outer grant and before release.
++            let steps: &[usize] = if kernel { &[0, 1, 2, 6, 7, 8, 3, 4, 5] } else { &[0, 1, 2, 3, 4, 5] };
++            for &step in steps {
+@@ -1707,2 +1710,4 @@
++                    (6, Op::Configure(value)) => check(kernel && value.fence.as_ref() == Some(&fence), "wrong Route64 Configure fence")?,
++                    (7, Op::OpenTun(value)) | (8, Op::Commit(value)) => check(kernel && value == fence, "wrong Route64 kernel fence")?,
+                     (3, Op::ReleaseSocket(value)) => {
+                         check(value.fence.as_ref() == Some(&fence) && Some(value.lease_id) == lease,
+@@ -1743,3 +1748,21 @@
+                             check(*rules != startup_rules, "descriptor did not add a PF permit")?;
+                             state.backend_mut().verify_protection()?;
++                            if kernel {
++                                let exact = Fence::try_from(fence.clone())?;
++                                let mut wrong = p::TunnelPlan {
++                                    profile_id: fence.session_id.clone(), endpoint: endpoint.to_string(),
++                                    endpoint_candidates: vec![endpoint.to_string()], mtu: 1500,
++                                    dns_servers: vec!["172.16.0.3".into()], assigned_ipv4: "172.16.0.2/32".into(),
++                                    ..Default::default()
++                                };
++                                check(state.backend_mut().finalize_route64_kernel_fixture(exact, &wrong).is_err(),
++                                    "altered Route64 fixture plan was accepted")?;
++                                wrong.mtu = 1280;
++                                let stale = Fence { configuration: exact.configuration+1, ..exact };
++                                check(state.backend_mut().finalize_route64_kernel_fixture(stale, &wrong).is_err(),
++                                    "stale Route64 fixture plan was accepted")?;
++                                check(state.backend().receipts().is_some_and(|r| r.interface.is_none() && r.routes.is_empty() && r.dns.is_empty()),
++                                    "rejected Route64 plan created network resources")?;
++                                state.backend_mut().verify_protection()?;
++                            }
+                         }
+@@ -1750,6 +1773,21 @@
++                        (6, Some(Reply::Empty(_))) => {
++                            let receipt = state.backend().receipts().ok_or_else(denied)?;
++                            check(kernel && receipt.interface.is_some() && !receipt.routes.is_empty() && !receipt.dns.is_empty()
++                                && receipt.control_api_candidates.is_empty(), "Route64 Agent did not acquire real TUN network resources")?;
++                            startup_rules = receipt.pf.as_ref().ok_or_else(denied)?.intended_rules.clone();
++                            state.backend_mut().verify_protection()?;
++                        }
++                        (7, Some(Reply::Descriptor(info))) =>
++                            check(kernel && descriptor.is_some() && info.fence.as_ref() == Some(&fence) && info.interface_index != 0,
++                                "Route64 real kernel descriptor missing")?,
++                        (8, Some(Reply::Empty(_))) => {
++                            check(kernel && state.state().is_some_and(|t| t.phase == Phase::Active), "Route64 real commit absent")?;
++                            state.backend_mut().verify_protection()?;
++                            eprintln!("real root Agent committed exact Route64 kernel network plan");
++                        }
+                         (3, Some(Reply::Empty(_))) => {
+                             let rules = &state.backend().receipts().and_then(|r| r.pf.as_ref())
+                                 .ok_or_else(denied)?.intended_rules;
+-                            check(*rules == startup_rules, "released UDP permit survived")?;
++                            check(if kernel { *rules != startup_rules } else { *rules == startup_rules }, "released UDP permit survived")?;
+                             state.backend_mut().verify_protection()?;
+                         }
+diff --git a/crates/usque-transport/src/route64_fixture.rs b/crates/usque-transport/src/route64_fixture.rs
+--- a/crates/usque-transport/src/route64_fixture.rs
++++ b/crates/usque-transport/src/route64_fixture.rs
+@@ -64,3 +64,12 @@
++// Kernel-generated header fields may vary. No arbitrary address, port,
++// payload or CONNECT-IP context is admitted.
++pub async fn controlled_kernel_udp_peer(
++    socket: UdpSocket, local: SocketAddrV6, remote: SocketAddrV6,
++    identity: MasqueTlsIdentity, stop: CancellationToken,
++) -> (usize, usize) {
++    controlled_peer_mode(socket, local, remote, identity, stop, PeerReplyMode::KernelUdp).await
++}
++
+ #[derive(Clone, Copy)]
+-enum PeerReplyMode { Echo, ReverseUdp }
++enum PeerReplyMode { Echo, ReverseUdp, KernelUdp }
+ 
+@@ -128,4 +137,13 @@
+                                 server.dgram_send(&reply).unwrap();
+                             }
++                            PeerReplyMode::KernelUdp => {
++                                let Some(packet) = datagram.as_ref().strip_prefix(&[0, 0]) else { continue; };
++                                if !kernel_udp_probe_valid(packet) { continue; }
++                                if packet[28..] == [1, 2, 4] { rejected_probes += 1; continue; }
++                                // Construct the independent fixed reverse vector,
++                                // not a reflection of kernel-generated bytes.
++                                let reply = [&[0, 0][..], reverse_udp_reply()].concat();
++                                server.dgram_send(&reply).unwrap();
++                            }
+                         }
+                         datagrams += 1;
+@@ -209,2 +227,22 @@
++// Accept only the two fixed local application probes. IHL, total/UDP
++// lengths, addresses, ports, TTL, fragmentation and both checksums must
++// agree; the OS may choose TOS, IP identifier and DF independently.
++pub fn kernel_udp_probe_valid(packet: &[u8]) -> bool {
++    if packet.len() != 31 || packet[0] != 0x45 || packet[2..4] != [0, 31]
++        || packet[8] == 0 || packet[9] != 17 || packet[6] & !0x40 != 0 || packet[7] != 0
++        || packet[12..26] != REVERSE_REQUEST[12..26]
++        || packet[26..28] == [0, 0] || (packet[28..] != [1, 2, 3] && packet[28..] != [1, 2, 4]) {
++        return false;
++    }
++    fn valid_checksum(bytes: &[u8]) -> bool {
++        let mut sum: u32 = bytes.chunks(2).map(|w|
++            u32::from(u16::from_be_bytes([w[0], *w.get(1).unwrap_or(&0)]))).sum();
++        while sum >> 16 != 0 { sum = (sum & 0xffff) + (sum >> 16); }
++        sum == 0xffff
++    }
++    let pseudo = [&packet[12..20], &[0,17,0,11], &packet[20..]].concat();
++    valid_checksum(&packet[..20]) && valid_checksum(&pseudo)
++}
++
+ pub fn reverse_udp_request() -> &'static [u8] { &REVERSE_REQUEST }
+ pub fn reverse_udp_reply() -> &'static [u8] { &REVERSE_REPLY }
+@@ -260,2 +298,8 @@
+         assert_valid(reverse_udp_reject_probe());
++        assert!(kernel_udp_probe_valid(reverse_udp_request()));
++        assert!(kernel_udp_probe_valid(reverse_udp_reject_probe()));
++        assert!(!kernel_udp_probe_valid(reverse_udp_reply()));
++        let mut kernel_changed = reverse_udp_request().to_vec();
++        kernel_changed[8] = 0;
++        assert!(!kernel_udp_probe_valid(&kernel_changed));
+         let mut rejected = vec![0, 0];
+diff --git a/crates/usque-engine/src/macos_tun_io.rs b/crates/usque-engine/src/macos_tun_io.rs
+--- a/crates/usque-engine/src/macos_tun_io.rs
++++ b/crates/usque-engine/src/macos_tun_io.rs
+@@ -66,2 +66,22 @@
++// Restrict the hosted root Route64 fixture to its two local UDP probes.
++// All other captured host traffic is dropped before it reaches the carrier.
++#[cfg(all(test, feature = "macos-test-tun", feature = "wireguard"))]
++pub(crate) struct ScopedRoute64KernelTransport(pub TunPacketIo);
++#[cfg(all(test, feature = "macos-test-tun", feature = "wireguard"))]
++impl PumpTransport for ScopedRoute64KernelTransport {
++    fn start_send_batch(&self, mut packets: Vec<bytes::Bytes>)
++        -> impl std::future::Future<Output = Result<(), usque_transport::TransportError>> + Send + 'static + use<>
++    {
++        packets.retain(|packet| usque_transport::route64_fixture::kernel_udp_probe_valid(packet));
++        self.0.start_send_owned_batch(packets)
++    }
++    async fn receive(&mut self) -> Result<bytes::Bytes, usque_transport::TransportError> {
++        self.0.receive_packet().await
++    }
++    fn try_receive(&mut self) -> Result<Option<bytes::Bytes>, usque_transport::TransportError> {
++        self.0.try_receive_packet()
++    }
++}
++
+ pub async fn spawn(
+     transport: TunPacketIo,
+diff --git a/crates/usque-engine/src/macos_agent/request_tests.rs b/crates/usque-engine/src/macos_agent/request_tests.rs
+--- a/crates/usque-engine/src/macos_agent/request_tests.rs
++++ b/crates/usque-engine/src/macos_agent/request_tests.rs
+@@ -889,3 +889,4 @@
+     let mode = std::env::var("USQUE_ROUTE64_PEER_MODE").unwrap_or_else(|_| "echo".to_owned());
+-    assert!(matches!(mode.as_str(), "echo" | "reverse"));
+-    let reverse = mode == "reverse";
++    assert!(matches!(mode.as_str(), "echo" | "reverse" | "kernel"));
++    let kernel = mode == "kernel";
++    let reverse = mode != "echo";
+@@ -950,2 +951,5 @@
+-        if reverse {
++        if kernel {
++            usque_transport::route64_fixture::controlled_kernel_udp_peer(peer, inner_local,
++                inner_remote, server_identity, peer_cancel).await
++        } else if reverse {
+             usque_transport::route64_fixture::controlled_reverse_udp_peer(peer, inner_local,
+@@ -995,2 +999,37 @@
++        if kernel {
++            let plan = p::TunnelPlan {
++                profile_id: fence.session_id.clone(),
++                endpoint: endpoint.to_string(), endpoint_candidates: vec![endpoint.to_string()],
++                mtu: 1280, dns_servers: vec!["172.16.0.3".into()],
++                assigned_ipv4: "172.16.0.2/32".into(),
++                ..Default::default()
++            };
++            // The same audited root transaction accepts only this immutable
++            // fixture plan; its physical endpoint remains the outer grant.
++            client.empty(Operation::Configure(p::MacosConfigure { fence: Some(fence.clone()), plan: Some(plan) })).await.unwrap();
++            let (info, fd) = client.descriptor(Operation::OpenTun(fence.clone())).await.unwrap();
++            super::verify_utun(&fd, &info).unwrap();
++            client.empty(Operation::Commit(fence.clone())).await.unwrap();
++            let io = owned.runtime.attach_tun().unwrap();
++            let cancellation = CancellationToken::new();
++            let (failure, observed) = tokio::sync::watch::channel(None);
++            let pump = crate::macos_tun_io::spawn_with(
++                crate::macos_tun_io::ScopedRoute64KernelTransport(io), fd, cancellation.clone(), failure,
++            ).await.unwrap();
++            let app = tokio::net::UdpSocket::bind("172.16.0.2:1234").await.unwrap();
++            app.send_to(&[1,2,3], "172.16.0.3:5678").await.unwrap();
++            let mut packet = [0u8; 64];
++            let (count, source) = timeout(Duration::from_secs(5), app.recv_from(&mut packet)).await.unwrap().unwrap();
++            assert_eq!(source, "172.16.0.3:5678".parse().unwrap());
++            assert_eq!(&packet[..count], &[4,5,6]);
++            app.send_to(&[1,2,4], "172.16.0.3:5678").await.unwrap();
++            assert!(timeout(Duration::from_secs(1), app.recv_from(&mut packet)).await.is_err());
++            drop(app);
++            cancellation.cancel();
++            timeout(Duration::from_secs(3), pump).await.unwrap().unwrap();
++            assert!(observed.borrow().is_none());
++            owned.runtime.detach_tun();
++            eprintln!("ordinary application received reverse Route64 UDP through kernel utun and shared Darwin pump");
++        } else {
+         let mut io = owned.runtime.attach_tun().unwrap();
+         let request = usque_transport::route64_fixture::reverse_udp_request();
+@@ -1015,3 +1054,4 @@
+         drop(io);
+         owned.runtime.detach_tun();
++        }
+         assert!(owned.shutdown(generation + 1).await.is_err());
+@@ -1020,3 +1060,3 @@
+-        eprintln!("ordinary Engine accepted exact reverse UDP through owned logical Route64 packet mux");
++        if !kernel { eprintln!("ordinary Engine accepted exact reverse UDP through owned logical Route64 packet mux"); }
+     } else {
+         let mut slot = crate::route64_front_slot::FrontSlot::default();

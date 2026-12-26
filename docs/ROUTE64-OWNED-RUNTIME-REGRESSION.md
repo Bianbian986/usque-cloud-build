@@ -172,3 +172,33 @@ Agent cleanup. This confirms the missing kernel plan hand-off, not
 the positive kernel-utun gate. External WARP, installed App, formal
 release, and actual kernel application UDP remain unverified; no
 production gate was modified.
+
+
+### Hosted positive kernel fixture (staged)
+
+An independent opt-in kernel mode preserves the previously checked 92
+blobs and negative boundary mode. The fixture-only finalizer accepts a
+single immutable IPv4 plan only after the exact audited Route64 outer
+UDP lease, matching fence/session, fresh no-interface state, and verified
+protection. It separately rejects a changed MTU and stale fence with
+otherwise exact plan. In this disposable test the profile field is a
+synthetic fence-session identifier, not a production account registration
+identifier. The plan's only physical candidate is the previously
+approved outer peer; the synthetic registered inner IPv6 endpoint stays
+within authenticated WireGuard and is never dialed directly. No release
+authorization or production plan acceptance is changed.
+
+The actual ordinary Engine then sends Configure/OpenTun/Commit to the
+root Agent, verifies the kernel descriptor, and attaches the same
+owned Route64 packet mux to the bounded shared Darwin pump. The pump
+filters all packets except the two fixed local application probes
+before they reach the carrier. The peer requires exact IPv4/UDP lengths,
+tuple, checksums and no fragmentation, allows kernel-generated ID/TTL
+and DF variation, and returns only a fixed independently constructed
+reverse payload. The ordinary UDP socket must receive that reply from
+the fixed service tuple; a different valid-checksum probe must receive
+nothing and be counted at the peer. The pump joins before owner/lease
+release; the root test checks exact native route/DNS/utun/PF receipts,
+active Commit and cleanup against the initial snapshot. This is a
+positive test-only gate; until the new hosted ARM64 job proves both
+root and ordinary child passed, no positive kernel evidence is claimed.

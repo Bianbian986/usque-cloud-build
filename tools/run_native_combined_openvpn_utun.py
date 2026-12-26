@@ -36,6 +36,10 @@ ROUTE64_MARKERS = (
     "root Agent actual dispatcher and Engine Route64 closure verified",
 )
 ROUTE64_BOUNDARY_MARKER = "root Route64 scope rejected valid unstaged WARP finalization; no utun, route or DNS receipt"
+ROUTE64_KERNEL_MARKERS = (
+    "real root Agent committed exact Route64 kernel network plan",
+    "ordinary application received reverse Route64 UDP through kernel utun and shared Darwin pump",
+)
 PINNED = "f0358c5638929e7ad76565fcbdf3a38270498bda"
 
 
@@ -127,13 +131,20 @@ def build(clone, package, features, env):
     return artifact_path(result.stdout.splitlines(), package.replace("-", "_"), clone / "target")
 
 
-def run(clone, *, route64=False, architecture="x86_64", route64_boundary=False):
+def run(clone, *, route64=False, architecture="x86_64", route64_boundary=False, route64_kernel=False):
     if type(route64) is not bool:
         raise ValueError("fixture selection is a fixed boolean")
     if type(route64_boundary) is not bool or (route64_boundary and (not route64 or architecture != "arm64")):
         raise ValueError("Route64 boundary requires the explicit native ARM64 fixture")
+    if type(route64_kernel) is not bool or (route64_kernel and (not route64 or route64_boundary or architecture != "arm64")):
+        raise ValueError("Route64 kernel requires explicit ARM64 positive fixture alone")
     require_host(architecture)
     check_fixture_tree(clone, route64=route64)
+    if route64_kernel:
+        engine = (clone / "crates/usque-engine/src/macos_agent/request_tests.rs").read_text(encoding="utf-8")
+        agent = (clone / "crates/usque-agent/src/macos/server.rs").read_text(encoding="utf-8")
+        if agent.count(ROUTE64_KERNEL_MARKERS[0]) != 1 or engine.count(ROUTE64_KERNEL_MARKERS[1]) != 1:
+            raise ValueError("expected exact Route64 kernel positive markers missing")
     if route64_boundary:
         source = (clone / "crates/usque-agent/src/macos/server.rs").read_text(encoding="utf-8")
         if source.count(ROUTE64_BOUNDARY_MARKER) != 1:
@@ -167,14 +178,17 @@ def run(clone, *, route64=False, architecture="x86_64", route64_boundary=False):
     markers = ROUTE64_MARKERS if route64 else MARKERS
     if route64_boundary:
         markers += (ROUTE64_BOUNDARY_MARKER,)
+    if route64_kernel:
+        markers = tuple(m for m in markers if m != ROUTE64_MARKERS[3]) + ROUTE64_KERNEL_MARKERS
     # Explicitly select reverse IPv4 UDP/IP payload over the local WG/IPv6/H3
     # fixture; this is the logical packet mux, never a kernel utun claim.
-    mode = ["USQUE_ROUTE64_PEER_MODE=reverse"] if route64 else []
+    mode = ["USQUE_ROUTE64_PEER_MODE=kernel" if route64_kernel else "USQUE_ROUTE64_PEER_MODE=reverse"] if route64 else []
     cmd = [sys.executable, str(clone / "tool/macos_tun_deadline.py"), "/usr/bin/sudo", "-n", "/usr/bin/env",
            "USQUE_DISPOSABLE_MAC=1", "GITHUB_ACTIONS=true", "RUNNER_ENVIRONMENT=github-hosted",
            f"USQUE_REAL_ENGINE_TEST_BINARY={engine}", *mode, str(agent),
            "--ignored", "--exact", test, "--test-threads=1", "--nocapture", "--color=never"]
-    label = ("ROUTE64 KERNEL NEGATIVE BOUNDARY" if route64_boundary else
+    label = ("ROUTE64 KERNEL POSITIVE UDP" if route64_kernel else
+             "ROUTE64 KERNEL NEGATIVE BOUNDARY" if route64_boundary else
              "ROUTE64 REVERSE LOGICAL MUX" if route64 else "KERNEL UTUN")
     print("RUN EXACT COMBINED HOSTED " + architecture + " " + label + " " + test, flush=True)
     # The already-reviewed, namespace-adjusted deadline supervisor keeps
@@ -195,9 +209,12 @@ def run(clone, *, route64=False, architecture="x86_64", route64_boundary=False):
         # reverse fixture, nor can an unrelated OpenVPN TUN marker count.
         if any(marker in log for marker in MARKERS):
             raise RuntimeError("unexpected OpenVPN fixture ran with Route64")
-        print(f"Exact combined {architecture} hosted Route64 reverse logical mux, registered selection, "
-              "real Agent ownership and local cleanup passed; no kernel utun, external WARP, "
-              "product App or package acceptance.", flush=True)
+        if route64_kernel:
+            print(f"Exact combined {architecture} hosted Route64 real Agent kernel utun and ordinary local UDP passed; external WARP, product App and package acceptance remain required.", flush=True)
+        else:
+            print(f"Exact combined {architecture} hosted Route64 reverse logical mux, registered selection, "
+                  "real Agent ownership and local cleanup passed; no kernel utun, external WARP, "
+                  "product App or package acceptance.", flush=True)
     else:
         print(f"Exact combined {architecture} hosted kernel-utun and local OpenVPN fixture passed; "
               "production App, external provider and formal package acceptance remain required.", flush=True)
