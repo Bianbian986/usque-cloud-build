@@ -15,6 +15,9 @@ jobs:
     if: github.ref == 'refs/heads/dev/usque-native-edition'
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    env:
+      USQUE_ROUTE64_VAULT_SCOPE_FIXTURE: '1'
+      CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -27,11 +30,9 @@ jobs:
           persist-credentials: false
       - name: Pinned Rust
         run: rustup toolchain install 1.97.1 --profile minimal
-      - name: Actual encrypted complete identity and front compound non-authorizing scope
+      - name: Apply exact isolated scope patches
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
-          USQUE_ROUTE64_VAULT_SCOPE_FIXTURE: '1'
-          CARGO_PROFILE_TEST_DEBUG: '0'
         shell: bash
         run: |
           set -euo pipefail
@@ -49,6 +50,8 @@ jobs:
           test "$(git hash-object "$front")" = 15ce9148d7e9c78c1070ee2c19bcb79569bc5648
           test "$(git hash-object "$generation")" = 1560a73d894f2e78663759dff49b0499559d3815
           test "$(git hash-object "$scope")" = 59ee8a030de552a14b6cd54a15639886cfc26e07
+          test "$(git hash-object tools/run_route64_scope_diagnostic.py)" = f6c27098f2716185811caa537f66978f7626b19d
+          python3 -m py_compile tools/run_route64_scope_diagnostic.py
           cd upstream
           for patch in "$preflight" "$front" "$generation" "$scope"; do
             git apply --check "$patch"
@@ -56,19 +59,23 @@ jobs:
           done
           git add -N .
           git diff --check
-          cargo +1.97.1 check --locked -p usque-engine
-          echo 'Ordinary Engine compiled without candidate feature; production startup unchanged.'
-          cargo +1.97.1 check --locked -p usque-engine --features route64-vault-candidate
-          echo 'Explicit non-authorizing candidate compiled with no startup entry.'
-          cargo +1.97.1 test --locked -p usque-engine --features route64-vault-candidate --lib route64_vault_candidate::tests::route64_compound_non_authorizing_vault_scope_actual -- --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/route64-vault-scope.log"
-          grep -F 'ordinary default and legacy packed reads preserved; no fabricated complete generation' "$RUNNER_TEMP/route64-vault-scope.log"
-          grep -F 'actual partial packed writes and incomplete or duplicate replace invalidated generation until explicit complete replacement' "$RUNNER_TEMP/route64-vault-scope.log"
-          grep -F 'fresh compound identity rejected old ABA generation wrong provider account and malformed metadata' "$RUNNER_TEMP/route64-vault-scope.log"
-          grep -F 'actual compound front edit reimport deletion stale operation and cancellation rejected without I/O grant' "$RUNNER_TEMP/route64-vault-scope.log"
-          grep -F 'isolated synthetic identity and front vaults removed; non-authorizing scope only' "$RUNNER_TEMP/route64-vault-scope.log"
-          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/route64-vault-scope.log"
-          for name in failed_packed_replacement_preserves_old_bytes_and_bulk_delete_stops_on_denial background_reads_never_prompt_and_manual_unlock_warms_the_cache; do
-            cargo +1.97.1 test --locked -p usque-platform --features route64-vault-candidate --lib "macos_keychain::tests::$name" -- --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/ordinary-$name.log"
-            grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/ordinary-$name.log"
-          done
-          echo 'Synthetic complete packed snapshot and non-authorizing compound scope only; ordinary WARP regressions passed, no root authority, real Keychain, network, release or production TOCTOU proof.'
+      - name: Ordinary Engine compilation without candidate
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        working-directory: upstream
+        run: python3 ../tools/run_route64_scope_diagnostic.py ordinary
+      - name: Explicit candidate feature compilation
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        working-directory: upstream
+        run: python3 ../tools/run_route64_scope_diagnostic.py candidate
+      - name: Actual compound identity front scope test
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        working-directory: upstream
+        run: python3 ../tools/run_route64_scope_diagnostic.py compound
+      - name: Ordinary vault regression checks
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        working-directory: upstream
+        run: python3 ../tools/run_route64_scope_diagnostic.py ordinary-regressions
