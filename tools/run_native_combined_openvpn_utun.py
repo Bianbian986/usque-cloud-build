@@ -130,8 +130,6 @@ def run(clone, *, route64=False, architecture="x86_64"):
     if type(route64) is not bool:
         raise ValueError("fixture selection is a fixed boolean")
     require_host(architecture)
-    if route64 and architecture != "x86_64":
-        raise ValueError("ARM64 gate is currently scoped to OpenVPN only")
     check_fixture_tree(clone, route64=route64)
     for path in (OLD_HELPER, OLD_DATA, HELPER, DATA):
         absent(path)
@@ -185,9 +183,9 @@ def run(clone, *, route64=False, architecture="x86_64"):
         # reverse fixture, nor can an unrelated OpenVPN TUN marker count.
         if any(marker in log for marker in MARKERS):
             raise RuntimeError("unexpected OpenVPN fixture ran with Route64")
-        print("Exact combined Intel hosted Route64 reverse logical mux, registered selection, "
+        print(f"Exact combined {architecture} hosted Route64 reverse logical mux, registered selection, "
               "real Agent ownership and local cleanup passed; no kernel utun, external WARP, "
-              "Apple Silicon, product App or package acceptance.", flush=True)
+              "product App or package acceptance.", flush=True)
     else:
         print(f"Exact combined {architecture} hosted kernel-utun and local OpenVPN fixture passed; "
               "production App, external provider and formal package acceptance remain required.", flush=True)
