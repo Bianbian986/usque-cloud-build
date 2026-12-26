@@ -3,7 +3,7 @@
 
 Internal CI entry points: the extended plan supplies the disposable tree.
 Only the reviewed OpenVPN kernel-utun or Route64 reverse logical mux
-fixture may run on a fresh, isolated hosted Intel Mac. No external peer,
+fixture may run on a fresh, isolated hosted Mac of an explicitly selected architecture. No external peer,
 production App, arbitrary test selector or package installation is allowed.
 """
 import json
@@ -38,14 +38,16 @@ ROUTE64_MARKERS = (
 PINNED = "f0358c5638929e7ad76565fcbdf3a38270498bda"
 
 
-def require_host():
-    if (platform.system() != "Darwin" or platform.machine() != "x86_64"
+def require_host(architecture="x86_64"):
+    if architecture not in ("x86_64", "arm64"):
+        raise ValueError("unsupported hosted fixture architecture")
+    if (platform.system() != "Darwin" or platform.machine() != architecture
             or os.getuid() == 0
             or os.getenv("GITHUB_ACTIONS") != "true"
             or os.getenv("RUNNER_ENVIRONMENT") != "github-hosted"
             or os.getenv("USQUE_DISPOSABLE_MAC") != "1"
             or os.getenv("USQUE_TEST_LIVE_WARP") is not None):
-        raise ValueError("only a disposable ordinary-user hosted Intel Mac is permitted")
+        raise ValueError("only a disposable ordinary-user hosted Mac of the selected architecture is permitted")
 
 
 def check_fixture_tree(clone, route64=False):
@@ -124,10 +126,12 @@ def build(clone, package, features, env):
     return artifact_path(result.stdout.splitlines(), package.replace("-", "_"), clone / "target")
 
 
-def run(clone, *, route64=False):
+def run(clone, *, route64=False, architecture="x86_64"):
     if type(route64) is not bool:
         raise ValueError("fixture selection is a fixed boolean")
-    require_host()
+    require_host(architecture)
+    if route64 and architecture != "x86_64":
+        raise ValueError("ARM64 gate is currently scoped to OpenVPN only")
     check_fixture_tree(clone, route64=route64)
     for path in (OLD_HELPER, OLD_DATA, HELPER, DATA):
         absent(path)
@@ -140,6 +144,11 @@ def run(clone, *, route64=False):
                     "--features", "macos-test-tun", "--bin", "usque-agent"],
                    cwd=clone, env=env, check=True, timeout=1200)
     recovery = checked_executable(clone / "target/debug/usque-agent", clone / "target")
+    for executable in (engine, agent, recovery):
+        arches = subprocess.check_output(["/usr/bin/lipo", "-archs", str(executable)], text=True).split()
+        if arches != [architecture]:
+            raise ValueError(f"unexpected fixture Mach-O architecture: {arches}")
+    print(f"Native fixture test binaries and recovery: {architecture}", flush=True)
     # Fresh disposable namespace for the local administrator-recovery
     # supervisor; this is NOT a launchd installation. Never install a package.
     for path in (OLD_HELPER, OLD_DATA, HELPER, DATA):
@@ -159,7 +168,7 @@ def run(clone, *, route64=False):
            f"USQUE_REAL_ENGINE_TEST_BINARY={engine}", *mode, str(agent),
            "--ignored", "--exact", test, "--test-threads=1", "--nocapture", "--color=never"]
     label = "ROUTE64 REVERSE LOGICAL MUX" if route64 else "KERNEL UTUN"
-    print("RUN EXACT COMBINED HOSTED INTEL " + label + " " + test, flush=True)
+    print("RUN EXACT COMBINED HOSTED " + architecture + " " + label + " " + test, flush=True)
     # The already-reviewed, namespace-adjusted deadline supervisor keeps
     # local recovery independent of the Actions control connection.
     result = subprocess.run(cmd, cwd=clone, env=env, text=True,
@@ -180,5 +189,5 @@ def run(clone, *, route64=False):
               "real Agent ownership and local cleanup passed; no kernel utun, external WARP, "
               "Apple Silicon, product App or package acceptance.", flush=True)
     else:
-        print("Exact combined Intel hosted kernel-utun and local OpenVPN fixture passed; "
-              "Apple Silicon, production App, external provider and package acceptance remain required.", flush=True)
+        print(f"Exact combined {architecture} hosted kernel-utun and local OpenVPN fixture passed; "
+              "production App, external provider and formal package acceptance remain required.", flush=True)
