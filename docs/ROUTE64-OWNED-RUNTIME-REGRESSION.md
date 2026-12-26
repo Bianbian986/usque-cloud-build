@@ -266,3 +266,26 @@ by any prior default, kernel fixture or production build workflow. The next
 stage must define an authenticated typed Prepare wire dialect and independently
 enforce and journal the root-owned exact scope; do not remove the product gate
 merely because these tests pass.
+
+Verified stage 1 at f233da38e1293e80e8c26fe64fba2bce9a9b47b8,
+[Linux job 160540214490](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51924802331/job/160540214490)
+and [native ARM64 macOS-26 job 160540214787](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51924802331/job/160540214787)
+both completed SUCCESS with all job steps successful. Mac decoded logs
+confirmed exact typed patch application and five exact one-pass zero-failure
+results: core profile/network/recursion rejection, physical escape/mixed
+context rejection, ordered handoff/retirement, existing Engine release gate
+and cancellation unchanged, and ordinary Agent outer-socket denial.
+Linux CI required exactly one pass for each three core cases and all
+steps succeeded; raw logs connector returned Transport closed, so Linux
+evidence is job/step plus checked strict test commands rather than quoted
+raw logs. No production authorization or startup call was introduced.
+
+The concrete next blocker is a typed, authenticated Prepare IPC wire scope
+that consumes actual current vault revisions and frozen account/endpoint
+metadata, not a caller-supplied proof. The Agent must authenticate the owner
+and fence, persist scope/lease intent, retain/exclusively revoke exact
+outer UDP authority, deny inner/direct/control/probe paths, and verify
+actual native receipts. Only in a disposable test build should root
+fixture direct staging be replaced by the real authenticated Prepare
+operation, keeping release-gated normal builds and previous local kernel
+UDP evidence distinct from actual real-service compatibility.
