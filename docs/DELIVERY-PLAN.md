@@ -115,3 +115,9 @@ T 是全部 P0 确实通过的交付日，不是承诺日期。签名授权、Gi
 ## 2026-12-26 08:30 验收增量（非发布）
 - [51858227624](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51858227624/job/160326826745) macOS 26 标准 Apple Silicon runner 实际执行，native arm64 Rust／Flutter 构建通过，6个 Mach-O 组件均有最低系统声明，App 10.15、FlutterMacOS 11.0、四个关键组件 13.0，无超过13.0或未声明项。隔离包标识、普通构建、ad-hoc 签名检查通过；production_capable=false。未安装、启动、真实连接或签名发布。
 - 已有真实 ARM 容量证据，启动独立的普通用户运行验证 [51871456873](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51871456873)，workflow 20ee2ca0a2a0fadb36ea224bc5dc16581bcb1751，复用经过 Intel 验证的 exact92 现有 --verify-mac-arm 模式，仅允许4个当前用户IPC、3个owner生命周期、1个Route64精确反向向量及3个本机OpenVPN UDP/认证测试。原92补丁和生产门控不变；没有 sudo、外部线路、真实账号、安装、发布。按真实原日志判断，不以此次静态构建代替运行验收。
+
+
+### 2026-12-26 10:30 CST — native ARM64 ordinary runtime and next root gate
+
+- [51871456873/job 160369405046](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51871456873/job/160369405046) succeeded on native `macos-26-arm64`: four current-user IPC, three owner lifecycle, one exact Route64 reverse vector, and three local OpenVPN loopback/auth tests (11 individual one-pass/zero-fail results). Ordinary Engine/Agent and feature-gated test target typechecks also succeeded. No root Agent / kernel TUN / real provider / installed App / release acceptance is implied.
+- Next isolated native ARM64 OpenVPN root Agent and ordinary Engine kernel-utun gate: [51884907145](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51884907145), in progress. Explicit architecture selection retains the hosted/disposable, namespace absence, exact pinned source, narrow fixture selector, recovery deadline, and strict two-pass/marker gates, plus native Mach-O checks for both test binaries and recovery executable. Intel modes remain architecture-restricted. No production gate changes or real provider/credentials. External route, signed release and actual product installation remain outstanding.
