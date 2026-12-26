@@ -33,6 +33,7 @@ jobs:
           rustup target add --toolchain 1.97.1 x86_64-apple-darwin
       # GenerationLeaseEvidence derives Clone to satisfy existing strict Evidence trait.
       # First process requires absent sidecar; second must load existing secure evidence.
+      # Restart opens existing validated empty native journals; never reinitialize them.
       - name: Exact extended combination and isolated Intel Route64 two generation-bound real lease lifetimes
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}

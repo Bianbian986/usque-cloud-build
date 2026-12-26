@@ -244,7 +244,7 @@ def run(upstream, compile_candidate=False, compile_linux_portable=False, compile
             print("GENERATION CHECK+APPLY " + generation.name, flush=True)
             git("apply", "--check", generation, cwd=clone)
             git("apply", generation, cwd=clone)
-            transform = checked_file(ROOT, "tools/apply_route64_generation_lease_fixture.py", "486b0f2234596e92cd844ecc228e73118ad6e503")
+            transform = checked_file(ROOT, "tools/apply_route64_generation_lease_fixture.py", "b2df2357eda61555e4a3e076af8e2064d5cc3dc6")
             checked_file(ROOT, "tools/run_route64_generation_lease_sequence.py", "19da89afbc42f1009cf66b7115cf093dafcbb21f")
             subprocess.run([sys.executable, str(transform), str(clone)], check=True)
         if verify_mac_intel_route64_disconnect:
