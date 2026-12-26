@@ -81,13 +81,13 @@ def exact_suffix(patches):
     return ("\n".join(line[1:] for line in lines) + "\n").encode()
 
 
-def run(upstream, compile_candidate=False, compile_linux_portable=False, compile_mac_intel=False, verify_mac_arm=False, verify_mac_intel_utun=False, verify_mac_intel_route64=False, verify_mac_intel_bundle=False, verify_mac_arm_bundle=False, verify_mac_arm_utun=False, verify_mac_arm_route64=False, verify_mac_arm_route64_boundary=False, verify_mac_arm_route64_kernel=False, verify_route64_typed_scope=False, verify_mac_arm_route64_ipc=False, verify_mac_arm_route64_faults=False, verify_mac_intel_route64_disconnect=False, verify_mac_intel_route64_durable=False):
-    if sum((compile_candidate, compile_linux_portable, compile_mac_intel, verify_mac_arm, verify_mac_intel_utun, verify_mac_intel_route64, verify_mac_intel_bundle, verify_mac_arm_bundle, verify_mac_arm_utun, verify_mac_arm_route64, verify_mac_arm_route64_boundary, verify_mac_arm_route64_kernel, verify_route64_typed_scope, verify_mac_arm_route64_ipc, verify_mac_arm_route64_faults, verify_mac_intel_route64_disconnect, verify_mac_intel_route64_durable)) > 1:
+def run(upstream, compile_candidate=False, compile_linux_portable=False, compile_mac_intel=False, verify_mac_arm=False, verify_mac_intel_utun=False, verify_mac_intel_route64=False, verify_mac_intel_bundle=False, verify_mac_arm_bundle=False, verify_mac_arm_utun=False, verify_mac_arm_route64=False, verify_mac_arm_route64_boundary=False, verify_mac_arm_route64_kernel=False, verify_route64_typed_scope=False, verify_mac_arm_route64_ipc=False, verify_mac_arm_route64_faults=False, verify_mac_intel_route64_disconnect=False, verify_mac_intel_route64_durable=False, verify_mac_intel_route64_content=False):
+    if sum((compile_candidate, compile_linux_portable, compile_mac_intel, verify_mac_arm, verify_mac_intel_utun, verify_mac_intel_route64, verify_mac_intel_bundle, verify_mac_arm_bundle, verify_mac_arm_utun, verify_mac_arm_route64, verify_mac_arm_route64_boundary, verify_mac_arm_route64_kernel, verify_route64_typed_scope, verify_mac_arm_route64_ipc, verify_mac_arm_route64_faults, verify_mac_intel_route64_disconnect, verify_mac_intel_route64_durable, verify_mac_intel_route64_content)) > 1:
         raise ValueError("choose exactly one compile platform")
     if verify_mac_intel_bundle or verify_mac_arm_bundle:
         from run_native_combined_intel_bundle import require_host
         require_host("arm64" if verify_mac_arm_bundle else "x86_64")
-    if verify_mac_intel_utun or verify_mac_intel_route64 or verify_mac_arm_utun or verify_mac_arm_route64 or verify_mac_arm_route64_boundary or verify_mac_arm_route64_kernel or verify_mac_arm_route64_ipc or verify_mac_arm_route64_faults or verify_mac_intel_route64_disconnect or verify_mac_intel_route64_durable:
+    if verify_mac_intel_utun or verify_mac_intel_route64 or verify_mac_arm_utun or verify_mac_arm_route64 or verify_mac_arm_route64_boundary or verify_mac_arm_route64_kernel or verify_mac_arm_route64_ipc or verify_mac_arm_route64_faults or verify_mac_intel_route64_disconnect or verify_mac_intel_route64_durable or verify_mac_intel_route64_content:
         from run_native_combined_openvpn_utun import require_host
         require_host('arm64' if (verify_mac_arm_utun or verify_mac_arm_route64 or verify_mac_arm_route64_boundary or verify_mac_arm_route64_kernel or verify_mac_arm_route64_ipc or verify_mac_arm_route64_faults) else 'x86_64')
     if verify_route64_typed_scope and (os.getenv("GITHUB_ACTIONS") != "true" or
@@ -212,19 +212,19 @@ def run(upstream, compile_candidate=False, compile_linux_portable=False, compile
             print(f"BOUNDARY CHECK+APPLY {name}", flush=True)
             git("apply", "--check", boundary, cwd=clone)
             git("apply", boundary, cwd=clone)
-        if verify_mac_arm_route64_kernel or verify_mac_arm_route64_ipc or verify_mac_arm_route64_faults or verify_mac_intel_route64_disconnect or verify_mac_intel_route64_durable:
+        if verify_mac_arm_route64_kernel or verify_mac_arm_route64_ipc or verify_mac_arm_route64_faults or verify_mac_intel_route64_disconnect or verify_mac_intel_route64_durable or verify_mac_intel_route64_content:
             name, sha = ROUTE64_KERNEL
             kernel = checked_file(ROOT, "patches/" + name, sha)
             print(f"KERNEL CHECK+APPLY {name}", flush=True)
             git("apply", "--check", kernel, cwd=clone)
             git("apply", kernel, cwd=clone)
-        if verify_route64_typed_scope or verify_mac_arm_route64_ipc or verify_mac_arm_route64_faults or verify_mac_intel_route64_disconnect or verify_mac_intel_route64_durable:
+        if verify_route64_typed_scope or verify_mac_arm_route64_ipc or verify_mac_arm_route64_faults or verify_mac_intel_route64_disconnect or verify_mac_intel_route64_durable or verify_mac_intel_route64_content:
             name, sha = ROUTE64_TYPED
             typed = checked_file(ROOT, "patches/" + name, sha)
             print(f"TYPED CHECK+APPLY {name}", flush=True)
             git("apply", "--check", typed, cwd=clone)
             git("apply", typed, cwd=clone)
-        if verify_mac_arm_route64_ipc or verify_mac_arm_route64_faults or verify_mac_intel_route64_disconnect or verify_mac_intel_route64_durable:
+        if verify_mac_arm_route64_ipc or verify_mac_arm_route64_faults or verify_mac_intel_route64_disconnect or verify_mac_intel_route64_durable or verify_mac_intel_route64_content:
             name, sha = ROUTE64_IPC
             ipc = checked_file(ROOT, "patches/" + name, sha)
             print(f"IPC CHECK+APPLY {name}", flush=True)
@@ -236,6 +236,9 @@ def run(upstream, compile_candidate=False, compile_linux_portable=False, compile
             print(f"FAULT CHECK+APPLY {name}", flush=True)
             git("apply", "--check", faults, cwd=clone)
             git("apply", faults, cwd=clone)
+        if verify_mac_intel_route64_content:
+            script = checked_file(ROOT, "tools/apply_route64_persistent_content_ipc_fixture.py", "a1e95d786a4a7836050cd12a385a6fb9a524a352")
+            subprocess.run([sys.executable, str(script), str(clone)], check=True)
         if verify_mac_intel_route64_disconnect:
             name, sha = ROUTE64_DISCONNECT
             target = checked_file(ROOT, "patches/" + name, sha)
@@ -256,13 +259,13 @@ def run(upstream, compile_candidate=False, compile_linux_portable=False, compile
         if verify_mac_intel_bundle or verify_mac_arm_bundle:
             from run_native_combined_intel_bundle import run as run_bundle
             run_bundle(clone, "arm64" if verify_mac_arm_bundle else "x86_64")
-        elif verify_mac_intel_utun or verify_mac_intel_route64 or verify_mac_arm_utun or verify_mac_arm_route64 or verify_mac_arm_route64_boundary or verify_mac_arm_route64_kernel or verify_mac_arm_route64_ipc or verify_mac_arm_route64_faults or verify_mac_intel_route64_disconnect or verify_mac_intel_route64_durable:
+        elif verify_mac_intel_utun or verify_mac_intel_route64 or verify_mac_arm_utun or verify_mac_arm_route64 or verify_mac_arm_route64_boundary or verify_mac_arm_route64_kernel or verify_mac_arm_route64_ipc or verify_mac_arm_route64_faults or verify_mac_intel_route64_disconnect or verify_mac_intel_route64_durable or verify_mac_intel_route64_content:
             from run_native_combined_openvpn_utun import run as run_hosted_fixture
-            if verify_mac_arm_route64_ipc or verify_mac_arm_route64_faults or verify_mac_intel_route64_disconnect or verify_mac_intel_route64_durable:
+            if verify_mac_arm_route64_ipc or verify_mac_arm_route64_faults or verify_mac_intel_route64_disconnect or verify_mac_intel_route64_durable or verify_mac_intel_route64_content:
                 subprocess.run(["cargo", "+1.97.1", "check", "--locked",
                                 "-p", "usque-engine", "-p", "usque-agent"], cwd=clone, check=True)
                 print("Ordinary Engine and Agent compile with new Route64 Prepare still release-gated.", flush=True)
-            run_hosted_fixture(clone, route64=(verify_mac_intel_route64 or verify_mac_arm_route64 or verify_mac_arm_route64_boundary or verify_mac_arm_route64_kernel or verify_mac_arm_route64_ipc or verify_mac_arm_route64_faults or verify_mac_intel_route64_disconnect or verify_mac_intel_route64_durable), architecture='arm64' if (verify_mac_arm_utun or verify_mac_arm_route64 or verify_mac_arm_route64_boundary or verify_mac_arm_route64_kernel or verify_mac_arm_route64_ipc or verify_mac_arm_route64_faults) else 'x86_64', route64_boundary=verify_mac_arm_route64_boundary, route64_kernel=(verify_mac_arm_route64_kernel or verify_mac_arm_route64_ipc or verify_mac_arm_route64_faults or verify_mac_intel_route64_disconnect or verify_mac_intel_route64_durable), route64_ipc=(verify_mac_arm_route64_ipc or verify_mac_arm_route64_faults or verify_mac_intel_route64_disconnect or verify_mac_intel_route64_durable), route64_faults=verify_mac_arm_route64_faults, route64_disconnect_only=verify_mac_intel_route64_disconnect, route64_durable=verify_mac_intel_route64_durable)
+            run_hosted_fixture(clone, route64=(verify_mac_intel_route64 or verify_mac_arm_route64 or verify_mac_arm_route64_boundary or verify_mac_arm_route64_kernel or verify_mac_arm_route64_ipc or verify_mac_arm_route64_faults or verify_mac_intel_route64_disconnect or verify_mac_intel_route64_durable or verify_mac_intel_route64_content), architecture='arm64' if (verify_mac_arm_utun or verify_mac_arm_route64 or verify_mac_arm_route64_boundary or verify_mac_arm_route64_kernel or verify_mac_arm_route64_ipc or verify_mac_arm_route64_faults) else 'x86_64', route64_boundary=verify_mac_arm_route64_boundary, route64_kernel=(verify_mac_arm_route64_kernel or verify_mac_arm_route64_ipc or verify_mac_arm_route64_faults or verify_mac_intel_route64_disconnect or verify_mac_intel_route64_durable or verify_mac_intel_route64_content), route64_ipc=(verify_mac_arm_route64_ipc or verify_mac_arm_route64_faults or verify_mac_intel_route64_disconnect or verify_mac_intel_route64_durable or verify_mac_intel_route64_content), route64_faults=verify_mac_arm_route64_faults, route64_disconnect_only=verify_mac_intel_route64_disconnect, route64_durable=verify_mac_intel_route64_durable, route64_content=verify_mac_intel_route64_content)
         elif verify_route64_typed_scope:
             subprocess.run(["cargo", "+1.97.1", "check", "--locked",
                             "-p", "usque-engine", "-p", "usque-agent"], cwd=clone, check=True)
@@ -457,6 +460,7 @@ if __name__ == "__main__":
     parser.add_argument("--verify-mac-arm", action="store_true", help="hosted Apple Silicon compilation and seven ordinary IPC/owner tests, exact reverse-vector and three native loopback/auth regressions; no root or TUN acceptance")
     parser.add_argument("--verify-mac-intel-utun", action="store_true", help="one isolated hosted Intel root Agent / ordinary Engine local OpenVPN kernel-utun fixture; no external provider or release acceptance")
     parser.add_argument("--verify-mac-arm-utun", action="store_true", help="one isolated hosted native ARM64 root Agent / ordinary Engine local OpenVPN kernel-utun fixture; no external provider or release acceptance")
+    parser.add_argument("--verify-mac-intel-route64-content", action="store_true", help="isolated audited real Prepare with independent synthetic encrypted record pin, stale rejection and local UDP")
     parser.add_argument("--verify-mac-intel-route64-durable", action="store_true", help="standard Intel isolated root crash, separate ordinary recovery and root sidecar readback")
     parser.add_argument("--verify-mac-intel-route64-disconnect", action="store_true", help="one independent standard Intel disconnect-recovery case only; not ARM lifecycle acceptance")
     parser.add_argument("--verify-mac-arm-route64-faults", action="store_true", help="hosted native ARM64 three consecutive authenticated local fault cycles; no production acceptance")
@@ -469,4 +473,4 @@ if __name__ == "__main__":
     parser.add_argument("--verify-mac-intel-bundle", action="store_true", help="ordinary isolated hosted Intel Mac app build and metadata/signature inspection, never install, launch, or publish")
     parser.add_argument("--verify-mac-arm-bundle", action="store_true", help="ordinary isolated hosted Apple Silicon native app build and deployment floor audit; no install, launch, or publish")
     args = parser.parse_args()
-    run(args.upstream, compile_candidate=args.compile, compile_linux_portable=args.compile_linux_portable, compile_mac_intel=args.compile_mac_intel, verify_mac_arm=args.verify_mac_arm, verify_mac_intel_utun=args.verify_mac_intel_utun, verify_mac_intel_route64=args.verify_mac_intel_route64, verify_mac_intel_bundle=args.verify_mac_intel_bundle, verify_mac_arm_bundle=args.verify_mac_arm_bundle, verify_mac_arm_utun=args.verify_mac_arm_utun, verify_mac_arm_route64=args.verify_mac_arm_route64, verify_mac_arm_route64_boundary=args.verify_mac_arm_route64_boundary, verify_mac_arm_route64_kernel=args.verify_mac_arm_route64_kernel, verify_route64_typed_scope=args.verify_route64_typed_scope, verify_mac_arm_route64_ipc=args.verify_mac_arm_route64_ipc, verify_mac_arm_route64_faults=args.verify_mac_arm_route64_faults, verify_mac_intel_route64_disconnect=args.verify_mac_intel_route64_disconnect, verify_mac_intel_route64_durable=args.verify_mac_intel_route64_durable)
+    run(args.upstream, compile_candidate=args.compile, compile_linux_portable=args.compile_linux_portable, compile_mac_intel=args.compile_mac_intel, verify_mac_arm=args.verify_mac_arm, verify_mac_intel_utun=args.verify_mac_intel_utun, verify_mac_intel_route64=args.verify_mac_intel_route64, verify_mac_intel_bundle=args.verify_mac_intel_bundle, verify_mac_arm_bundle=args.verify_mac_arm_bundle, verify_mac_arm_utun=args.verify_mac_arm_utun, verify_mac_arm_route64=args.verify_mac_arm_route64, verify_mac_arm_route64_boundary=args.verify_mac_arm_route64_boundary, verify_mac_arm_route64_kernel=args.verify_mac_arm_route64_kernel, verify_route64_typed_scope=args.verify_route64_typed_scope, verify_mac_arm_route64_ipc=args.verify_mac_arm_route64_ipc, verify_mac_arm_route64_faults=args.verify_mac_arm_route64_faults, verify_mac_intel_route64_disconnect=args.verify_mac_intel_route64_disconnect, verify_mac_intel_route64_durable=args.verify_mac_intel_route64_durable, verify_mac_intel_route64_content=args.verify_mac_intel_route64_content)

@@ -45,6 +45,12 @@ ROUTE64_IPC_MARKERS = (
     "real authenticated Route64 Prepare IPC bound exact owner, fence and revision metadata before grant",
     "ordinary Engine sent typed Route64 Prepare with current local vault revisions",
 )
+ROUTE64_CONTENT_MARKERS = (
+    "root independently authenticated original encrypted fixture identity before child edit",
+    "ordinary Engine rejected real prior encrypted identity content after authorized fixture edit",
+    "root authenticated Prepare rejected independently pinned stale encrypted identity before native authorization",
+    "root confirmed isolated synthetic encrypted vault and key removed",
+)
 ROUTE64_FAULT_TEST = "macos::server::tests::route64_ipc_fault_lifecycle_real_root_and_engine"
 ROUTE64_FAULT_MARKERS = (
     "real Route64 startup cancelled after observed outer handshake and exact grant cleanup",
@@ -166,7 +172,7 @@ def build(clone, package, features, env):
     return artifact_path(result.stdout.splitlines(), package.replace("-", "_"), clone / "target")
 
 
-def run(clone, *, route64=False, architecture="x86_64", route64_boundary=False, route64_kernel=False, route64_ipc=False, route64_faults=False, route64_disconnect_only=False, route64_durable=False):
+def run(clone, *, route64=False, architecture="x86_64", route64_boundary=False, route64_kernel=False, route64_ipc=False, route64_faults=False, route64_disconnect_only=False, route64_durable=False, route64_content=False):
     if type(route64) is not bool:
         raise ValueError("fixture selection is a fixed boolean")
     if type(route64_boundary) is not bool or (route64_boundary and (not route64 or architecture != "arm64")):
@@ -181,8 +187,15 @@ def run(clone, *, route64=False, architecture="x86_64", route64_boundary=False, 
         raise ValueError("Route64 IPC requires explicit isolated kernel mode")
     if type(route64_faults) is not bool or (route64_faults and not route64_ipc):
         raise ValueError("fault lifecycle requires explicit isolated Route64 IPC mode")
+    if type(route64_content) is not bool or (route64_content and (not route64_ipc or route64_faults or route64_disconnect_only or route64_durable or architecture != "x86_64")):
+        raise ValueError("persistent content must use independent standard Intel IPC mode")
     require_host(architecture)
     check_fixture_tree(clone, route64=route64)
+    if route64_content:
+        selection = (clone / "crates/usque-engine/src/route64_startup_selection.rs").read_text(encoding="utf-8")
+        server = (clone / "crates/usque-agent/src/macos/server.rs").read_text(encoding="utf-8")
+        if selection.count(ROUTE64_CONTENT_MARKERS[1]) != 1 or any(server.count(marker) != 1 for marker in (ROUTE64_CONTENT_MARKERS[0], *ROUTE64_CONTENT_MARKERS[2:])):
+            raise ValueError("exact persistent content fixture markers missing")
     if route64_durable:
         source = (clone / "crates/usque-agent/src/macos/server.rs").read_text(encoding="utf-8")
         if any(source.count("fn " + name + "()") != 1 for name in ("route64_ipc_durable_scope_crash_root", "route64_ipc_durable_scope_verify_after_recovery")):
@@ -242,6 +255,8 @@ def run(clone, *, route64=False, architecture="x86_64", route64_boundary=False, 
         markers = tuple(m for m in markers if m != ROUTE64_MARKERS[3]) + ROUTE64_KERNEL_MARKERS
     if route64_ipc:
         markers += ROUTE64_IPC_MARKERS
+    if route64_content:
+        markers += ROUTE64_CONTENT_MARKERS
     if route64_faults:
         markers = ROUTE64_FAULT_MARKERS
     if route64_disconnect_only:
@@ -261,7 +276,8 @@ def run(clone, *, route64=False, architecture="x86_64", route64_boundary=False, 
         # existing administrator recovery path without Actions network access.
         sequence = Path(__file__).resolve().with_name("run_route64_durable_scope_sequence.py")
         cmd = [sys.executable, str(clone / "tool/macos_tun_deadline.py"), sys.executable, str(sequence), str(agent), str(engine)]
-    label = ("ROUTE64 INTEL DURABLE SCOPE PROCESS RECOVERY" if route64_durable else
+    label = ("ROUTE64 INTEL ENCRYPTED IDENTITY CONTENT PIN PREPARE" if route64_content else
+             "ROUTE64 INTEL DURABLE SCOPE PROCESS RECOVERY" if route64_durable else
              "ROUTE64 INTEL TARGETED DISCONNECT RECOVERY" if route64_disconnect_only else
              "ROUTE64 AUTHENTICATED IPC FAULT LIFECYCLE" if route64_faults else
              "ROUTE64 AUTHENTICATED PREPARE IPC KERNEL UDP" if route64_ipc else
@@ -301,7 +317,9 @@ def run(clone, *, route64=False, architecture="x86_64", route64_boundary=False, 
         # reverse fixture, nor can an unrelated OpenVPN TUN marker count.
         if any(marker in log for marker in MARKERS):
             raise RuntimeError("unexpected OpenVPN fixture ran with Route64")
-        if route64_durable:
+        if route64_content:
+            print("Exact hosted Intel independently authenticated encrypted identity content pin and stale Prepare rejection with local kernel UDP passed; test-only, not generation, production or real Keychain authorization.", flush=True)
+        elif route64_durable:
             print("Exact hosted Intel durable non-secret Route64 scope sidecar and separate ordinary native recovery passed; no production scope replay or external acceptance.", flush=True)
         elif route64_disconnect_only:
             print("Exact hosted Intel targeted Disconnect recovery passed; ARM64 consecutive lifecycle acceptance still separate.", flush=True)
