@@ -31,6 +31,7 @@ jobs:
         run: |
           rustup toolchain install 1.97.1 --profile minimal
           rustup target add --toolchain 1.97.1 x86_64-apple-darwin
+      # GenerationLeaseEvidence derives Clone to satisfy existing strict Evidence trait.
       - name: Exact extended combination and isolated Intel Route64 two generation-bound real lease lifetimes
         env:
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
