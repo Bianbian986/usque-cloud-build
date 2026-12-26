@@ -1,0 +1,18 @@
+diff --git a/crates/usque-agent/src/macos/server.rs b/crates/usque-agent/src/macos/server.rs
+--- a/crates/usque-agent/src/macos/server.rs
++++ b/crates/usque-agent/src/macos/server.rs
+@@ -1755,6 +1755,14 @@
+         Ok(())
+     }
+ 
++    #[cfg(feature = "macos-test-tun")]
++    #[test]
++    #[ignore = "root-owned Route64 targeted Disconnect recovery; disposable hosted Mac only"]
++    fn route64_ipc_disconnect_recovery_real_root_and_engine() -> io::Result<()> {
++        if std::env::var("USQUE_ROUTE64_PEER_MODE").as_deref() != Ok("kernel-ipc") { return Err(denied()); }
++        run_route64_root_fixture("disconnect", false)
++    }
++
+     #[cfg(feature = "macos-test-tun")]
+     fn run_route64_root_fixture(fault: &str, reuse_clean_namespace: bool) -> io::Result<()> {
+         use std::net::{SocketAddr, UdpSocket};

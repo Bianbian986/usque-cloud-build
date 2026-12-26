@@ -399,3 +399,19 @@ and the deadline supervisor invoked administrator recovery. Correct the
 single fixture expectation to RecoveryIncomplete, with no production or
 fault injection change. A single corrected complete sequence is required
 to prove all three consecutive clean native namespace cycles.
+
+Corrected ARM64 [51930769819/job 160559026210](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51930769819/job/160559026210)
+was cancelled before any job steps after queueing; no compile or runtime
+conclusion. The exact fix remains staged. Do not blindly requeue it.
+An independent, targeted standard Intel macOS-26 fixture is authorized
+only for the still-missing Disconnect recovery case. It uses the same
+corrected fault implementation and one explicit test wrapper, one native
+root/ordinary child pair, actual audited Prepare and kernel Commit,
+RecoveryIncomplete error, durable route/PF evidence, lost-owner recovery
+and exact clean status/readback. The runner requires those new markers
+and rejects success-UDP or the other two fault-case markers. Only this
+distinct wrapper can use x86_64 for the typed kernel IPC fixture; the
+original ARM64 complete lifecycle guard stays intact. Any Intel success is
+supplementary evidence, NOT a replacement for the ARM64 consecutive
+three-cycle gate. Nothing touches an external provider or production
+authorization.

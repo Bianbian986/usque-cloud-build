@@ -1,0 +1,50 @@
+name: Native edition - exact Intel Route64 targeted Disconnect recovery
+on:
+  push:
+    branches: [dev/usque-native-edition]
+    paths:
+      - '.github/workflows/usque-native-combination-intel-route64-disconnect.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-combination-intel-route64-disconnect
+  cancel-in-progress: false
+jobs:
+  hosted-intel-route64:
+    if: github.ref == 'refs/heads/dev/usque-native-edition'
+    runs-on: macos-26-intel
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GeorgeXie2333/usque-app
+          ref: f0358c5638929e7ad76565fcbdf3a38270498bda
+          path: upstream
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal
+          rustup target add --toolchain 1.97.1 x86_64-apple-darwin
+      - name: Exact extended combination and one isolated Intel Route64 Disconnect recovery
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          USQUE_DISPOSABLE_MAC: '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_ACTIONS" = true
+          test "$(uname -s)" = Darwin
+          test "$(uname -m)" = x86_64
+          test "$(id -u)" != 0
+          test "$(git -C upstream rev-parse HEAD)" = f0358c5638929e7ad76565fcbdf3a38270498bda
+          python3 -m py_compile tools/check_native_combination_extended.py tools/run_native_combined_openvpn_utun.py
+          python3 tools/check_native_combination_plan.py --validate-only
+          python3 tools/check_native_combination_extended.py upstream --verify-mac-intel-route64-disconnect
+          echo 'Native Intel targeted Disconnect recovery only; no ARM64 consecutive lifecycle, provider, installed App or release evidence.'
