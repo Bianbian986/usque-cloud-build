@@ -211,3 +211,21 @@ old hunk was located, and the corrected positive patch has exact line
 positions, full leading and trailing context, and merged adjacent
 hunks. No runtime result existed for the first attempt. A separate
 corrected hosted run is required.
+
+Corrected positive run [51923038745/job 160534611761](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51923038745/job/160534611761)
+at 056f20e0e36e0abc1e181b386c8c33f12caf5661 completed SUCCESS, all
+job steps successful. Raw decoded log confirms exact 92 prior blobs
+plus independent positive patch applied, native arm64 Mach-O fixture and
+recovery binaries, quiet-vault selection, real root Agent Configure/
+OpenTun/Commit and the actual ordinary bound UDP socket receiving reverse
+payload through kernel utun, shared Darwin pump, WG and local H3 peer.
+Both root and ordinary-child test results were exactly one pass/zero
+failures. The fixture required an admitted and an independently valid
+rejected probe, immutable and stale-fence negative plan checks, exact
+outer grant release, and original-network cleanup. The corrected helper's
+ordinary portable Linux run [51923038635/job 160535123059](https://github.com/Bianbian986/usque-cloud-build/actions/runs/51923038635/job/160535123059)
+also passed. This establishes the **controlled local positive kernel UDP**
+gate only. Because the Agent finalizer remains test-only and the local
+peer is synthetic, production startup authorization, real external
+Route64/WARP service compatibility, actual provider speed/egress,
+installed App and signed/released package remain unverified.
