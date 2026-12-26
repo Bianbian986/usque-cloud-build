@@ -1,0 +1,788 @@
+diff --git a/crates/usque-platform/Cargo.toml b/crates/usque-platform/Cargo.toml
+--- a/crates/usque-platform/Cargo.toml
++++ b/crates/usque-platform/Cargo.toml
+@@ -7,7 +7,11 @@
+ license.workspace = true
+ repository.workspace = true
+ 
++[features]
++route64-vault-candidate = ["dep:ring"]
++
+ [dependencies]
++ring = { workspace = true, optional = true }
+ async-trait.workspace = true
+ thiserror.workspace = true
+ tokio.workspace = true
+diff --git a/crates/usque-platform/src/lib.rs b/crates/usque-platform/src/lib.rs
+--- a/crates/usque-platform/src/lib.rs
++++ b/crates/usque-platform/src/lib.rs
+@@ -33,7 +33,7 @@
+ 
+ // The storage layers above the native Keychain calls are also compiled for
+ // Linux unit tests, so the one-approval contract runs on every CI host.
+-#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
++#[cfg(any(target_os = "macos", all(target_os = "linux", any(test, feature = "route64-vault-candidate"))))]
+ #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+ pub mod macos_keychain;
+ 
+@@ -90,8 +90,63 @@
+     }
+ }
+ 
++/// Non-secret opaque generation for a complete authenticated identity record.
++/// Neither this token nor a snapshot is permission to start a connection.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct VaultIdentityGeneration {
++    epoch: [u8; 16],
++    counter: std::num::NonZeroU64,
++}
++impl VaultIdentityGeneration {
++    pub fn new(epoch: [u8; 16], counter: u64) -> Option<Self> {
++        if epoch == [0; 16] { return None; }
++        Some(Self { epoch, counter: std::num::NonZeroU64::new(counter)? })
++    }
++    pub fn counter(self) -> u64 { self.counter.get() }
++}
++
++/// Candidate for fresh complete packed identity acquisition. Secret fields
++/// are owned, zeroizing and never serialized. The default trait method below
++/// refuses to synthesize a trusted generation out of ordinary separate gets.
++pub struct FreshIdentitySnapshot {
++    profile_id: Uuid,
++    generation: VaultIdentityGeneration,
++    records: Vec<(SecretRecord, Zeroizing<Vec<u8>>)>,
++}
++#[cfg(feature = "route64-vault-candidate")]
++pub(crate) const REQUIRED_WARP_FIELDS: [SecretRecord; 7] = [
++    SecretRecord::MasquePrivateKey, SecretRecord::AccessToken, SecretRecord::DeviceId,
++    SecretRecord::EndpointPin, SecretRecord::AssignedIpv4, SecretRecord::AssignedIpv6,
++    SecretRecord::IdentityMetadata,
++];
++impl FreshIdentitySnapshot {
++    #[cfg(feature = "route64-vault-candidate")]
++    pub(crate) fn from_records(profile_id: Uuid, generation: VaultIdentityGeneration,
++        records: Vec<(SecretRecord, Zeroizing<Vec<u8>>)>) -> Result<Self, VaultError> {
++        let invalid = || VaultError::Unavailable("complete identity snapshot unavailable".into());
++        if profile_id.is_nil()
++            || REQUIRED_WARP_FIELDS.iter().any(|required| !records.iter().any(|(field, _)| field == required))
++            || records.iter().enumerate().any(|(i, (field, value))| value.is_empty() || value.len() > 2560
++                || matches!(*field, SecretRecord::ProxyPassword | SecretRecord::ChainEncryptionKey)
++                || records[..i].iter().any(|(previous, _)| previous == field)) {
++            return Err(invalid());
++        }
++        Ok(Self { profile_id, generation, records })
++    }
++    pub fn profile_id(&self) -> Uuid { self.profile_id }
++    pub fn generation(&self) -> VaultIdentityGeneration { self.generation }
++    pub fn take(&mut self, record: SecretRecord) -> Option<Zeroizing<Vec<u8>>> {
++        let position = self.records.iter().position(|(field, _)| *field == record)?;
++        Some(self.records.swap_remove(position).1)
++    }
++}
++
+ #[async_trait]
+ pub trait SecretVault: Send + Sync {
++    async fn fresh_identity_snapshot(&self, _profile_id: Uuid) -> Result<FreshIdentitySnapshot, VaultError> {
++        Err(VaultError::Unavailable("trusted complete identity generation unavailable".into()))
++    }
++
+     async fn put(
+         &self,
+         profile_id: Uuid,
+diff --git a/crates/usque-platform/src/macos_keychain.rs b/crates/usque-platform/src/macos_keychain.rs
+--- a/crates/usque-platform/src/macos_keychain.rs
++++ b/crates/usque-platform/src/macos_keychain.rs
+@@ -9,6 +9,8 @@
+ 
+ mod account;
+ mod sealed;
++#[cfg(feature = "route64-vault-candidate")]
++pub use sealed::route64_vault_candidate;
+ 
+ use async_trait::async_trait;
+ #[cfg(target_os = "macos")]
+@@ -25,6 +27,8 @@
+ use zeroize::Zeroizing;
+ 
+ use crate::{SecretRecord, SecretVault, VaultError};
++#[cfg(feature = "route64-vault-candidate")]
++use crate::{FreshIdentitySnapshot, VaultIdentityGeneration};
+ 
+ const MAX_SECRET_BYTES: usize = 5 * 512;
+ const KEYCHAIN_SERVICE: &str = "io.github.georgexie2333.usque.identity";
+@@ -89,6 +93,19 @@
+     fn get(&mut self, account: &str) -> Result<Option<Zeroizing<Vec<u8>>>, VaultError>;
+     fn delete(&mut self, account: &str) -> Result<(), VaultError>;
+ 
++    #[cfg(feature = "route64-vault-candidate")]
++    fn put_complete_identity(&mut self, account: &str, value: &[u8]) -> Result<(), VaultError> {
++        self.put(account, value)
++    }
++    #[cfg(feature = "route64-vault-candidate")]
++    fn fresh_packed_identity(&mut self, _: Uuid) -> Result<(VaultIdentityGeneration, Zeroizing<Vec<u8>>), VaultError> {
++        Err(VaultError::Unavailable("trusted packed identity generation unavailable".into()))
++    }
++    #[cfg(feature = "route64-vault-candidate")]
++    fn fresh_identity_snapshot(&mut self, _: Uuid) -> Result<FreshIdentitySnapshot, VaultError> {
++        Err(VaultError::Unavailable("trusted complete identity generation unavailable".into()))
++    }
++
+     /// Create a new item and fail if one already exists. Only the vault key
+     /// uses this; an upsert could silently replace the key of sealed data.
+     fn add(&mut self, _account: &str, _value: &[u8]) -> Result<(), VaultError> {
+@@ -220,6 +237,11 @@
+ 
+ #[async_trait]
+ impl SecretVault for MacOsKeychainVault {
++    #[cfg(feature = "route64-vault-candidate")]
++    async fn fresh_identity_snapshot(&self, profile_id: Uuid) -> Result<FreshIdentitySnapshot, VaultError> {
++        // No per-field or account cache, legacy adoption, or interactive prompt.
++        without_interaction(self.operation(move |state| state.store.fresh_identity_snapshot(profile_id))).await
++    }
+     async fn delete_identity(&self, id: Uuid) -> Result<(), VaultError> {
+         self.operation(move |state| {
+             for field in account::FIELDS {
+diff --git a/crates/usque-platform/src/macos_keychain/account.rs b/crates/usque-platform/src/macos_keychain/account.rs
+--- a/crates/usque-platform/src/macos_keychain/account.rs
++++ b/crates/usque-platform/src/macos_keychain/account.rs
+@@ -209,11 +209,15 @@
+         records: Vec<(SecretRecord, Bytes)>,
+     ) -> Result<(), VaultError> {
+         let mut identity = Identity::default();
++        #[cfg(feature = "route64-vault-candidate")]
++        let mut unique = true;
+         for (field, value) in records {
+             let slot = FIELDS
+                 .iter()
+                 .position(|f| *f == field)
+                 .ok_or_else(|| VaultError::Platform("unexpected identity field".into()))?;
++            #[cfg(feature = "route64-vault-candidate")]
++            { unique &= identity.0[slot].is_none(); }
+             identity.0[slot] = Some(value);
+         }
+         self.cached.remove(&id);
+@@ -222,9 +226,26 @@
+         let _lock = self.mutation_lock()?;
+         // One Keychain write atomically replaces the complete account. A denied
+         // update leaves the previous item intact.
++        #[cfg(feature = "route64-vault-candidate")]
++        if unique && crate::REQUIRED_WARP_FIELDS.iter().all(|field|
++            FIELDS.iter().position(|f| f == field).is_some_and(|slot| identity.0[slot].is_some()))
++        {
++            // Only an actual complete packed replacement can mint a ready
++            // candidate generation. Default native writer delegates to put.
++            return self.raw.put_complete_identity(&format!("{id}/identity-v1"), &identity.encode());
++        }
+         self.persist(&format!("{id}/identity-v1"), &identity)
+     }
+ 
++    #[cfg(feature = "route64-vault-candidate")]
++    fn fresh_identity_snapshot(&mut self, id: Uuid) -> Result<crate::FreshIdentitySnapshot, VaultError> {
++        let (generation, packed) = self.raw.fresh_packed_identity(id)?;
++        let decoded = Identity::decode(&packed)?;
++        let records = FIELDS.into_iter().zip(decoded.0).filter_map(|(field, value)|
++            value.map(|value| (field, value))).collect();
++        crate::FreshIdentitySnapshot::from_records(id, generation, records)
++    }
++
+     fn get(&mut self, account: &str) -> Result<Option<Bytes>, VaultError> {
+         let Some((id, index)) = Self::field(account) else {
+             return self.raw.get(account);
+diff --git a/crates/usque-platform/src/macos_keychain/sealed.rs b/crates/usque-platform/src/macos_keychain/sealed.rs
+--- a/crates/usque-platform/src/macos_keychain/sealed.rs
++++ b/crates/usque-platform/src/macos_keychain/sealed.rs
+@@ -300,7 +300,7 @@
+     keychain: Box<dyn KeychainStore>,
+     directory: Option<PathBuf>,
+     key: Option<Key>,
+-    #[cfg(test)]
++    #[cfg(any(test, feature = "route64-vault-candidate"))]
+     generation_candidate: bool,
+ }
+ 
+@@ -310,7 +310,7 @@
+             keychain,
+             directory,
+             key: None,
+-            #[cfg(test)]
++            #[cfg(any(test, feature = "route64-vault-candidate"))]
+             generation_candidate: false,
+         }
+     }
+@@ -428,7 +428,7 @@
+ impl KeychainStore for SealedKeychain {
+     fn get(&mut self, account: &str) -> Result<Option<Bytes>, VaultError> {
+         check_account(account)?;
+-        #[cfg(test)]
++        #[cfg(any(test, feature = "route64-vault-candidate"))]
+         if self.generation_candidate && generation_candidate::reserved(account) { return Err(invalid()); }
+         match self.read()?.lookup(account) {
+             Lookup::Value(value) => return Ok(Some(value)),
+@@ -443,10 +443,14 @@
+         if value.len() > MAX_VALUE_BYTES {
+             return Err(invalid());
+         }
++        #[cfg(feature = "route64-vault-candidate")]
++        let use_generation = self.generation_candidate;
+         let stored = self.update(true, |contents| match contents.lookup(account) {
+             Lookup::Value(current) => Ok((Some(current), false)),
+             Lookup::Retired => Ok((None, false)),
+             Lookup::Unknown => {
++                #[cfg(feature = "route64-vault-candidate")]
++                if use_generation { generation_candidate::on_partial_write(contents, account)?; }
+                 contents.records.insert(account.to_owned(), value.clone());
+                 Ok((Some(value), true))
+             }
+@@ -457,16 +461,21 @@
+ 
+     fn put(&mut self, account: &str, value: &[u8]) -> Result<(), VaultError> {
+         check_account(account)?;
+-        #[cfg(test)]
++        #[cfg(any(test, feature = "route64-vault-candidate"))]
+         if self.generation_candidate && generation_candidate::reserved(account) { return Err(invalid()); }
+         if value.len() > MAX_VALUE_BYTES {
+             return Err(VaultError::InvalidSecretSize);
+         }
+-        #[cfg(test)]
++        #[cfg(any(test, feature = "route64-vault-candidate"))]
+         let use_generation = self.generation_candidate;
+         let first = self.update(true, |contents| {
+-            #[cfg(test)]
+-            if use_generation { generation_candidate::on_write(contents, account)?; }
++            #[cfg(any(test, feature = "route64-vault-candidate"))]
++            if use_generation {
++                #[cfg(feature = "route64-vault-candidate")]
++                generation_candidate::on_partial_write(contents, account)?;
++                #[cfg(not(feature = "route64-vault-candidate"))]
++                generation_candidate::on_write(contents, account)?;
++            }
+             let first = !contents.records.contains_key(account);
+             contents.retired.remove(account);
+             contents
+@@ -481,20 +490,56 @@
+         Ok(())
+     }
+ 
++    #[cfg(feature = "route64-vault-candidate")]
++    fn put_complete_identity(&mut self, account: &str, value: &[u8]) -> Result<(), VaultError> {
++        if !self.generation_candidate { return self.put(account, value); }
++        check_account(account)?;
++        if !generation_candidate::is_packed_identity(account) || value.is_empty() || value.len() > MAX_VALUE_BYTES {
++            return Err(invalid());
++        }
++        let first = self.update(true, |contents| {
++            // The generation and complete packed identity are in the very
++            // same authenticated atomic update, never a second persisted write.
++            generation_candidate::on_write(contents, account)?;
++            let first = !contents.records.contains_key(account);
++            contents.retired.remove(account);
++            contents.records.insert(account.to_owned(), Zeroizing::new(value.to_vec()));
++            Ok((first, true))
++        })?;
++        if first { self.retire_quietly(account); }
++        Ok(())
++    }
++
++    #[cfg(feature = "route64-vault-candidate")]
++    fn fresh_packed_identity(&mut self, id: uuid::Uuid) -> Result<(crate::VaultIdentityGeneration, Bytes), VaultError> {
++        if !self.generation_candidate || id.is_nil() {
++            return Err(VaultError::Unavailable("trusted identity generation disabled".into()));
++        }
++        let directory = self.directory()?;
++        let key = self.key(false)?;
++        let _guard = lock(&directory)?;
++        let sealed = read_sealed(&directory)?.ok_or_else(invalid)?;
++        let contents = open(&key, &sealed)?;
++        let generation = generation_candidate::ready_generation(&contents, id)?;
++        let name = format!("{id}/identity-v1");
++        let Lookup::Value(packed) = contents.lookup(&name) else { return Err(invalid()); };
++        Ok((generation, packed))
++    }
++
+     fn delete(&mut self, account: &str) -> Result<(), VaultError> {
+         check_account(account)?;
+-        #[cfg(test)]
++        #[cfg(any(test, feature = "route64-vault-candidate"))]
+         if self.generation_candidate && generation_candidate::reserved(account) { return Err(invalid()); }
+         // Explicit deletion honors the caller's interaction policy for the
+         // old item. If it stays, a tombstone keeps it from coming back.
+         let legacy = self.keychain.delete(account);
+         let retire = legacy.is_err();
+-        #[cfg(test)]
++        #[cfg(any(test, feature = "route64-vault-candidate"))]
+         let use_generation = self.generation_candidate;
+         if retire || read_sealed(&self.directory()?)?.is_some() {
+             self.update(retire, |contents| {
+                 let mut changed = contents.records.remove(account).is_some();
+-                #[cfg(test)]
++                #[cfg(any(test, feature = "route64-vault-candidate"))]
+                 if use_generation {
+                     changed |= generation_candidate::on_delete(contents, account, changed)?;
+                 }
+@@ -510,9 +555,12 @@
+     }
+ }
+ 
+-#[cfg(test)]
++#[cfg(any(test, feature = "route64-vault-candidate"))]
+ mod generation_candidate;
+ 
++#[cfg(feature = "route64-vault-candidate")]
++pub mod route64_vault_candidate;
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/crates/usque-engine/Cargo.toml b/crates/usque-engine/Cargo.toml
+--- a/crates/usque-engine/Cargo.toml
++++ b/crates/usque-engine/Cargo.toml
+@@ -11,6 +11,7 @@
+ macos-test-tun = []
+ default = ["wireguard"]
+ wireguard = ["usque-transport/wireguard"]
++route64-vault-candidate = ["usque-platform/route64-vault-candidate"]
+ 
+ [[bin]]
+ name = "usque-engine"
+diff --git a/crates/usque-engine/src/lib.rs b/crates/usque-engine/src/lib.rs
+--- a/crates/usque-engine/src/lib.rs
++++ b/crates/usque-engine/src/lib.rs
+@@ -59,7 +59,9 @@
+ #[cfg(not(any(target_os = "macos", test)))]
+ type DataPlaneSlot = Mutex<Option<ActiveDataPlane>>;
+ #[cfg(any(target_os = "macos", target_os = "linux"))]
+ mod desktop_chain;
++#[cfg(all(target_os = "linux", feature = "route64-vault-candidate"))]
++mod route64_vault_candidate;
+ pub mod diagnostics;
+ mod endpoint_subscriptions;
+ #[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
+diff --git a/crates/usque-platform/src/macos_keychain/sealed/generation_candidate.rs b/crates/usque-platform/src/macos_keychain/sealed/generation_candidate.rs
+--- a/crates/usque-platform/src/macos_keychain/sealed/generation_candidate.rs
++++ b/crates/usque-platform/src/macos_keychain/sealed/generation_candidate.rs
+@@ -30,6 +30,8 @@
+ pub(super) fn reserved(account: &str) -> bool {
+     account.ends_with(SUFFIX)
+ }
++#[cfg(feature = "route64-vault-candidate")]
++pub(super) fn is_packed_identity(account: &str) -> bool { generation_name(account).is_some() }
+ 
+ impl Generation {
+     fn decode(bytes: &[u8]) -> Result<Self, VaultError> {
+@@ -76,6 +78,25 @@
+     contents.records.insert(name, updated.encode());
+     Ok(())
+ }
++#[cfg(feature = "route64-vault-candidate")]
++pub(super) fn on_partial_write(contents: &mut Contents, account: &str) -> Result<(), VaultError> {
++    let Some(name) = generation_name(account) else { return Ok(()); };
++    // Partial writer (including legacy adoption) cannot mint a ready stamp.
++    // Existing stamp becomes inactive even for identical bytes; a later
++    // complete replacement advances it, never reuses the old generation.
++    if let Some(old) = generation(contents, &name)? {
++        contents.records.insert(name, next(Some(old), false)?.encode());
++    }
++    Ok(())
++}
++#[cfg(feature = "route64-vault-candidate")]
++pub(super) fn ready_generation(contents: &Contents, id: Uuid) -> Result<crate::VaultIdentityGeneration, VaultError> {
++    let account = format!("{id}/identity-v1");
++    if !matches!(contents.lookup(&account), Lookup::Value(_)) { return Err(invalid()); }
++    let g = generation(contents, &generation_name(&account).ok_or_else(invalid)?)?
++        .filter(|g| g.active).ok_or_else(invalid)?;
++    crate::VaultIdentityGeneration::new(g.epoch, g.count).ok_or_else(invalid)
++}
+ pub(super) fn on_delete(contents: &mut Contents, account: &str, was_present: bool) -> Result<bool, VaultError> {
+     let Some(name) = generation_name(account) else { return Ok(false); };
+     let current = generation(contents, &name)?;
+@@ -103,6 +124,7 @@
+     Ok(snapshot(backend, pin.id)? == pin)
+ }
+ 
++#[cfg(all(test, not(feature = "route64-vault-candidate")))]
+ mod tests {
+     use super::*;
+     use super::super::super::{account::AccountKeychain, SecretRecord};
+diff --git a/crates/usque-platform/src/macos_keychain/sealed/route64_vault_candidate.rs b/crates/usque-platform/src/macos_keychain/sealed/route64_vault_candidate.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/usque-platform/src/macos_keychain/sealed/route64_vault_candidate.rs
+@@ -0,0 +1,63 @@
++//! Explicit Linux-hosted synthetic key holder for the non-authorizing adapter.
++//! No native login Keychain is accessed. Default MacOsKeychainVault is not
++//! changed and never opts into this experimental generation policy.
++use super::*;
++use super::super::{account::AccountKeychain, MacOsKeychainVault};
++use std::os::unix::fs::MetadataExt;
++
++fn require_fixture(dir: &Path) -> Result<(), VaultError> {
++    for (name, value) in [("USQUE_ROUTE64_VAULT_SCOPE_FIXTURE", "1"),
++        ("GITHUB_ACTIONS", "true"), ("RUNNER_ENVIRONMENT", "github-hosted")] {
++        if std::env::var(name).as_deref() != Ok(value) { return Err(invalid()); }
++    }
++    // Only the dedicated ordinary-user Linux test path; never the real home.
++    let uid = unsafe { libc::geteuid() };
++    let meta = fs::symlink_metadata(dir).map_err(storage)?;
++    if std::env::consts::OS != "linux" || uid == 0 || !dir.is_absolute()
++        || !dir.file_name().and_then(|v| v.to_str()).is_some_and(|v| v.starts_with("route64-vault-scope-"))
++        || !meta.is_dir() || meta.file_type().is_symlink() || meta.uid() != uid
++        || meta.mode() & 0o777 != 0o700 {
++        return Err(invalid());
++    }
++    Ok(())
++}
++struct TemporaryKeyHolder(PathBuf);
++impl KeychainStore for TemporaryKeyHolder {
++    fn get(&mut self, name: &str) -> Result<Option<Bytes>, VaultError> {
++        if name != KEY_ACCOUNT { return Ok(None); }
++        let file = match OpenOptions::new().read(true).custom_flags(OPEN_FLAGS).open(&self.0) {
++            Ok(file) => file,
++            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
++            Err(e) => return Err(storage(e)),
++        };
++        let meta = file.metadata().map_err(storage)?;
++        if !meta.is_file() || meta.len() != 32 || meta.mode() & 0o777 != 0o600
++            || meta.uid() != unsafe { libc::geteuid() } {
++            return Err(invalid());
++        }
++        let mut bytes = Zeroizing::new(Vec::with_capacity(32));
++        file.take(33).read_to_end(&mut bytes).map_err(storage)?;
++        if bytes.len() != 32 { return Err(invalid()); }
++        Ok(Some(bytes))
++    }
++    fn add(&mut self, name: &str, value: &[u8]) -> Result<(), VaultError> {
++        if name != KEY_ACCOUNT || value.len() != 32 { return Err(invalid()); }
++        let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600)
++            .custom_flags(OPEN_FLAGS).open(&self.0).map_err(storage)?;
++        file.write_all(value).map_err(storage)?;
++        file.sync_all().map_err(storage)
++    }
++    fn put(&mut self, _: &str, _: &[u8]) -> Result<(), VaultError> { Err(invalid()) }
++    fn delete(&mut self, name: &str) -> Result<(), VaultError> {
++        if name == KEY_ACCOUNT { return Err(invalid()); }
++        Ok(())
++    }
++}
++pub fn open_isolated(dir: &Path, generation_candidate: bool) -> Result<MacOsKeychainVault, VaultError> {
++    require_fixture(dir)?;
++    let mut raw = SealedKeychain::new(Box::new(TemporaryKeyHolder(dir.join("fixture-key"))),
++        Some(dir.to_owned()));
++    raw.generation_candidate = generation_candidate;
++    Ok(MacOsKeychainVault::with_store(Box::new(AccountKeychain::new(
++        Box::new(raw), Some(dir.to_owned())))))
++}
+diff --git a/crates/usque-engine/src/route64_vault_candidate.rs b/crates/usque-engine/src/route64_vault_candidate.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/usque-engine/src/route64_vault_candidate.rs
+@@ -0,0 +1,310 @@
++//! Deliberately disconnected, non-authorizing Route64 startup candidate.
++//! Does not call the Agent, open sockets, mutate config or enable production.
++//! Fresh compound snapshots reduce stale reads but do not hold a transaction
++//! across two stores and a native grant; production TOCTOU remains separate.
++#![allow(dead_code, reason = "candidate has no production entry point")]
++use tokio_util::sync::CancellationToken;
++use usque_core::{EndpointPin, IdentityMetadata, IdentityProvider, MasqueKeyPair, WarpIdentity};
++use usque_core::chain_exit::{WireGuardIpv6Front, store::{
++    ChainProfileStore, StoredRoute64FrontPin, StoredRoute64FrontSnapshot,
++}};
++use usque_platform::{FreshIdentitySnapshot, SecretRecord, SecretVault, VaultIdentityGeneration};
++use uuid::Uuid;
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum ScopeError { Unavailable, Invalid, Stale, Cancelled }
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++struct Operation {
++    session: Uuid,
++    configuration: u64,
++    network: u64,
++}
++#[derive(Debug, Clone, PartialEq, Eq)]
++struct ScopePin {
++    account: Uuid,
++    provider: IdentityProvider,
++    generation: VaultIdentityGeneration,
++    front: StoredRoute64FrontPin,
++    operation: Operation,
++}
++// Neither secret-owning type implements Clone, Debug or serialization.
++struct PreparedScope {
++    pin: ScopePin,
++    identity: WarpIdentity,
++    front: StoredRoute64FrontSnapshot,
++}
++struct CurrentScope {
++    pin: ScopePin,
++    identity: WarpIdentity,
++    front: WireGuardIpv6Front,
++}
++fn context(pinned: &ScopePin, selected: &ScopePin, cancel: &CancellationToken,
++    is_current: &impl Fn(Operation) -> bool) -> Result<(), ScopeError> {
++    if cancel.is_cancelled() { return Err(ScopeError::Cancelled); }
++    if pinned != selected || pinned.account.is_nil() || pinned.operation.session.is_nil()
++        || pinned.operation.configuration == 0 || pinned.operation.network == 0
++        || !is_current(pinned.operation) {
++        return Err(ScopeError::Stale);
++    }
++    Ok(())
++}
++fn stored_identity(mut record: FreshIdentitySnapshot, pin: &ScopePin) -> Result<WarpIdentity, ScopeError> {
++    if record.profile_id() != pin.account || record.generation() != pin.generation {
++        return Err(ScopeError::Stale);
++    }
++    let mut get = |field| record.take(field).ok_or(ScopeError::Invalid);
++    let key = get(SecretRecord::MasquePrivateKey)?;
++    let endpoint = get(SecretRecord::EndpointPin)?;
++    let ipv4 = get(SecretRecord::AssignedIpv4)?;
++    let ipv6 = get(SecretRecord::AssignedIpv6)?;
++    let token = get(SecretRecord::AccessToken)?;
++    let device = get(SecretRecord::DeviceId)?;
++    let metadata = get(SecretRecord::IdentityMetadata)?;
++    let license = record.take(SecretRecord::License);
++    // Same public WarpIdentity field validation as the ordinary WARP loader,
++    // but the entire record came from one freshly authenticated packed read.
++    let metadata = IdentityMetadata::from_json(&metadata).map_err(|_| ScopeError::Invalid)?;
++    if metadata.provider != pin.provider { return Err(ScopeError::Invalid); }
++    let key = MasqueKeyPair::from_sec1_der(&key).map_err(|_| ScopeError::Invalid)?;
++    let endpoint = EndpointPin::from_spki_der(&endpoint).map_err(|_| ScopeError::Invalid)?;
++    let ipv4 = std::str::from_utf8(&ipv4).map_err(|_| ScopeError::Invalid)?.parse().map_err(|_| ScopeError::Invalid)?;
++    let ipv6 = std::str::from_utf8(&ipv6).map_err(|_| ScopeError::Invalid)?.parse().map_err(|_| ScopeError::Invalid)?;
++    let token = String::from_utf8(token.to_vec()).map_err(|_| ScopeError::Invalid)?;
++    let device = String::from_utf8(device.to_vec()).map_err(|_| ScopeError::Invalid)?;
++    let license = license.map(|value| String::from_utf8(value.to_vec())
++        .map_err(|_| ScopeError::Invalid)).transpose()?;
++    WarpIdentity::from_secure_records(key, endpoint, device, token, license,
++        metadata.provider, metadata.entitlement, ipv4, ipv6).map_err(|_| ScopeError::Invalid)
++}
++async fn prepare_scope(vault: &dyn SecretVault, store: &ChainProfileStore<'_>,
++    pinned: &ScopePin, selected: &ScopePin, cancel: &CancellationToken,
++    is_current: &impl Fn(Operation) -> bool) -> Result<PreparedScope, ScopeError> {
++    context(pinned, selected, cancel, is_current)?;
++    let record = tokio::select! {
++        biased;
++        _ = cancel.cancelled() => return Err(ScopeError::Cancelled),
++        record = vault.fresh_identity_snapshot(pinned.account) => record.map_err(|_| ScopeError::Unavailable)?,
++    };
++    context(pinned, selected, cancel, is_current)?;
++    let identity = stored_identity(record, pinned)?;
++    let front = store.route64_front_snapshot(&pinned.front, &selected.front, pinned.operation.configuration,
++        |generation| generation == pinned.operation.configuration && is_current(pinned.operation) && !cancel.is_cancelled())
++        .map_err(|_| ScopeError::Stale)?;
++    context(pinned, selected, cancel, is_current)?;
++    Ok(PreparedScope { pin: pinned.clone(), identity, front })
++}
++impl PreparedScope {
++    async fn consume_current(self, vault: &dyn SecretVault, store: &ChainProfileStore<'_>,
++        selected: &ScopePin, cancel: &CancellationToken,
++        is_current: &impl Fn(Operation) -> bool) -> Result<CurrentScope, ScopeError> {
++        // Do not consume previously read credentials after an edit or replay.
++        // Recheck the complete generation, front pins and operation context.
++        let refreshed = prepare_scope(vault, store, &self.pin, selected, cancel, is_current).await?;
++        let PreparedScope { pin, identity, front } = refreshed;
++        let front = front.consume_current(store, &selected.front, pin.operation.configuration,
++            |generation| generation == pin.operation.configuration && is_current(pin.operation) && !cancel.is_cancelled())
++            .map_err(|_| ScopeError::Stale)?;
++        context(&pin, selected, cancel, is_current)?;
++        Ok(CurrentScope { pin, identity, front })
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::{fs, net::{SocketAddr, SocketAddrV6}, path::Path, sync::Arc};
++    use usque_core::chain_exit::{ChainProfileSummary, ChainSource, ImportSecrets};
++    use usque_platform::macos_keychain::{self, route64_vault_candidate as fixture};
++    use zeroize::Zeroizing;
++
++    fn root_dir() -> tempfile::TempDir {
++        tempfile::Builder::new().prefix("route64-vault-scope-").tempdir().unwrap()
++    }
++    fn outer() -> SocketAddr { "[2001:db8:3::9]:51820".parse().unwrap() }
++    fn inner() -> SocketAddrV6 { "[2001:db8:2::3]:443".parse().unwrap() }
++    fn configuration(endpoint: SocketAddr) -> String {
++        format!("[Interface]\nPrivateKey = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\nAddress = 2001:db8:1::2/128\n[Peer]\nPublicKey = AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=\nEndpoint = {endpoint}\nAllowedIPs = 2001:db8:2::/64\n")
++    }
++    fn front_pin(s: &ChainProfileSummary, endpoint: SocketAddr) -> StoredRoute64FrontPin {
++        StoredRoute64FrontPin::from_summary(s, endpoint, inner()).unwrap()
++    }
++    fn records(identity: &WarpIdentity) -> Vec<(SecretRecord, Zeroizing<Vec<u8>>)> {
++        let mut records = vec![
++            (SecretRecord::MasquePrivateKey, identity.key_pair.private_sec1_der().unwrap()),
++            (SecretRecord::AccessToken, Zeroizing::new(identity.access_token().as_bytes().to_vec())),
++            (SecretRecord::DeviceId, Zeroizing::new(identity.device_id().as_bytes().to_vec())),
++            (SecretRecord::EndpointPin, Zeroizing::new(identity.endpoint_pin.spki_der().to_vec())),
++            (SecretRecord::AssignedIpv4, Zeroizing::new(identity.assigned_ipv4.to_string().into_bytes())),
++            (SecretRecord::AssignedIpv6, Zeroizing::new(identity.assigned_ipv6.to_string().into_bytes())),
++            (SecretRecord::IdentityMetadata, identity.to_metadata_json().unwrap()),
++        ];
++        if let Some(value) = identity.license() {
++            records.push((SecretRecord::License, Zeroizing::new(value.as_bytes().to_vec())));
++        }
++        records
++    }
++    async fn complete(vault: &dyn SecretVault, id: Uuid, identity: &WarpIdentity) -> VaultIdentityGeneration {
++        vault.replace_identity(id, records(identity)).await.unwrap();
++        macos_keychain::without_interaction(vault.fresh_identity_snapshot(id)).await.unwrap().generation()
++    }
++    fn current(op: Operation) -> bool { op.configuration == 7 && op.network == 3 && !op.session.is_nil() }
++    async fn verify(vault: &dyn SecretVault, store: &ChainProfileStore<'_>, pin: &ScopePin) {
++        let cancel = CancellationToken::new();
++        let next = prepare_scope(vault, store, pin, pin, &cancel, &current).await.unwrap()
++            .consume_current(vault, store, pin, &cancel, &current).await.unwrap();
++        assert_eq!(next.pin, *pin);
++        assert_eq!(next.identity.provider(), &pin.provider);
++        assert_eq!(next.front.endpoints(), pin.front.endpoints());
++    }
++    fn verify_removed(path: &Path) { assert!(!path.exists()); }
++
++    #[tokio::test]
++    async fn route64_compound_non_authorizing_vault_scope_actual() {
++        let temporary = root_dir();
++        let dir = temporary.path();
++        let id = Uuid::new_v4();
++        let team = IdentityProvider::zero_trust("fixture-team").unwrap();
++        let other_team = IdentityProvider::zero_trust("fixture-other-team").unwrap();
++        let identity = crate::tests::test_identity(team.clone(), None);
++        let other_identity = crate::tests::test_identity(other_team.clone(), None);
++
++        // Ordinary/default API remains readable but cannot synthesize a
++        // generation from cached or individual separate records.
++        let ordinary = crate::tests::MemoryVault::default();
++        ordinary.put(id, SecretRecord::AccessToken, b"ordinary synthetic read").await.unwrap();
++        assert_eq!(ordinary.get(id, SecretRecord::AccessToken).await.unwrap().unwrap().as_slice(), b"ordinary synthetic read");
++        assert!(ordinary.fresh_identity_snapshot(id).await.is_err());
++        let legacy_dir = root_dir();
++        let legacy = fixture::open_isolated(legacy_dir.path(), false).unwrap();
++        legacy.replace_identity(id, records(&identity)).await.unwrap();
++        let sealed_path = legacy_dir.path().join("secure-vault-v1.sealed");
++        let before = fs::read(&sealed_path).unwrap();
++        drop(legacy);
++        let legacy_reopened = fixture::open_isolated(legacy_dir.path(), true).unwrap();
++        assert!(legacy_reopened.get(id, SecretRecord::MasquePrivateKey).await.unwrap().is_some());
++        assert!(legacy_reopened.fresh_identity_snapshot(id).await.is_err());
++        assert_eq!(fs::read(&sealed_path).unwrap(), before);
++        // Partial legacy edits are still read-compatible, but do not fabricate
++        // a complete ready generation.
++        legacy_reopened.put(id, SecretRecord::AccessToken, b"legacy partial").await.unwrap();
++        assert!(legacy_reopened.fresh_identity_snapshot(id).await.is_err());
++        println!("ordinary default and legacy packed reads preserved; no fabricated complete generation");
++
++        let vault = Arc::new(fixture::open_isolated(dir, true).unwrap());
++        let first = complete(vault.as_ref(), id, &identity).await;
++        assert_eq!(first.counter(), 1);
++        // Real DesktopProfileCipher, independent chain encryption key in the
++        // same actual synthetic sealed vault; this is not an identity edit.
++        let cipher = crate::desktop_chain::DesktopProfileCipher::new(vault.clone());
++        let store = ChainProfileStore::new(dir, &cipher);
++        let imported = store.import(ChainSource::WireguardCustom, "Synthetic compound front",
++            ImportSecrets::new(configuration(outer()))).unwrap();
++        let operation = Operation { session: Uuid::new_v4(), configuration: 7, network: 3 };
++        let initial = ScopePin { account: id, provider: team.clone(), generation: first,
++            front: front_pin(&imported, outer()), operation };
++        assert_eq!(vault.fresh_identity_snapshot(id).await.unwrap().generation(), first);
++        verify(vault.as_ref(), &store, &initial).await;
++        let cancel = CancellationToken::new();
++        let held = prepare_scope(vault.as_ref(), &store, &initial, &initial, &cancel, &current).await.unwrap();
++
++        // Simulate the actual existing per-field refresher semantics without
++        // network: a partial packed write must invalidate generation even if
++        // the bytes are unchanged. Ordinary WARP get/put behavior is preserved.
++        vault.put(id, SecretRecord::EndpointPin, identity.endpoint_pin.spki_der()).await.unwrap();
++        assert!(vault.fresh_identity_snapshot(id).await.is_err());
++        vault.put(id, SecretRecord::AssignedIpv4, identity.assigned_ipv4.to_string().as_bytes()).await.unwrap();
++        assert!(vault.fresh_identity_snapshot(id).await.is_err());
++        assert_eq!(vault.get(id, SecretRecord::EndpointPin).await.unwrap().unwrap().as_slice(), identity.endpoint_pin.spki_der());
++        assert!(matches!(held.consume_current(vault.as_ref(), &store, &initial, &cancel, &current).await,
++            Err(ScopeError::Unavailable)));
++        // Even an explicit replacement missing one required field is not a
++        // valid complete generation; ordinary stored records still readable.
++        let mut partial = records(&identity);
++        partial.retain(|(field, _)| *field != SecretRecord::IdentityMetadata);
++        vault.replace_identity(id, partial).await.unwrap();
++        assert!(vault.fresh_identity_snapshot(id).await.is_err());
++        assert!(vault.get(id, SecretRecord::MasquePrivateKey).await.unwrap().is_some());
++        let mut duplicate = records(&identity);
++        duplicate.push((SecretRecord::AccessToken, Zeroizing::new(identity.access_token().as_bytes().to_vec())));
++        vault.replace_identity(id, duplicate).await.unwrap();
++        assert!(vault.fresh_identity_snapshot(id).await.is_err());
++        let restored = complete(vault.as_ref(), id, &identity).await;
++        assert!(restored.counter() > first.counter());
++        let mut ready = ScopePin { generation: restored, ..initial.clone() };
++        assert!(matches!(prepare_scope(vault.as_ref(), &store, &initial, &initial, &cancel, &current).await,
++            Err(ScopeError::Stale)));
++        verify(vault.as_ref(), &store, &ready).await;
++        println!("actual partial packed writes and incomplete or duplicate replace invalidated generation until explicit complete replacement");
++
++        // Full replacement A-B-A: same original secret material, different
++        // generation. No stale compound snapshot can consume it.
++        let held_ready = prepare_scope(vault.as_ref(), &store, &ready, &ready, &cancel, &current).await.unwrap();
++        let wrong = complete(vault.as_ref(), id, &other_identity).await;
++        let wrong_pin = ScopePin { generation: wrong, ..ready.clone() };
++        assert!(matches!(prepare_scope(vault.as_ref(), &store, &wrong_pin, &wrong_pin, &cancel, &current).await,
++            Err(ScopeError::Invalid)));
++        let again = complete(vault.as_ref(), id, &identity).await;
++        assert!(matches!(held_ready.consume_current(vault.as_ref(), &store, &ready, &cancel, &current).await,
++            Err(ScopeError::Stale)));
++        ready.generation = again;
++        let wrong_account = ScopePin { account: Uuid::new_v4(), ..ready.clone() };
++        assert!(prepare_scope(vault.as_ref(), &store, &wrong_account, &wrong_account, &cancel, &current).await.is_err());
++        let mut corrupt_metadata = records(&identity);
++        corrupt_metadata.iter_mut().find(|(field, _)| *field == SecretRecord::IdentityMetadata).unwrap().1 =
++            Zeroizing::new(b"not valid identity metadata".to_vec());
++        vault.replace_identity(id, corrupt_metadata).await.unwrap();
++        let malformed = vault.fresh_identity_snapshot(id).await.unwrap().generation();
++        let malformed_pin = ScopePin { generation: malformed, ..ready.clone() };
++        assert!(matches!(prepare_scope(vault.as_ref(), &store, &malformed_pin, &malformed_pin, &cancel, &current).await,
++            Err(ScopeError::Invalid)));
++        ready.generation = complete(vault.as_ref(), id, &identity).await;
++        verify(vault.as_ref(), &store, &ready).await;
++        println!("fresh compound identity rejected old ABA generation wrong provider account and malformed metadata");
++
++        // Real front edits live in the encrypted ChainProfileStore; the
++        // current selected ID and edit revision cannot be substituted.
++        let held_front = prepare_scope(vault.as_ref(), &store, &ready, &ready, &cancel, &current).await.unwrap();
++        let edited = store.rename(imported.id, imported.edit_revision, "Compound renamed").unwrap();
++        assert_eq!(edited.revision, imported.revision);
++        assert_ne!(edited.edit_revision, imported.edit_revision);
++        assert!(matches!(held_front.consume_current(vault.as_ref(), &store, &ready, &cancel, &current).await,
++            Err(ScopeError::Stale)));
++        ready.front = front_pin(&edited, outer());
++        verify(vault.as_ref(), &store, &ready).await;
++        let before_reimport = prepare_scope(vault.as_ref(), &store, &ready, &ready, &cancel, &current).await.unwrap();
++        let other_outer: SocketAddr = "[2001:db8:4::9]:51821".parse().unwrap();
++        let imported_new = store.import(ChainSource::WireguardCustom, "Compound new front",
++            ImportSecrets::new(configuration(other_outer))).unwrap();
++        let new_pin = ScopePin { front: front_pin(&imported_new, other_outer), ..ready.clone() };
++        assert!(matches!(before_reimport.consume_current(vault.as_ref(), &store, &new_pin, &cancel, &current).await,
++            Err(ScopeError::Stale)));
++        verify(vault.as_ref(), &store, &new_pin).await;
++        let wrong_operation = ScopePin { operation: Operation { network: 4, ..operation }, ..new_pin.clone() };
++        assert!(matches!(prepare_scope(vault.as_ref(), &store, &wrong_operation, &wrong_operation, &cancel, &current).await,
++            Err(ScopeError::Stale)));
++        let stopped = CancellationToken::new();
++        stopped.cancel();
++        assert!(matches!(prepare_scope(&ordinary, &store, &new_pin, &new_pin, &stopped, &current).await,
++            Err(ScopeError::Cancelled)));
++        let held_cancel = prepare_scope(vault.as_ref(), &store, &new_pin, &new_pin, &cancel, &current).await.unwrap();
++        assert!(matches!(held_cancel.consume_current(vault.as_ref(), &store, &new_pin, &stopped, &current).await,
++            Err(ScopeError::Cancelled)));
++        let held_deleted = prepare_scope(vault.as_ref(), &store, &new_pin, &new_pin, &cancel, &current).await.unwrap();
++        store.remove(imported_new.id, imported_new.edit_revision, &[]).unwrap();
++        assert!(matches!(held_deleted.consume_current(vault.as_ref(), &store, &new_pin, &cancel, &current).await,
++            Err(ScopeError::Stale)));
++        println!("actual compound front edit reimport deletion stale operation and cancellation rejected without I/O grant");
++
++        drop(store);
++        drop(cipher);
++        drop(vault);
++        drop(legacy_reopened);
++        let path = dir.to_owned();
++        let legacy_path = legacy_dir.path().to_owned();
++        temporary.close().unwrap();
++        legacy_dir.close().unwrap();
++        verify_removed(&path);
++        verify_removed(&legacy_path);
++        println!("isolated synthetic identity and front vaults removed; non-authorizing scope only");
++    }
++}
