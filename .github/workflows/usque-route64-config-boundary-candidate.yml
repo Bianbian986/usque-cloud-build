@@ -1,0 +1,102 @@
+name: Native edition - non-authorizing Route64 durable configuration boundary candidate
+on:
+  push:
+    branches: [dev/usque-native-edition]
+    paths:
+      - '.github/workflows/usque-route64-config-boundary-candidate.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-route64-config-boundary-candidate
+  cancel-in-progress: false
+jobs:
+  hosted-linux-config-boundary:
+    if: github.ref == 'refs/heads/dev/usque-native-edition'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      USQUE_ROUTE64_VAULT_SCOPE_FIXTURE: '1'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GeorgeXie2333/usque-app
+          ref: f0358c5638929e7ad76565fcbdf3a38270498bda
+          path: upstream
+          persist-credentials: false
+      - name: Pinned Rust
+        run: rustup toolchain install 1.97.1 --profile minimal
+      - name: Apply exact isolated scope patches
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_ACTIONS" = true
+          test "$(uname -s)" = Linux
+          test "$(id -u)" != 0
+          test "$(git -C upstream rev-parse HEAD)" = f0358c5638929e7ad76565fcbdf3a38270498bda
+          test -z "$(git -C upstream status --porcelain)"
+          preflight="$PWD/patches/route64-front-preflight.patch"
+          front="$PWD/patches/route64-persistent-front-revision-candidate.patch"
+          generation="$PWD/patches/macos-route64-identity-generation-candidate.patch"
+          scope="$PWD/patches/route64-complete-vault-scope-candidate.patch"
+          private_fixture="$PWD/patches/route64-scope-private-tempdir-test-fix.patch"
+          boundary="$PWD/patches/route64-config-boundary-candidate.patch"
+          test "$(git hash-object "$preflight")" = adc97fcc678568b4587a4202bbbcf29599b0e5f0
+          test "$(git hash-object "$front")" = 15ce9148d7e9c78c1070ee2c19bcb79569bc5648
+          test "$(git hash-object "$generation")" = 1560a73d894f2e78663759dff49b0499559d3815
+          test "$(git hash-object "$scope")" = 59ee8a030de552a14b6cd54a15639886cfc26e07
+          test "$(git hash-object "$private_fixture")" = 89982a3860b2b78831d21fad792af7fe5d879e2a
+          test "$(git hash-object "$boundary")" = 7f042f01af81d9fd026058254840fabd4691bf0e
+          test "$(git hash-object tools/run_route64_scope_diagnostic.py)" = f6c27098f2716185811caa537f66978f7626b19d
+          python3 -m py_compile tools/run_route64_scope_diagnostic.py
+          cd upstream
+          for patch in "$preflight" "$front" "$generation" "$scope" "$private_fixture" "$boundary"; do
+            git apply --check "$patch"
+            git apply "$patch"
+          done
+          git add -N .
+          git diff --check
+      - name: Ordinary Engine compilation without candidate
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        working-directory: upstream
+        run: python3 ../tools/run_route64_scope_diagnostic.py ordinary
+      - name: Explicit candidate feature compilation
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        working-directory: upstream
+        run: python3 ../tools/run_route64_scope_diagnostic.py candidate
+      - name: Actual durable configuration boundary and independent writer test
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_ACTIONS" = true
+          test "$USQUE_ROUTE64_VAULT_SCOPE_FIXTURE" = 1
+          test "$(id -u)" != 0
+          test "$(git rev-parse HEAD)" = f0358c5638929e7ad76565fcbdf3a38270498bda
+          python3 - <<'PYTEST'
+          import sys
+          sys.path.insert(0, '../tools')
+          from run_route64_scope_diagnostic import run
+          run('durable-config-boundary', ['test','--quiet','--locked','-p','usque-engine','--features','route64-vault-candidate','--lib','route64_vault_candidate::config_boundary::tests::durable_config_boundary_busy_pending_switch_and_clear_actual','--','--exact','--nocapture'], (
+              'actual config transaction and identity execution leases excluded independent writer; durable pending and backup denied; rollback is not an ABA ticket',
+              'actual independent config switch delete creation local-delete and clear deny obsolete profile; cancellation closed',
+              'no missing default or legacy migration; private synthetic config cleaned; no native authority or I/O grant',
+          ))
+          PYTEST
+      - name: Ordinary vault regression checks
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        working-directory: upstream
+        run: python3 ../tools/run_route64_scope_diagnostic.py ordinary-regressions

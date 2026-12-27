@@ -1,0 +1,230 @@
+diff --git a/crates/usque-engine/src/route64_vault_candidate.rs b/crates/usque-engine/src/route64_vault_candidate.rs
+--- a/crates/usque-engine/src/route64_vault_candidate.rs
++++ b/crates/usque-engine/src/route64_vault_candidate.rs
+@@ -314,3 +314,5 @@
+         println!("isolated synthetic identity and front vaults removed; non-authorizing scope only");
+     }
+ }
++
++mod config_boundary;
+diff --git a/crates/usque-engine/src/route64_vault_candidate/config_boundary.rs b/crates/usque-engine/src/route64_vault_candidate/config_boundary.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/usque-engine/src/route64_vault_candidate/config_boundary.rs
+@@ -0,0 +1,216 @@
++//! Non-authorizing candidate for a short, coherent durable configuration read.
++//! No Agent, Keychain, provider, transport, network operations or production entry.
++//! This only serializes cooperating writers using existing ConfigStore leases.
++//! Front catalogue and actual native authority are outside this proof.
++use std::fs::{self, File, OpenOptions};
++use std::io::Read;
++use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
++use tokio_util::sync::CancellationToken;
++use usque_core::{AppConfig, IdentityProvider, config::CURRENT_SCHEMA_VERSION, storage::ConfigStore};
++use uuid::Uuid;
++
++const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum BoundaryError { Busy, Unavailable, Stale, Pending, Cancelled }
++
++struct ConfigBoundary {
++    // Drop JSON transaction before the longer identity execution lease.
++    _configuration: File,
++    _identity: File,
++    config: AppConfig,
++}
++
++impl ConfigBoundary {
++    fn acquire(store: &ConfigStore, account: Uuid, provider: &IdentityProvider,
++               cancel: &CancellationToken) -> Result<Self, BoundaryError> {
++        if cancel.is_cancelled() { return Err(BoundaryError::Cancelled); }
++        // Only a private ordinary-user fixture directory for this candidate.
++        // No access to a real home or production config.
++        let dir = store.path().parent().ok_or(BoundaryError::Unavailable)?;
++        let meta = fs::symlink_metadata(dir).map_err(|_| BoundaryError::Unavailable)?;
++        let uid = unsafe { libc::geteuid() };
++        if uid == 0 || !dir.is_absolute() || !meta.is_dir() || meta.file_type().is_symlink()
++            || meta.uid() != uid || meta.mode() & 0o777 != 0o700
++            || !dir.file_name().and_then(|v| v.to_str()).is_some_and(|v| v.starts_with("route64-vault-scope-"))
++            || store.path().file_name().and_then(|v| v.to_str()) != Some("config.json")
++            || std::env::var("USQUE_ROUTE64_VAULT_SCOPE_FIXTURE").as_deref() != Ok("1")
++            || std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
++            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted") {
++            return Err(BoundaryError::Unavailable);
++        }
++        // No waiting, no user prompts; respect existing lock ordering.
++        let identity = store.initial_identity_lease(false).map_err(|_| BoundaryError::Unavailable)?
++            .ok_or(BoundaryError::Busy)?;
++        if cancel.is_cancelled() { return Err(BoundaryError::Cancelled); }
++        let configuration = store.try_lock_exclusive().map_err(|_| BoundaryError::Unavailable)?
++            .ok_or(BoundaryError::Busy)?;
++        if cancel.is_cancelled() { return Err(BoundaryError::Cancelled); }
++        // ConfigStore::load() may migrate a legacy config (write). A candidate
++        // authorization check must never migrate or manufacture a default account.
++        let f = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
++            .open(store.path()).map_err(|_| BoundaryError::Unavailable)?;
++        let meta = f.metadata().map_err(|_| BoundaryError::Unavailable)?;
++        if !meta.is_file() || meta.uid() != uid || meta.mode() & 0o077 != 0 || meta.len() > MAX_CONFIG_BYTES {
++            return Err(BoundaryError::Unavailable);
++        }
++        let mut bytes = Vec::new();
++        f.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes).map_err(|_| BoundaryError::Unavailable)?;
++        if bytes.len() as u64 > MAX_CONFIG_BYTES { return Err(BoundaryError::Unavailable); }
++        let config: AppConfig = serde_json::from_slice(&bytes).map_err(|_| BoundaryError::Unavailable)?;
++        if config.schema_version != CURRENT_SCHEMA_VERSION || config.validate().is_err() {
++            return Err(BoundaryError::Unavailable);
++        }
++        if config.pending_identity_replacements.contains_key(&account)
++            || config.pending_identity_replacements.values().any(|p| p.backup_identity_id == Some(account))
++            || config.pending_identity_creations.contains(&account)
++            || config.pending_identity_deletions.contains(&account)
++            || config.pending_identity_local_deletions.contains(&account)
++            || config.initial_identity_operation.as_ref().is_some_and(|op| op.profile_id == account &&
++                op.phase != usque_core::InitialIdentityPhase::Completed) {
++            return Err(BoundaryError::Pending);
++        }
++        if account.is_nil() || config.active_profile_id != Some(account)
++            || config.account(account).is_none() || config.identity_bindings.get(&account) != Some(provider) {
++            return Err(BoundaryError::Stale);
++        }
++        if cancel.is_cancelled() { return Err(BoundaryError::Cancelled); }
++        Ok(Self { _configuration: configuration, _identity: identity, config })
++    }
++    // This is intentionally not grantable, cloneable, or a persistent ticket.
++    // Equality after releasing locks does not establish a monotonic revision.
++    fn check_current(&self, expected: &AppConfig, cancel: &CancellationToken) -> Result<(), BoundaryError> {
++        if cancel.is_cancelled() { return Err(BoundaryError::Cancelled); }
++        if &self.config != expected { return Err(BoundaryError::Stale); }
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::{os::unix::fs::PermissionsExt, path::Path, process::Command};
++    use usque_core::{Account, PendingIdentityReplacement, InitialIdentityOperation, storage::StoreError};
++    const A: Uuid = Uuid::from_u128(0x11111111111111111111111111111111);
++    const B: Uuid = Uuid::from_u128(0x22222222222222222222222222222222);
++    const BACKUP: Uuid = Uuid::from_u128(0x33333333333333333333333333333333);
++    const CHILD: &str = "route64_vault_candidate::config_boundary::tests::config_boundary_child";
++    fn store(dir: &Path) -> ConfigStore { ConfigStore::new(dir.join("config.json")) }
++    fn child(dir: &Path, phase: &str) {
++        let out = Command::new(std::env::current_exe().unwrap())
++            .args(["--exact", CHILD, "--nocapture"])
++            .env("ROUTE64_CONFIG_TEST_DIRECTORY",dir)
++            .env("ROUTE64_CONFIG_TEST_PHASE",phase)
++            .output().unwrap();
++        assert!(out.status.success(), "isolated writer failed: {:?}",out.status);
++        let text=String::from_utf8(out.stdout).unwrap();
++        assert!(text.contains("test result: ok. 1 passed; 0 failed;"));
++        assert!(text.contains(&format!("config boundary child {phase} verified")));
++    }
++    fn ready(s: &ConfigStore) -> AppConfig {
++        let mut c=AppConfig::default();
++        c.profiles=vec![Account::new(A,"Synthetic A"), Account::new(B,"Synthetic B")];
++        c.active_profile_id=Some(A);
++        c.identity_bindings.insert(A,IdentityProvider::Consumer);
++        c.identity_bindings.insert(B,IdentityProvider::Consumer);
++        s.save(&c).unwrap();c
++    }
++    #[test]
++    fn config_boundary_child() {
++        let Ok(phase)=std::env::var("ROUTE64_CONFIG_TEST_PHASE") else {return;};
++        let dir=std::path::PathBuf::from(std::env::var_os("ROUTE64_CONFIG_TEST_DIRECTORY").unwrap());
++        let m=fs::symlink_metadata(&dir).unwrap();
++        assert!(dir.is_absolute() && m.is_dir() && !m.file_type().is_symlink() && m.mode()&0o777==0o700
++            && m.uid()==unsafe {libc::geteuid()}
++            && dir.file_name().unwrap().to_str().unwrap().starts_with("route64-vault-scope-"));
++        assert_eq!(std::env::var("USQUE_ROUTE64_VAULT_SCOPE_FIXTURE").as_deref(),Ok("1"));
++        assert_eq!(std::env::var("RUNNER_ENVIRONMENT").as_deref(),Ok("github-hosted"));
++        assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(),Ok("true"));
++        let s=store(&dir);
++        if phase=="busy" {
++            assert!(s.initial_identity_lease(false).unwrap().is_none());
++            assert!(s.try_lock_exclusive().unwrap().is_none());
++        } else {
++            let _identity=s.initial_identity_lease(false).unwrap().expect("writer identity lease");
++            s.update(|c| -> Result<(),StoreError> {
++                match phase.as_str() {
++                    "pending" => {c.pending_identity_replacements.insert(A,PendingIdentityReplacement {backup_identity_id:Some(BACKUP),armed:true});},
++                    "rollback" => {c.pending_identity_replacements.remove(&A);},
++                    "switch" => {c.active_profile_id=Some(B);},
++                    "delete" => {c.profiles.retain(|x|x.id!=A);c.identity_bindings.remove(&A);c.pending_identity_deletions.push(A);},
++                    "creation" => {c.pending_identity_deletions.clear();c.pending_identity_creations.push(A);},
++                    "local_delete" => {c.pending_identity_creations.clear();c.pending_identity_local_deletions.push(A);},
++                    "clear" => {*c=AppConfig::default();},
++                    _ => panic!("unknown phase"),
++                }
++                Ok(())
++            }).unwrap();
++        }
++        println!("config boundary child {phase} verified");
++    }
++
++    #[test]
++    fn durable_config_boundary_busy_pending_switch_and_clear_actual() {
++        let tmp=tempfile::Builder::new().prefix("route64-vault-scope-")
++            .permissions(fs::Permissions::from_mode(0o700)).tempdir().unwrap();
++        let s=store(tmp.path());
++        let cancel=CancellationToken::new();
++        let p=IdentityProvider::Consumer;
++        let failed=|account,expected| {
++            assert!(matches!(ConfigBoundary::acquire(&s,account,&p,&cancel),Err(e) if e==expected));
++        };
++        failed(A,BoundaryError::Unavailable); // no default file manufactured
++        assert!(!s.path().exists());
++        let original=ready(&s);
++        let hold=ConfigBoundary::acquire(&s,A,&p,&cancel).unwrap();
++        hold.check_current(&original,&cancel).unwrap();
++        child(tmp.path(),"busy");
++        // Both cooperating writer locks were actually excluded in another process.
++        // Drop before any long action or attempt to enter another store.
++        drop(hold);
++        child(tmp.path(),"pending");
++        failed(A,BoundaryError::Pending);
++        failed(BACKUP,BoundaryError::Pending);
++        child(tmp.path(),"rollback");
++        // Restored config equality does not establish ABA-safe generation; it is
++        // an eligibility check only. Existing packed generation fixture covers
++        // the independent vault generation problem, not native grant.
++        let hold=ConfigBoundary::acquire(&s,A,&p,&cancel).unwrap();
++        hold.check_current(&original,&cancel).unwrap();
++        drop(hold);
++        println!("actual config transaction and identity execution leases excluded independent writer; durable pending and backup denied; rollback is not an ABA ticket");
++
++        let mut changed=original.clone();
++        changed.initial_identity_operation=Some(InitialIdentityOperation::new(Uuid::new_v4(),A,"register",None,Uuid::new_v4()).unwrap());
++        s.save(&changed).unwrap();
++        failed(A,BoundaryError::Pending);
++        s.save(&original).unwrap();
++        let blocked=CancellationToken::new();blocked.cancel();
++        assert!(matches!(ConfigBoundary::acquire(&s,A,&p,&blocked),Err(BoundaryError::Cancelled)));
++        let lease=ConfigBoundary::acquire(&s,A,&p,&cancel).unwrap();
++        assert!(matches!(lease.check_current(&original,&blocked),Err(BoundaryError::Cancelled)));
++        drop(lease);
++        // Fresh config state, not a caller-supplied former active selection.
++        child(tmp.path(),"switch");
++        failed(A,BoundaryError::Stale);
++        let new=ConfigBoundary::acquire(&s,B,&p,&cancel).unwrap();
++        assert_eq!(new.config.active_profile_id,Some(B));
++        drop(new);
++        child(tmp.path(),"delete");
++        failed(A,BoundaryError::Pending);
++        child(tmp.path(),"creation");failed(A,BoundaryError::Pending);
++        child(tmp.path(),"local_delete");failed(A,BoundaryError::Pending);
++        child(tmp.path(),"clear");failed(A,BoundaryError::Stale);
++        println!("actual independent config switch delete creation local-delete and clear deny obsolete profile; cancellation closed");
++
++        // Reject legacy without invoking ConfigStore::load migration.
++        let mut old=original.clone();old.schema_version=CURRENT_SCHEMA_VERSION-1;
++        let raw=serde_json::to_vec(&old).unwrap();
++        fs::write(s.path(),&raw).unwrap();
++        failed(A,BoundaryError::Unavailable);
++        assert_eq!(fs::read(s.path()).unwrap(),raw);
++        assert!(!s.backup_path().exists());
++        let path=tmp.path().to_owned();tmp.close().unwrap();assert!(!path.exists());
++        println!("no missing default or legacy migration; private synthetic config cleaned; no native authority or I/O grant");
++    }
++}
