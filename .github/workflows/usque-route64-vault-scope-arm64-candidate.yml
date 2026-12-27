@@ -17,6 +17,7 @@ jobs:
     timeout-minutes: 40
     env:
       USQUE_ROUTE64_VAULT_SCOPE_FIXTURE: '1'
+      USQUE_ROUTE64_VAULT_SCOPE_ARM64: '1'
       CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -49,11 +50,13 @@ jobs:
           generation="$PWD/patches/macos-route64-identity-generation-candidate.patch"
           scope="$PWD/patches/route64-complete-vault-scope-candidate.patch"
           private_fixture="$PWD/patches/route64-scope-private-tempdir-test-fix.patch"
+          arm_entry="$PWD/patches/route64-scope-arm64-fixture-entry.patch"
           test "$(git hash-object "$preflight")" = adc97fcc678568b4587a4202bbbcf29599b0e5f0
           test "$(git hash-object "$front")" = 15ce9148d7e9c78c1070ee2c19bcb79569bc5648
           test "$(git hash-object "$generation")" = 1560a73d894f2e78663759dff49b0499559d3815
           test "$(git hash-object "$scope")" = 59ee8a030de552a14b6cd54a15639886cfc26e07
           test "$(git hash-object "$private_fixture")" = 89982a3860b2b78831d21fad792af7fe5d879e2a
+          test "$(git hash-object "$arm_entry")" = b9692fbba1d32292d0c58bbcc4303544b7ab1c51
           test "$(git hash-object tools/run_route64_scope_diagnostic.py)" = f6c27098f2716185811caa537f66978f7626b19d
           python3 -m py_compile tools/run_route64_scope_diagnostic.py
           # Derive a strictly native ARM-only helper from the exact pinned Linux helper.
@@ -70,7 +73,7 @@ jobs:
           PY
           python3 -m py_compile "$RUNNER_TEMP/run_route64_scope_arm64.py"
           cd upstream
-          for patch in "$preflight" "$front" "$generation" "$scope" "$private_fixture"; do
+          for patch in "$preflight" "$front" "$generation" "$scope" "$private_fixture" "$arm_entry"; do
             git apply --check "$patch"
             git apply "$patch"
           done

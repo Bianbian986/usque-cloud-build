@@ -1,0 +1,37 @@
+diff --git a/crates/usque-engine/src/lib.rs b/crates/usque-engine/src/lib.rs
+--- a/crates/usque-engine/src/lib.rs
++++ b/crates/usque-engine/src/lib.rs
+@@ -60,7 +60,7 @@
+ type DataPlaneSlot = Mutex<Option<ActiveDataPlane>>;
+ #[cfg(any(target_os = "macos", target_os = "linux"))]
+ mod desktop_chain;
+-#[cfg(all(target_os = "linux", feature = "route64-vault-candidate"))]
++#[cfg(all(feature = "route64-vault-candidate", any(target_os = "linux", all(test, target_os = "macos", target_arch = "aarch64"))))]
+ mod route64_vault_candidate;
+ pub mod diagnostics;
+ mod endpoint_subscriptions;
+diff --git a/crates/usque-platform/src/macos_keychain/sealed/route64_vault_candidate.rs b/crates/usque-platform/src/macos_keychain/sealed/route64_vault_candidate.rs
+--- a/crates/usque-platform/src/macos_keychain/sealed/route64_vault_candidate.rs
++++ b/crates/usque-platform/src/macos_keychain/sealed/route64_vault_candidate.rs
+@@ -1,4 +1,4 @@
+-//! Explicit Linux-hosted synthetic key holder for the non-authorizing adapter.
++//! Explicit hosted synthetic key holder for the non-authorizing adapter.
+ //! No native login Keychain is accessed. Default MacOsKeychainVault is not
+ //! changed and never opts into this experimental generation policy.
+ use super::*;
+@@ -10,10 +10,13 @@
+         ("GITHUB_ACTIONS", "true"), ("RUNNER_ENVIRONMENT", "github-hosted")] {
+         if std::env::var(name).as_deref() != Ok(value) { return Err(invalid()); }
+     }
+-    // Only the dedicated ordinary-user Linux test path; never the real home.
++    // Only the dedicated hosted ordinary-user test path; never the real home.
+     let uid = unsafe { libc::geteuid() };
+     let meta = fs::symlink_metadata(dir).map_err(storage)?;
+-    if std::env::consts::OS != "linux" || uid == 0 || !dir.is_absolute()
++    let allowed_host = cfg!(target_os = "linux") ||
++        (cfg!(all(target_os = "macos", target_arch = "aarch64")) &&
++         std::env::var("USQUE_ROUTE64_VAULT_SCOPE_ARM64").as_deref() == Ok("1"));
++    if !allowed_host || uid == 0 || !dir.is_absolute()
+         || !dir.file_name().and_then(|v| v.to_str()).is_some_and(|v| v.starts_with("route64-vault-scope-"))
+         || !meta.is_dir() || meta.file_type().is_symlink() || meta.uid() != uid
+         || meta.mode() & 0o777 != 0o700 {
