@@ -1,0 +1,18 @@
+diff --git a/crates/usque-engine/src/route64_vault_candidate.rs b/crates/usque-engine/src/route64_vault_candidate.rs
+--- a/crates/usque-engine/src/route64_vault_candidate.rs
++++ b/crates/usque-engine/src/route64_vault_candidate.rs
+@@ -118,7 +118,13 @@
+     use zeroize::Zeroizing;
+ 
+     fn root_dir() -> tempfile::TempDir {
+-        tempfile::Builder::new().prefix("route64-vault-scope-").tempdir().unwrap()
++        use std::os::unix::fs::PermissionsExt;
++        let directory = tempfile::Builder::new()
++            .prefix("route64-vault-scope-")
++            .permissions(fs::Permissions::from_mode(0o700))
++            .tempdir().expect("create owner-only synthetic scope fixture");
++        assert_eq!(fs::metadata(directory.path()).unwrap().permissions().mode() & 0o777, 0o700);
++        directory
+     }
+     fn outer() -> SocketAddr { "[2001:db8:3::9]:51820".parse().unwrap() }
+     fn inner() -> SocketAddrV6 { "[2001:db8:2::3]:443".parse().unwrap() }
