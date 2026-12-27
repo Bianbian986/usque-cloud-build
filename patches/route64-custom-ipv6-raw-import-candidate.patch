@@ -1,0 +1,181 @@
+diff --git a/crates/usque-core/src/chain_exit/wireguard.rs b/crates/usque-core/src/chain_exit/wireguard.rs
+--- a/crates/usque-core/src/chain_exit/wireguard.rs
++++ b/crates/usque-core/src/chain_exit/wireguard.rs
+@@ -36,35 +36,20 @@
+         if text.len() > super::MAX_CONFIG_BYTES {
+             return Err(ImportError::new(0, "config", "size_limit"));
+         }
+-        // Route64 exports an optional final connectivity hint, not a WG field.
+-        // Accept only a single final "ping <numeric IPv6>" line and never run it.
+-        let trimmed = text.trim_end();
+-        let profile_text = trimmed.rsplit_once('\n').map_or(trimmed, |(rest, tail)| {
+-            let mut fields = tail.split_ascii_whitespace();
+-            if fields.next() == Some("ping")
+-                && fields.next().is_some_and(|field| field.parse::<std::net::Ipv6Addr>().is_ok())
+-                && fields.next().is_none()
+-            {
+-                rest
+-            } else {
+-                trimmed
+-            }
+-        });
+-        let profile = parse(profile_text)?;
+-        let usable = |ip: std::net::Ipv6Addr| {
+-            !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast()
+-                && !ip.is_unicast_link_local() && ip.to_ipv4_mapped().is_none()
+-        };
+-        if inner.port() == 0 || inner.scope_id() != 0 || inner.flowinfo() != 0 || !usable(*inner.ip()) {
++        let profile = parse_custom(text)?;
++        if inner.port() == 0 || inner.scope_id() != 0 || inner.flowinfo() != 0 || !usable_ipv6(*inner.ip()) {
+             return Err(ImportError::new(0, "inner_endpoint", "invalid_ipv6_endpoint"));
+         }
+         let outer_ip = profile.endpoint.host.parse::<IpAddr>()
+             .map_err(|_| ImportError::new(0, "Endpoint", "numeric_front_endpoint_required"))?;
+         let inner_ip = IpAddr::V6(*inner.ip());
++        if matches!(outer_ip, IpAddr::V6(ip) if !usable_ipv6(ip)) {
++            return Err(ImportError::new(0, "Endpoint", "invalid_ipv6_front_endpoint"));
++        }
+         if outer_ip == inner_ip || profile.addresses.iter().any(|a| a.addr() == inner_ip || a.addr() == outer_ip) {
+             return Err(ImportError::new(0, "Endpoint", "front_endpoint_overlap"));
+         }
+-        if !profile.addresses.iter().any(|a| matches!(a.addr(), IpAddr::V6(ip) if usable(ip))) {
++        if !profile.addresses.iter().any(|a| matches!(a.addr(), IpAddr::V6(ip) if usable_ipv6(ip))) {
+             return Err(ImportError::new(0, "Address", "front_ipv6_address_required"));
+         }
+         if !profile.allows(inner_ip) {
+@@ -117,6 +102,39 @@
+     }
+ }
+ 
++fn usable_ipv6(ip: std::net::Ipv6Addr) -> bool {
++    !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast()
++        && !ip.is_unicast_link_local() && ip.to_ipv4_mapped().is_none()
++}
++
++/// Some IPv6 tunnelbroker exports append a display-only connectivity hint.
++/// The common custom-import and front-validation paths must interpret exactly
++/// the same bytes. An optional *final* `ping <numeric IPv6>` is never executed.
++/// Managed providers still use the strict parser. The original text remains
++/// stored as supplied; only its typed validation ignores this one inert line.
++pub(super) fn parse_custom(text: &str) -> Result<WireGuardProfile, ImportError> {
++    if text.len() > super::MAX_CONFIG_BYTES {
++        return Err(ImportError::new(0, "config", "size_limit"));
++    }
++    let trimmed = text.trim_end_matches([' ', '\t', '\r', '\n']);
++    let Some((rest, tail)) = trimmed.rsplit_once('\n') else {
++        return parse(text);
++    };
++    let mut fields = tail.split_ascii_whitespace();
++    let hint = tail.bytes().all(|b| b.is_ascii_graphic() || matches!(b, b' ' | b'\t' | b'\r'))
++        && fields.next() == Some("ping")
++        && fields.next().and_then(|host| host.parse::<std::net::Ipv6Addr>().ok()).is_some_and(usable_ipv6)
++        && fields.next().is_none();
++    if !hint {
++        return parse(text);
++    }
++    let profile = parse(rest)?;
++    if !profile.addresses.iter().any(|a| matches!(a.addr(), IpAddr::V6(ip) if usable_ipv6(ip))) {
++        return Err(ImportError::new(0, "Address", "front_ipv6_address_required"));
++    }
++    Ok(profile)
++}
++
+ pub(super) fn parse(text: &str) -> Result<WireGuardProfile, ImportError> {
+     let mut section = "";
+     let mut interface = false;
+@@ -237,6 +255,10 @@
+     };
+     let (endpoint, line) = get("Endpoint")?;
+     let endpoint = if let Ok(address) = endpoint.parse::<SocketAddr>() {
++        // Do not silently discard the scope of a bracketed IPv6 endpoint.
++        if matches!(address, SocketAddr::V6(v6) if v6.scope_id() != 0 || v6.flowinfo() != 0) {
++            return Err(ImportError::new(line, "Endpoint", "invalid_endpoint"));
++        }
+         Endpoint::parse(&address.ip().to_string(), &address.port().to_string(), line)?
+     } else {
+         let (host, port) = endpoint
+diff --git a/crates/usque-core/src/chain_exit/mod.rs b/crates/usque-core/src/chain_exit/mod.rs
+--- a/crates/usque-core/src/chain_exit/mod.rs
++++ b/crates/usque-core/src/chain_exit/mod.rs
+@@ -369,7 +369,8 @@
+         }
+         match source {
+             ChainSource::OpenvpnCustom => openvpn::parse(&secrets.configuration).map(Self::OpenVpn),
+-            ChainSource::WireguardCustom | ChainSource::WarpWireguard | ChainSource::ProtonVpn => {
++            ChainSource::WireguardCustom => wireguard::parse_custom(&secrets.configuration).map(Self::WireGuard),
++            ChainSource::WarpWireguard | ChainSource::ProtonVpn => {
+                 wireguard::parse(&secrets.configuration).map(Self::WireGuard)
+             }
+             ChainSource::VpnGate => Err(ImportError::new(0, "source", "directory_only")),
+diff --git a/crates/usque-core/src/chain_exit/tests.rs b/crates/usque-core/src/chain_exit/tests.rs
+--- a/crates/usque-core/src/chain_exit/tests.rs
++++ b/crates/usque-core/src/chain_exit/tests.rs
+@@ -373,6 +373,68 @@
+         assert!(!error.to_string().contains("secret"));
+     }
+ }
++#[test]
++fn custom_ipv6_export_import_reload_and_front_agree_without_execution() {
++    let directory = tempfile::tempdir().unwrap();
++    let mut plain = wg("PersistentKeepalive = 15").configuration.clone();
++    plain = plain.replace("Address = 10.8.0.2/32, fd00::2/128", "Address = 2001:db8:1::2/64\nDNS = 2606:4700:4700::1111\nMTU = 1420")
++        .replace("vpn.example.org:51820", "192.0.2.9:20798")
++        .replace("10.8.0.0/24, fd00::/64", "::/1, 8000::/1");
++    let raw = format!("\u{feff}{}\r\n\r\nping 2001:db8:1::1\r\n", plain.replace('\n', "\r\n"));
++    let input = ImportSecrets::new(raw.clone());
++    let store = store::ChainProfileStore::new(directory.path(), &TestCipher);
++    let summary = store.import(ChainSource::WireguardCustom, "IPv6 custom", input.clone()).unwrap();
++    assert_eq!(store.list().unwrap(), vec![summary.clone()]);
++    let (_, validated, saved) = store.load(&summary.selection()).unwrap();
++    assert_eq!(saved.configuration, raw);
++    let ValidatedProfile::WireGuard(saved) = validated else { panic!() };
++    let ValidatedProfile::WireGuard(expected) = ValidatedProfile::parse(
++        ChainSource::WireguardCustom, &ImportSecrets::new(plain.clone()),
++    ).unwrap() else { panic!() };
++    assert_eq!(*saved.private_key, *expected.private_key);
++    assert_eq!(saved.public_key, expected.public_key);
++    assert_eq!(saved.endpoint, expected.endpoint);
++    assert_eq!(saved.addresses, expected.addresses);
++    assert_eq!(saved.allowed_ips, expected.allowed_ips);
++    assert_eq!(saved.dns_servers, expected.dns_servers);
++    assert_eq!((saved.mtu, saved.keepalive), (1420, Some(15)));
++    let inner = "[2001:db8:2::3]:443".parse().unwrap();
++    let outer = "192.0.2.9:20798".parse().unwrap();
++    let pin = store::StoredRoute64FrontPin::from_summary(&summary, outer, inner).unwrap();
++    let snapshot = store.route64_front_snapshot(&pin, &pin, 1, |g| g == 1).unwrap();
++    let front = snapshot.consume_current(&store, &pin, 1, |g| g == 1).unwrap();
++    assert_eq!(front.endpoints(), (outer, inner));
++    // Managed WARP and Proton parsers remain unchanged and reject this line.
++    for source in [ChainSource::WarpWireguard, ChainSource::ProtonVpn] {
++        assert!(ValidatedProfile::parse(source, &input).is_err());
++    }
++    // Valid IPv6 peer syntax and IPv6 /128 are equally supported; no host hardcoded.
++    let v6 = raw.replace("192.0.2.9:20798", "[2001:db8:9::1]:51820")
++        .replace("2001:db8:1::2/64", "2001:db8:1::2/128");
++    let v6 = WireGuardIpv6Front::prepare(&v6, inner).unwrap();
++    assert_eq!(v6.endpoints().0, "[2001:db8:9::1]:51820".parse().unwrap());
++    // An invalid import must not create a new persistent profile.
++    for bad in [
++        format!("{plain}\nping 2001:db8:1::1; true"),
++        format!("{plain}\nping example.org"),
++        format!("{plain}\nping 2001:db8:1::1 -c 1"),
++        format!("{plain}\nping 2001:db8:1::1\nping 2001:db8:1::2"),
++        format!("{plain}\nping 2001:db8:1::1\nPostUp = command"),
++        raw.replace("Address = 2001:db8:1::2/64", "Address = 192.0.2.20/32"),
++        raw.replace("192.0.2.9:20798", "[2001:db8:9::1%3]:51820"),
++    ] {
++        assert!(store.import(ChainSource::WireguardCustom, "Rejected", bad.into()).is_err());
++    }
++    assert_eq!(store.list().unwrap(), vec![summary]);
++    // A mapped address cannot stand in for a genuine IPv6 outer peer.
++    assert!(WireGuardIpv6Front::prepare(&raw.replace("192.0.2.9:20798", "[::ffff:192.0.2.9]:20798"), inner).is_err());
++    // DNS names remain importable in ordinary mode, but not accepted as a
++    // numeric front until a genuinely authorized resolution is implemented.
++    let hostname = raw.replace("192.0.2.9:20798", "front.example:20798");
++    assert!(ValidatedProfile::parse(ChainSource::WireguardCustom, &hostname.clone().into()).is_ok());
++    assert!(WireGuardIpv6Front::prepare(&hostname, inner).is_err());
++}
++
+ impl From<String> for ImportSecrets {
+     fn from(configuration: String) -> Self {
+         Self::new(configuration)

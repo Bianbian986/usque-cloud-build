@@ -1,0 +1,292 @@
+diff --git a/crates/usque-platform/src/macos_keychain/sealed/route64_vault_candidate.rs b/crates/usque-platform/src/macos_keychain/sealed/route64_vault_candidate.rs
+index 81af671..9ac7b0d 100644
+--- a/crates/usque-platform/src/macos_keychain/sealed/route64_vault_candidate.rs
++++ b/crates/usque-platform/src/macos_keychain/sealed/route64_vault_candidate.rs
+@@ -64,3 +64,134 @@ pub fn open_isolated(dir: &Path, generation_candidate: bool) -> Result<MacOsKeyc
+     Ok(MacOsKeychainVault::with_store(Box::new(AccountKeychain::new(
+         Box::new(raw), Some(dir.to_owned())))))
+ }
++
++
++#[cfg(test)]
++mod envelope_fixture {
++    use super::*;
++    use crate::{REQUIRED_WARP_FIELDS, SecretRecord, SecretVault};
++    // Test-only: the current user has no production path to this operation.
++    // Read v1 under the same file lock, reject any old generation stamps,
++    // then commit the entire authenticated contents under the v2 envelope.
++    // No generation is minted until a complete replacement through AccountKeychain.
++    fn upgrade_fixture(dir: &Path) -> Result<(), VaultError> {
++        require_fixture(dir)?;
++        let mut raw = SealedKeychain::new(
++            Box::new(TemporaryKeyHolder(dir.join("fixture-key"))), Some(dir.to_owned()));
++        let key = raw.key(false)?;
++        let _guard = lock(dir)?;
++        let bytes = read_sealed(dir)?.ok_or_else(invalid)?;
++        let contents = open(&key, &bytes)?;
++        if contents.records.keys().chain(contents.retired.iter())
++            .any(|name| generation_candidate::reserved(name)) {
++            return Err(invalid());
++        }
++        write_sealed(dir, &seal_version(&key, contents.encode(), MAGIC_V2_FIXTURE)?)
++    }
++    fn open_v2(dir: &Path) -> Result<MacOsKeychainVault, VaultError> {
++        require_fixture(dir)?;
++        let mut raw = SealedKeychain::new(
++            Box::new(TemporaryKeyHolder(dir.join("fixture-key"))), Some(dir.to_owned()));
++        raw.generation_candidate = true;
++        raw.envelope_v2_fixture = true;
++        Ok(MacOsKeychainVault::with_store(Box::new(AccountKeychain::new(
++            Box::new(raw), Some(dir.to_owned())))))
++    }
++    fn records(token: &[u8]) -> Vec<(SecretRecord, Bytes)> {
++        REQUIRED_WARP_FIELDS.iter().map(|field| (*field, Zeroizing::new(
++            if *field == SecretRecord::AccessToken { token.to_vec() }
++            else { field.key().as_bytes().to_vec() }))).collect()
++    }
++    #[tokio::test]
++    #[ignore = "isolated subprocess only"]
++    async fn route64_v2_ordinary_child() {
++        let dir = PathBuf::from(std::env::var_os("USQUE_ROUTE64_V2_FIXTURE_DIR").unwrap());
++        let id: uuid::Uuid = std::env::var("USQUE_ROUTE64_V2_FIXTURE_ID").unwrap().parse().unwrap();
++        let v1 = open_isolated(&dir, false).unwrap();
++        assert!(v1.get(id, SecretRecord::AccessToken).await.is_err());
++        assert!(v1.put(id, SecretRecord::AccessToken, b"child-edit").await.is_err());
++        assert!(v1.replace_identity(id, records(b"child-replace")).await.is_err());
++        assert!(v1.delete_identity(id).await.is_err());
++        println!("independent ordinary writer rejected v2");
++    }
++    #[tokio::test]
++    async fn route64_v2_envelope_rejects_ordinary_and_stale_writers() {
++        use std::os::unix::fs::PermissionsExt;
++        let temporary = tempfile::Builder::new().prefix("route64-vault-scope-")
++            .permissions(fs::Permissions::from_mode(0o700)).tempdir().unwrap();
++        let dir = temporary.path();
++        let id = uuid::Uuid::new_v4();
++        let unrelated = uuid::Uuid::new_v4();
++        let path = dir.join(FILE_NAME);
++        let ordinary = open_isolated(dir, false).unwrap();
++        ordinary.replace_identity(id, records(b"synthetic-A")).await.unwrap();
++        ordinary.put(unrelated, SecretRecord::ProxyPassword, b"synthetic-unrelated").await.unwrap();
++        let before = fs::read(&path).unwrap();
++        assert!(before.starts_with(MAGIC));
++        let pre_upgrade = open_v2(dir).unwrap();
++        assert!(pre_upgrade.fresh_identity_snapshot(id).await.is_err());
++        assert_eq!(fs::read(&path).unwrap(), before);
++        drop(pre_upgrade);
++        upgrade_fixture(dir).unwrap();
++        let upgraded = fs::read(&path).unwrap();
++        assert!(upgraded.starts_with(MAGIC_V2_FIXTURE));
++        // This is the unmodified v1 decoder path, using the same temporary key.
++        let key = SealedKeychain::new(Box::new(TemporaryKeyHolder(dir.join("fixture-key"))),
++            Some(dir.to_owned())).key(false).unwrap();
++        assert!(open(&key, &upgraded).is_err());
++        assert!(upgrade_fixture(dir).is_err());
++        assert_eq!(fs::read(&path).unwrap(), upgraded);
++        let v2 = open_v2(dir).unwrap();
++        assert_eq!(v2.get(id, SecretRecord::AccessToken).await.unwrap().unwrap().as_slice(), b"synthetic-A");
++        assert_eq!(v2.get(unrelated, SecretRecord::ProxyPassword).await.unwrap().unwrap().as_slice(), b"synthetic-unrelated");
++        assert!(v2.fresh_identity_snapshot(id).await.is_err());
++        // Ordinary writer opened before migration and newly opened v1 writer
++        // both go through the ordinary authenticated update path.
++        assert!(ordinary.put(id, SecretRecord::AccessToken, b"ordinary-edit").await.is_err());
++        let reopened = open_isolated(dir, false).unwrap();
++        assert!(reopened.replace_identity(id, records(b"ordinary-replace")).await.is_err());
++        assert!(reopened.delete_identity(id).await.is_err());
++        assert_eq!(fs::read(&path).unwrap(), upgraded);
++        let child = std::process::Command::new(std::env::current_exe().unwrap()).args([
++            "--exact", "macos_keychain::sealed::route64_vault_candidate::envelope_fixture::route64_v2_ordinary_child",
++            "--ignored", "--nocapture"])
++            .env("USQUE_ROUTE64_V2_FIXTURE_DIR", dir)
++            .env("USQUE_ROUTE64_V2_FIXTURE_ID", id.to_string()).output().unwrap();
++        assert!(child.status.success());
++        let stdout = String::from_utf8(child.stdout).unwrap();
++        assert!(stdout.contains("independent ordinary writer rejected v2"));
++        assert!(stdout.contains("1 passed; 0 failed"));
++        assert_eq!(fs::read(&path).unwrap(), upgraded);
++        println!("v1 decoder and ordinary writer paths rejected v2; unchanged ciphertext");
++        v2.replace_identity(id, records(b"synthetic-A")).await.unwrap();
++        let a = v2.fresh_identity_snapshot(id).await.unwrap().generation();
++        v2.replace_identity(id, records(b"synthetic-B")).await.unwrap();
++        v2.replace_identity(id, records(b"synthetic-A")).await.unwrap();
++        let restored = v2.fresh_identity_snapshot(id).await.unwrap().generation();
++        assert_ne!(a, restored);
++        v2.delete_identity(id).await.unwrap();
++        assert!(v2.fresh_identity_snapshot(id).await.is_err());
++        v2.replace_identity(id, records(b"synthetic-A")).await.unwrap();
++        assert_ne!(restored, v2.fresh_identity_snapshot(id).await.unwrap().generation());
++        assert_eq!(v2.get(unrelated, SecretRecord::ProxyPassword).await.unwrap().unwrap().as_slice(), b"synthetic-unrelated");
++        let durable = fs::read(&path).unwrap();
++        let mut downgraded = durable.clone();
++        downgraded[MAGIC.len()-1] = MAGIC[MAGIC.len()-1];
++        fs::write(&path, &downgraded).unwrap();
++        assert!(open(&key, &downgraded).is_err());
++        assert!(v2.fresh_identity_snapshot(id).await.is_err());
++        fs::write(&path, durable).unwrap();
++        assert!(open_v2(dir).unwrap().fresh_identity_snapshot(id).await.is_ok());
++        println!("explicit v1 adoption without authority, complete generation and v2 downgrade rejection");
++        // Existing experimental v1 generation records cannot be upgraded by
++        // this method; a separate audited migration is required.
++        let other = tempfile::Builder::new().prefix("route64-vault-scope-")
++            .permissions(fs::Permissions::from_mode(0o700)).tempdir().unwrap();
++        let old_candidate = open_isolated(other.path(), true).unwrap();
++        old_candidate.replace_identity(id, records(b"old-candidate")).await.unwrap();
++        let old_bytes = fs::read(other.path().join(FILE_NAME)).unwrap();
++        assert!(upgrade_fixture(other.path()).is_err());
++        assert_eq!(fs::read(other.path().join(FILE_NAME)).unwrap(), old_bytes);
++        println!("old candidate generation markers not adopted");
++    }
++}
+diff --git a/crates/usque-platform/src/macos_keychain/sealed.rs b/crates/usque-platform/src/macos_keychain/sealed.rs
+index 94ca7e4..915c29d 100644
+--- a/crates/usque-platform/src/macos_keychain/sealed.rs
++++ b/crates/usque-platform/src/macos_keychain/sealed.rs
+@@ -33,6 +33,9 @@ pub(super) const KEY_ACCOUNT: &str = "vault-key-v1";
+ pub(super) const FILE_NAME: &str = "secure-vault-v1.sealed";
+ const LOCK_NAME: &str = "secure-vault-v1.lock";
+ const MAGIC: &[u8] = b"UsqueSealedVault\x01";
++// Only an isolated test build can opt into the candidate envelope.
++#[cfg(all(test, feature = "route64-vault-candidate"))]
++const MAGIC_V2_FIXTURE: &[u8] = b"UsqueSealedVault\x02";
+ const KEY_BYTES: usize = 32;
+ const NONCE_BYTES: usize = 12;
+ const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+@@ -176,6 +179,9 @@ fn cipher(key: &Key) -> Result<aead::LessSafeKey, VaultError> {
+ }
+ 
+ fn seal(key: &Key, plaintext: Bytes) -> Result<Vec<u8>, VaultError> {
++    seal_version(key, plaintext, MAGIC)
++}
++fn seal_version(key: &Key, plaintext: Bytes, magic: &[u8]) -> Result<Vec<u8>, VaultError> {
+     let mut nonce = [0; NONCE_BYTES];
+     SystemRandom::new()
+         .fill(&mut nonce)
+@@ -184,24 +190,27 @@ fn seal(key: &Key, plaintext: Bytes) -> Result<Vec<u8>, VaultError> {
+     cipher(key)?
+         .seal_in_place_append_tag(
+             aead::Nonce::assume_unique_for_key(nonce),
+-            aead::Aad::from(MAGIC),
++            aead::Aad::from(magic),
+             &mut *buffer,
+         )
+         .map_err(|_| invalid())?;
+-    let mut sealed = Vec::with_capacity(MAGIC.len() + NONCE_BYTES + buffer.len());
+-    sealed.extend_from_slice(MAGIC);
++    let mut sealed = Vec::with_capacity(magic.len() + NONCE_BYTES + buffer.len());
++    sealed.extend_from_slice(magic);
+     sealed.extend_from_slice(&nonce);
+     sealed.extend_from_slice(&buffer);
+     Ok(sealed)
+ }
+ 
+ fn open(key: &Key, sealed: &[u8]) -> Result<Contents, VaultError> {
+-    let rest = sealed.strip_prefix(MAGIC).ok_or_else(invalid)?;
++    open_version(key, sealed, MAGIC)
++}
++fn open_version(key: &Key, sealed: &[u8], magic: &[u8]) -> Result<Contents, VaultError> {
++    let rest = sealed.strip_prefix(magic).ok_or_else(invalid)?;
+     let (nonce, ciphertext) = rest.split_at_checked(NONCE_BYTES).ok_or_else(invalid)?;
+     let nonce = aead::Nonce::try_assume_unique_for_key(nonce).map_err(|_| invalid())?;
+     let mut buffer = Zeroizing::new(ciphertext.to_vec());
+     let plaintext = cipher(key)?
+-        .open_in_place(nonce, aead::Aad::from(MAGIC), &mut buffer)
++        .open_in_place(nonce, aead::Aad::from(magic), &mut buffer)
+         .map_err(|_| invalid())?;
+     Contents::decode(plaintext)
+ }
+@@ -302,6 +311,8 @@ pub(super) struct SealedKeychain {
+     key: Option<Key>,
+     #[cfg(any(test, feature = "route64-vault-candidate"))]
+     generation_candidate: bool,
++    #[cfg(all(test, feature = "route64-vault-candidate"))]
++    envelope_v2_fixture: bool,
+ }
+ 
+ impl SealedKeychain {
+@@ -312,6 +323,8 @@ impl SealedKeychain {
+             key: None,
+             #[cfg(any(test, feature = "route64-vault-candidate"))]
+             generation_candidate: false,
++            #[cfg(all(test, feature = "route64-vault-candidate"))]
++            envelope_v2_fixture: false,
+         }
+     }
+ 
+@@ -385,10 +398,29 @@ impl SealedKeychain {
+         self.remember(&key[..])
+     }
+ 
++    fn decode_selected(&self, key: &Key, bytes: &[u8]) -> Result<Contents, VaultError> {
++        #[cfg(all(test, feature = "route64-vault-candidate"))]
++        if self.envelope_v2_fixture {
++            return open_version(key, bytes, MAGIC_V2_FIXTURE);
++        }
++        open(key, bytes)
++    }
++    fn encode_selected(&self, key: &Key, contents: &Contents) -> Result<Vec<u8>, VaultError> {
++        #[cfg(all(test, feature = "route64-vault-candidate"))]
++        if self.envelope_v2_fixture {
++            return seal_version(key, contents.encode(), MAGIC_V2_FIXTURE);
++        }
++        seal(key, contents.encode())
++    }
++
+     fn read(&mut self) -> Result<Contents, VaultError> {
+         match read_sealed(&self.directory()?)? {
+-            Some(bytes) => open(&self.key(false)?, &bytes),
+-            None => Ok(Contents::default()),
++            Some(bytes) => { let key = self.key(false)?; self.decode_selected(&key, &bytes) },
++            None => {
++                #[cfg(all(test, feature = "route64-vault-candidate"))]
++                if self.envelope_v2_fixture { return Err(invalid()); }
++                Ok(Contents::default())
++            },
+         }
+     }
+ 
+@@ -397,19 +429,33 @@ impl SealedKeychain {
+         create: bool,
+         edit: impl FnOnce(&mut Contents) -> Result<(T, bool), VaultError>,
+     ) -> Result<T, VaultError> {
++        // A versioned fixture does not provision a new key or recreate a
++        // missing vault. Explicit migration is a separate operation.
++        #[cfg(all(test, feature = "route64-vault-candidate"))]
++        let create = create && !self.envelope_v2_fixture;
+         let key = self.key(create)?;
+         let directory = self.directory()?;
+         let _lock = lock(&directory)?;
+         let mut contents = match read_sealed(&directory)? {
+-            Some(bytes) => open(&key, &bytes)?,
+-            None => Contents::default(),
++            Some(bytes) => self.decode_selected(&key, &bytes)?,
++            None => {
++                #[cfg(all(test, feature = "route64-vault-candidate"))]
++                if self.envelope_v2_fixture { return Err(invalid()); }
++                Contents::default()
++            },
+         };
+         let (value, changed) = edit(&mut contents)?;
+         if changed {
++            #[cfg(all(test, feature = "route64-vault-candidate"))]
++            if self.envelope_v2_fixture {
++                // Preserve the version boundary even if the last item is removed.
++                write_sealed(&directory, &self.encode_selected(&key, &contents)?)?;
++                return Ok(value);
++            }
+             if contents.is_empty() {
+                 remove_sealed(&directory)?;
+             } else {
+-                write_sealed(&directory, &seal(&key, contents.encode())?)?;
++                write_sealed(&directory, &self.encode_selected(&key, &contents)?)?;
+             }
+         }
+         Ok(value)
+@@ -519,7 +565,7 @@ impl KeychainStore for SealedKeychain {
+         let key = self.key(false)?;
+         let _guard = lock(&directory)?;
+         let sealed = read_sealed(&directory)?.ok_or_else(invalid)?;
+-        let contents = open(&key, &sealed)?;
++        let contents = self.decode_selected(&key, &sealed)?;
+         let generation = generation_candidate::ready_generation(&contents, id)?;
+         let name = format!("{id}/identity-v1");
+         let Lookup::Value(packed) = contents.lookup(&name) else { return Err(invalid()); };

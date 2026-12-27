@@ -1,0 +1,69 @@
+name: Native edition - Custom IPv6 WireGuard raw import candidate
+on:
+  push:
+    branches: [dev/usque-native-edition]
+    paths:
+      - '.github/workflows/usque-route64-custom-ipv6-import-candidate.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  validate-custom-import:
+    if: github.ref == 'refs/heads/dev/usque-native-edition'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GeorgeXie2333/usque-app
+          ref: f0358c5638929e7ad76565fcbdf3a38270498bda
+          path: upstream
+          persist-credentials: false
+      - name: Pinned Rust
+        run: rustup toolchain install 1.97.1 --profile minimal
+      - name: Apply exact isolated import patches
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_ACTIONS" = true
+          test "$(uname -s)" = Linux
+          test "$(id -u)" != 0
+          test "$(git -C upstream rev-parse HEAD)" = f0358c5638929e7ad76565fcbdf3a38270498bda
+          test -z "$(git -C upstream status --porcelain)"
+          preflight="$PWD/patches/route64-front-preflight.patch"
+          front="$PWD/patches/route64-persistent-front-revision-candidate.patch"
+          candidate="$PWD/patches/route64-custom-ipv6-raw-import-candidate.patch"
+          test "$(git hash-object "$preflight")" = adc97fcc678568b4587a4202bbbcf29599b0e5f0
+          test "$(git hash-object "$front")" = 15ce9148d7e9c78c1070ee2c19bcb79569bc5648
+          test "$(git hash-object "$candidate")" = cc6f44cef84f69462872a515d85326088062b682
+          cd upstream
+          for patch in "$preflight" "$front" "$candidate"; do
+            git apply --check "$patch"
+            git apply "$patch"
+          done
+          git add -N .
+          git diff --check
+      - name: Actual custom IPv6 raw import and durable round-trip
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.97.1 test --locked -p usque-core --lib chain_exit::tests::custom_ipv6_export_import_reload_and_front_agree_without_execution -- --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/custom-import.log"
+          grep -Eq 'test result: ok\. 1 passed; 0 failed;' "$RUNNER_TEMP/custom-import.log"
+      - name: Numeric front topology and existing import regressions
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.97.1 test --locked -p usque-core --lib chain_exit::wireguard::ipv6_front_tests::ipv6_front_import_preserves_and_separates_numeric_peers -- --exact 2>&1 | tee "$RUNNER_TEMP/front.log"
+          grep -Eq 'test result: ok\. 1 passed; 0 failed;' "$RUNNER_TEMP/front.log"
+          cargo +1.97.1 test --locked -p usque-core --lib chain_exit::tests:: -- --nocapture 2>&1 | tee "$RUNNER_TEMP/import-regressions.log"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed;' "$RUNNER_TEMP/import-regressions.log"
