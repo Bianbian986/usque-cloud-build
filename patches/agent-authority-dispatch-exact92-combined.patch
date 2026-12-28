@@ -1,0 +1,349 @@
+--- a/crates/usque-agent/src/macos/server.rs
++++ b/crates/usque-agent/src/macos/server.rs
+@@ -2,6 +2,7 @@
+ //! disconnecting IPC retains a Kill Switch, including during service shutdown.
+ use super::{
+     auth::CallerPolicy,
++    authority_gate::{self, GateError},
+     backend::NativeBackend,
+     journal::{JournalStore, SecureStore},
+     system_proxy::{Receipt, SystemProxy},
+@@ -406,7 +407,7 @@
+         });
+         status
+     }
+-    fn authorize(
++    fn authorize_owner(
+         &self,
+         owner: Owner,
+         connection: Uuid,
+@@ -424,6 +425,25 @@
+             return Err(p::MacosFailure::StaleFence);
+         }
+         Ok(())
++    }
++    // Keep recovery authority distinct from permission to acquire or alter
++    // live resources. The same IPC identity may recover its own transaction;
++    // it cannot use stale live authority after recovery begins.
++    fn authorize(
++        &self,
++        owner: Owner,
++        connection: Uuid,
++        fence: Fence,
++    ) -> Result<(), p::MacosFailure> {
++        let state = self.state.as_ref().ok_or(p::MacosFailure::RecoveryIncomplete)?;
++        let transaction = state.state();
++        authority_gate::live(
++            &connection, self.owner_connection.as_ref(), &owner, &fence,
++            transaction.map(|t| (&t.owner, &t.fence)),
++            state.backend().receipts().map(|r| &r.fence),
++            transaction.is_some_and(|t| matches!(t.phase, Phase::Preparing | Phase::Active) && t.transition.is_none()),
++            state.persistence_uncertain(), state.backend().persistence_uncertain(),
++        ).map_err(gate_failure)
+     }
+     fn execute(
+         &mut self,
+@@ -503,9 +523,11 @@
+                 )
+                 .map_err(|_| p::MacosFailure::Protocol)?;
+                 let state = self.state.as_mut().unwrap();
+-                if state.state().is_some() || self.owner_connection.is_some() {
+-                    return Err(p::MacosFailure::Busy);
+-                }
++                authority_gate::fresh(
++                    self.owner_connection.is_some(), state.state().is_some(),
++                    state.backend().receipts().is_some(), state.persistence_uncertain(),
++                    state.backend().persistence_uncertain(),
++                ).map_err(gate_failure)?;
+                 let kill_switch = plan.kill_switch;
+                 state.backend_mut().set_plan(plan).map_err(map_error)?;
+                 self.owner_connection = Some(connection);
+@@ -548,7 +570,7 @@
+                         .disconnect_retained(owner, fence)
+                         .map_err(map_error)?;
+                 } else {
+-                    self.authorize(owner, connection, fence)?;
++                    self.authorize_owner(owner, connection, fence)?;
+                     self.state
+                         .as_mut()
+                         .unwrap()
+@@ -746,6 +768,13 @@
+                 )
+                 .map_err(|_| p::MacosFailure::Protocol)?;
+                 let state = self.state.as_mut().unwrap();
++                let t = state.state();
++                authority_gate::retained(
++                    self.owner_connection.is_some(), &previous,
++                    t.map(|t| &t.fence), state.backend().receipts().map(|r| &r.fence),
++                    t.is_some_and(|t| matches!(t.phase, Phase::Retained | Phase::RecoveryRequired) && t.owner.uid == owner.uid),
++                    state.persistence_uncertain(), state.backend().persistence_uncertain(),
++                ).map_err(gate_failure)?;
+                 let kill_switch = plan.kill_switch;
+                 state.backend_mut().set_plan(plan).map_err(map_error)?;
+                 state
+@@ -816,6 +845,13 @@
+         failure => failure,
+     }
+ }
++fn gate_failure(error: GateError) -> p::MacosFailure {
++    match error {
++        GateError::Busy => p::MacosFailure::Busy,
++        GateError::Stale => p::MacosFailure::StaleFence,
++        GateError::Recovery => p::MacosFailure::RecoveryIncomplete,
++    }
++}
+ fn map_error(error: io::Error) -> p::MacosFailure {
+     if let Some(dial) = error
+         .get_ref()
+@@ -849,13 +885,14 @@
+     }
+ }
+ /// Process one descriptor-free frame only after caller authentication.
+-fn dispatch_authenticated_frame(
++fn dispatch_authenticated_frame_checked(
+     bytes: Vec<u8>,
+     sequence: &mut u64,
+     administrator: bool,
+     owner: Owner,
+     connection: Uuid,
+     service: &Mutex<Service>,
++    check_live_peer: impl FnOnce() -> io::Result<()>,
+ ) -> io::Result<(p::AgentResponse, Option<OwnedFd>)> {
+     let request: p::AgentRequest =
+         decode_frame(bytes::Bytes::from(bytes)).map_err(|_| denied())?;
+@@ -866,11 +903,13 @@
+     if administrator && !matches!(value.operation, Some(Op::Status(_))) {
+         return Err(denied());
+     }
+-    let result = service.lock().map_err(|_| denied())?.execute(
+-        owner,
+-        connection,
+-        value.operation.ok_or_else(denied)?,
+-    );
++    let result = {
++        let mut service = service.lock().map_err(|_| denied())?;
++        // The caller's kernel audit token and installed signature must still
++        // be current after waiting for the single serialized dispatcher.
++        check_live_peer()?;
++        service.execute(owner, connection, value.operation.ok_or_else(denied)?)
++    };
+     let (response, descriptor) = match result {
+         Ok((payload, descriptor)) => (
+             p::MacosAgentResponse {
+@@ -895,6 +934,20 @@
+     Ok((response, descriptor))
+ }
+ 
++// Existing fixture callers already verify their controlled peer externally.
++// This shortcut is excluded from ordinary production builds.
++#[cfg(test)]
++fn dispatch_authenticated_frame(
++    bytes: Vec<u8>,
++    sequence: &mut u64,
++    administrator: bool,
++    owner: Owner,
++    connection: Uuid,
++    service: &Mutex<Service>,
++) -> io::Result<(p::AgentResponse, Option<OwnedFd>)> {
++    dispatch_authenticated_frame_checked(bytes, sequence, administrator, owner, connection, service, || Ok(()))
++}
++
+ fn serve_connection(
+     stream: UnixStream,
+     policy: &CallerPolicy,
+@@ -933,11 +986,20 @@
+         if frame.descriptor.is_some() {
+             return Err(denied());
+         }
+-        if !administrator && policy.authenticate(darwin_fd::peer_identity(&stream)?)? != owner {
+-            return Err(denied());
+-        }
+-        let (response, descriptor) = dispatch_authenticated_frame(
++        let (response, descriptor) = dispatch_authenticated_frame_checked(
+             frame.bytes, &mut sequence, administrator, owner, connection, service,
++            || {
++                if stopping.load(Ordering::Acquire) {
++                    return Err(denied());
++                }
++                let current_peer = darwin_fd::peer_identity(&stream)?;
++                if current_peer != peer
++                    || (!administrator && policy.authenticate(current_peer)? != owner)
++                {
++                    return Err(denied());
++                }
++                Ok(())
++            },
+         )?;
+         darwin_fd::send_frame(
+             &stream,
+@@ -1081,6 +1143,54 @@
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    #[test]
++    fn checked_dispatch_rechecks_under_lock_and_fails_closed() {
++        let service = Mutex::new(Service {
++            proxy: None,
++            state: None,
++            failure: p::MacosFailure::Journal,
++            owner_connection: None,
++            network_generation: 1,
++        });
++        let owner = Owner { uid: 501, pid: 42, pid_version: 5 };
++        let connection = Uuid::new_v4();
++        let frame = |sequence| {
++            let request = p::AgentRequest {
++                request_id: Uuid::new_v4().to_string(),
++                protocol_version: crate::AGENT_PROTOCOL_VERSION,
++                payload: Some(agent_request::Payload::Macos(p::MacosAgentRequest {
++                    sequence,
++                    operation: Some(Op::Status(p::Empty {})),
++                })),
++            };
++            encode_frame(&request).unwrap().to_vec()
++        };
++        let seen = std::cell::Cell::new(0u32);
++        let mut sequence = 0u64;
++        let denied_result = dispatch_authenticated_frame_checked(
++            frame(1), &mut sequence, false, owner, connection, &service,
++            || {
++                assert!(service.try_lock().is_err(), "live peer check must hold the command mutex");
++                seen.set(seen.get() + 1);
++                Err(denied())
++            },
++        );
++        assert!(denied_result.is_err());
++        assert_eq!(seen.get(), 1);
++        assert!(service.lock().unwrap().owner_connection.is_none());
++        let (_, descriptor) = dispatch_authenticated_frame_checked(
++            frame(2), &mut sequence, false, owner, connection, &service,
++            || {
++                assert!(service.try_lock().is_err());
++                seen.set(seen.get() + 1);
++                Ok(())
++            },
++        ).unwrap();
++        assert!(descriptor.is_none());
++        assert_eq!(seen.get(), 2);
++        assert!(service.lock().unwrap().owner_connection.is_none());
++        eprintln!("CHECKED_DISPATCH_SERIALIZED_GUARD_DENY_AND_ALLOW_PASS");
++    }
+     #[test]
+     fn standalone_openvpn_wire_dispatch_denies_missing_state_and_replay() {
+         let service = Mutex::new(Service {
+--- a/crates/usque-agent/src/macos/backend.rs
++++ b/crates/usque-agent/src/macos/backend.rs
+@@ -192,6 +192,9 @@
+     }
+ }
+ impl<R: Runner> NativeBackend<R> {
++    pub(super) fn persistence_uncertain(&self) -> bool {
++        self.uncertain
++    }
+     pub fn receipts(&self) -> Option<&NativeReceipts> {
+         self.receipts.as_ref()
+     }
+--- a/crates/usque-agent/src/macos/mod.rs
++++ b/crates/usque-agent/src/macos/mod.rs
+@@ -3,6 +3,7 @@
+ 
+ pub use usque_platform::darwin_packet as packet;
+ pub mod auth;
++mod authority_gate;
+ pub mod backend;
+ pub mod boot;
+ pub mod command;
+--- /dev/null
++++ b/crates/usque-agent/src/macos/authority_gate.rs
+@@ -0,0 +1,91 @@
++//! Pure authorization predicates shared by the native macOS dispatch path and
++//! standalone tests. These do not establish OS identity, release authority, or
++//! attest cleanup: the caller uses the authenticated kernel peer and native
++//! transaction/backend receipts under the existing Service mutex.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub(super) enum GateError { Busy, Stale, Recovery }
++
++/// Ordinary live commands may not use a previously valid session after either
++/// journal becomes uncertain or the transaction enters retirement/recovery.
++/// `live_phase` excludes incomplete transition and all retained phases.
++pub(super) fn live<T: Eq, F: Eq, C: Eq>(
++    connection: &C, current_connection: Option<&C>,
++    owner: &T, fence: &F, transaction: Option<(&T, &F)>,
++    native_fence: Option<&F>, live_phase: bool,
++    transaction_uncertain: bool, native_uncertain: bool,
++) -> Result<(), GateError> {
++    if current_connection != Some(connection) { return Err(GateError::Busy); }
++    if transaction != Some((owner, fence)) { return Err(GateError::Stale); }
++    if transaction_uncertain || native_uncertain || !live_phase || native_fence != Some(fence) {
++        return Err(GateError::Recovery);
++    }
++    Ok(())
++}
++
++/// Fresh preparation may not overwrite a previous or uncertain receipt.
++pub(super) fn fresh(has_connection: bool, has_transaction: bool, has_native: bool,
++    transaction_uncertain: bool, native_uncertain: bool) -> Result<(), GateError> {
++    if transaction_uncertain || native_uncertain { return Err(GateError::Recovery); }
++    if has_connection || has_transaction { return Err(GateError::Busy); }
++    if has_native { return Err(GateError::Recovery); }
++    Ok(())
++}
++
++/// Resume can preserve a verified retained guard, not start a clean session
++/// by guessing that old native state vanished. Coordinator::resume still
++/// checks owner UID, generations, guard presence, restoration and rebase.
++pub(super) fn retained<F: Eq>(has_connection: bool, previous: &F,
++    transaction_fence: Option<&F>, native_fence: Option<&F>, retained_phase: bool,
++    transaction_uncertain: bool, native_uncertain: bool) -> Result<(), GateError> {
++    if has_connection { return Err(GateError::Busy); }
++    if transaction_fence != Some(previous) { return Err(GateError::Stale); }
++    if transaction_uncertain || native_uncertain || !retained_phase || native_fence != Some(previous) {
++        return Err(GateError::Recovery);
++    }
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[derive(PartialEq, Eq)] struct Owner(u32,u32,u32);
++    #[derive(PartialEq, Eq)] struct Fence(u128,u64,u64);
++    const OLD: Owner=Owner(501,42,5);
++    const REUSED: Owner=Owner(501,42,6);
++    const F: Fence=Fence(1000,1,1);
++    const N: Fence=Fence(1000,2,1);
++    const NET: Fence=Fence(1000,1,2);
++    #[test] fn live_exact_authenticated_incarnation_generation_and_connection() {
++        let check=|o:&Owner,f:&Fence,c:&u8|live(c,Some(&7),o,f,Some((&OLD,&F)),Some(&F),true,false,false);
++        assert_eq!(check(&OLD,&F,&7),Ok(()));
++        assert_eq!(check(&REUSED,&F,&7),Err(GateError::Stale));
++        assert_eq!(check(&OLD,&N,&7),Err(GateError::Stale));
++        assert_eq!(check(&OLD,&NET,&7),Err(GateError::Stale));
++        assert_eq!(check(&OLD,&F,&8),Err(GateError::Busy));
++    }
++    #[test] fn retirement_or_partial_transition_revokes_even_matching_owner() {
++        let check=|phase,native,t,n|live(&7,Some(&7),&OLD,&F,Some((&OLD,&F)),native,phase,t,n);
++        assert_eq!(check(false,Some(&F),false,false),Err(GateError::Recovery));
++        assert_eq!(check(true,Some(&F),true,false),Err(GateError::Recovery));
++        assert_eq!(check(true,Some(&F),false,true),Err(GateError::Recovery));
++        assert_eq!(check(true,None,false,false),Err(GateError::Recovery));
++        assert_eq!(check(true,Some(&N),false,false),Err(GateError::Recovery));
++    }
++    #[test] fn fresh_denies_all_incomplete_evidence() {
++        for bits in 0..32 {
++            let b=|i:u32|bits&(1<<i)!=0;
++            let r=fresh(b(0),b(1),b(2),b(3),b(4));
++            assert_eq!(r.is_ok(),bits==0);
++        }
++    }
++    #[test] fn retained_resume_requires_both_journals_and_no_owner() {
++        assert_eq!(retained(false,&F,Some(&F),Some(&F),true,false,false),Ok(()));
++        assert_eq!(retained(true,&F,Some(&F),Some(&F),true,false,false),Err(GateError::Busy));
++        assert_eq!(retained(false,&F,Some(&N),Some(&N),true,false,false),Err(GateError::Stale));
++        assert_eq!(retained(false,&F,Some(&F),None,true,false,false),Err(GateError::Recovery));
++        assert_eq!(retained(false,&F,Some(&F),Some(&N),true,false,false),Err(GateError::Recovery));
++        assert_eq!(retained(false,&F,Some(&F),Some(&F),false,false,false),Err(GateError::Recovery));
++        assert_eq!(retained(false,&F,Some(&F),Some(&F),true,true,false),Err(GateError::Recovery));
++        assert_eq!(retained(false,&F,Some(&F),Some(&F),true,false,true),Err(GateError::Recovery));
++    }
++}

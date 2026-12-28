@@ -1,0 +1,112 @@
+name: macOS arm64 combined authority dispatch candidate
+on:
+  push:
+    branches: [dev/usque-native-edition]
+    paths:
+      - '.github/workflows/usque-macos-authority-exact92-candidate.yml'
+      - 'patches/agent-authority-dispatch-exact92-combined.patch'
+permissions:
+  contents: read
+jobs:
+  native-combined:
+    if: github.ref == 'refs/heads/dev/usque-native-edition'
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GeorgeXie2333/usque-app
+          ref: f0358c5638929e7ad76565fcbdf3a38270498bda
+          path: upstream
+          persist-credentials: false
+      - name: Verify exact native architecture and source pins
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_ACTIONS" = true
+          test "$(uname -s)" = Darwin
+          test "$(uname -m)" = arm64
+          test "$(id -u)" != 0
+          test "$(git -C upstream rev-parse HEAD)" = f0358c5638929e7ad76565fcbdf3a38270498bda
+          rustup toolchain install 1.97.1 --profile minimal
+          rustc +1.97.1 -vV | tee "$RUNNER_TEMP/authority-rust.txt"
+          grep -Fx 'host: aarch64-apple-darwin' "$RUNNER_TEMP/authority-rust.txt"
+          grep -Fx 'commit-hash: 8bab26f4f68e0e26f0bb7960be334d5b520ea452' "$RUNNER_TEMP/authority-rust.txt"
+          printf '%s  %s\n' 70e4526c541f6e1dc1d85bf42dbccc087d732068918e1e439c079730359b017b patches/agent-authority-dispatch-exact92-combined.patch | shasum -a 256 -c -
+          printf '%s  %s\n' 3ba6cc5af1ce0e971134953fcd1744c2a86c0a9716fa5224e12c5dad29c7a142 tools/check_native_combination_extended.py | shasum -a 256 -c -
+          python3 tools/check_native_combination_plan.py --validate-only
+      - name: Reconstruct exact92 plus reconciled gate and run native regressions
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib
+          source = Path("tools/check_native_combination_extended.py").read_text()
+          anchor = "        for script in prepare:\n"
+          insertion = """        authority = checked_file(ROOT, "patches/agent-authority-dispatch-exact92-combined.patch", "ef7555a6b927d0ee491984a2e5d598923b7ffad4")
+                  git("apply", "--check", authority, cwd=clone)
+                  git("apply", authority, cwd=clone)
+                  from hashlib import sha256
+                  pins = {
+                      "server.rs": "4c5ee098e20b89857c29171683045c115e4a1847ca311c0db0ca19481305eba7",
+                      "backend.rs": "760a770b50267bb2850d13ac590a5aff250e8238060b84772b403bb860d70b9b",
+                      "mod.rs": "88e76694b3bd87bec91a34968ca878e874b8ae9941598a1df92ca8c30177765a",
+                      "authority_gate.rs": "193d0a5f7d06aff8473fe5bfc3c271cf276dfdcc9883ddd1f2def07472cf20ee",
+                  }
+                  for name, expected in pins.items():
+                      if sha256((clone / "crates/usque-agent/src/macos" / name).read_bytes()).hexdigest() != expected:
+                          raise RuntimeError("combined authority source pin changed: " + name)
+                  print("EXACT92_COMBINED_AUTHORITY_SOURCE_PINS_PASS", flush=True)
+          """
+          # Dedent the YAML-embedded string (8 spaces of the indentation are
+          # intentional in the injected Python from the first anchor onwards).
+          import textwrap
+          insertion = textwrap.dedent(insertion)
+          # Each subsequent line in the triple string has 8 more spaces than
+          # its corresponding source indentation. Normalize deterministically.
+          lines = insertion.splitlines()
+          if not lines[0].startswith("authority ="):
+              raise RuntimeError("unexpected injected indentation")
+          insertion = "\n".join("        " + line for line in lines) + "\n"
+          if source.count(anchor) != 1:
+              raise RuntimeError("namespace anchor changed")
+          source = source.replace(anchor, insertion + anchor, 1)
+          anchor = '            print("Combined ordinary Rust check passed; no runtime, installation, package or release acceptance.", flush=True)\n'
+          additional = '''            subprocess.run(["cargo", "+1.97.1", "build", "--locked", "-p", "usque-agent", "--bin", "usque-agent", "--no-default-features"], cwd=clone, check=True)
+                      architectures = subprocess.check_output(["lipo", "-archs", str(clone / "target/debug/usque-agent")], text=True).strip()
+                      if architectures != "arm64":
+                          raise RuntimeError("ordinary combined Agent is not native arm64")
+                      cases = [
+                          ("macos::authority_gate::tests", 4, None, False),
+                          ("macos::transaction::tests", 21, None, False),
+                          ("macos::server::tests::checked_dispatch_rechecks_under_lock_and_fails_closed", 1, "CHECKED_DISPATCH_SERIALIZED_GUARD_DENY_AND_ALLOW_PASS", True),
+                          ("macos::server::tests::standalone_openvpn_wire_dispatch_denies_missing_state_and_replay", 1, None, True),
+                      ]
+                      for name, count, marker, exact in cases:
+                          args = ["cargo", "+1.97.1", "test", "--locked", "-p", "usque-agent", "--lib", "--no-default-features", name, "--", "--nocapture"]
+                          if exact:
+                              args.append("--exact")
+                          result = subprocess.run(args, cwd=clone, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=900)
+                          print(result.stdout, flush=True)
+                          if result.returncode or result.stdout.count(f"test result: ok. {count} passed; 0 failed; 0 ignored") != 1 or (marker and marker not in result.stdout):
+                              raise RuntimeError("actual combined regression failed: " + name)
+                      print("ACTUAL_ARM64_COMBINED_AUTHORITY_27_REGRESSIONS_PASS", flush=True)
+          '''
+          additional = textwrap.dedent(additional)
+          additional = "\n".join("            " + line for line in additional.splitlines()) + "\n"
+          if source.count(anchor) != 1:
+              raise RuntimeError("compile branch anchor changed")
+          source = source.replace(anchor, additional + anchor, 1)
+          compile(source, "combined-authority-ci", "exec")
+          Path("tools/check_native_combination_authority_ci.py").write_text(source)
+          PY
+          python3 tools/check_native_combination_authority_ci.py upstream --compile
