@@ -1,0 +1,66 @@
+name: macOS arm64 authority dispatch candidate (isolated)
+on:
+  push:
+    branches: [dev/usque-native-edition]
+    paths:
+      - '.github/workflows/usque-macos-authority-dispatch-candidate.yml'
+      - 'patches/agent-authority-dispatch-candidate.patch'
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: GeorgeXie2333/usque-app
+          ref: f0358c5638929e7ad76565fcbdf3a38270498bda
+          path: pinned
+          persist-credentials: false
+      - name: Verify arm64 native compiler and pinned source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          test "$(git -C pinned rev-parse HEAD)" = f0358c5638929e7ad76565fcbdf3a38270498bda
+          rustup toolchain install 1.97.1 --profile minimal
+          rustc +1.97.1 -vV | tee "$RUNNER_TEMP/authority-rust.txt"
+          grep -Fx 'host: aarch64-apple-darwin' "$RUNNER_TEMP/authority-rust.txt"
+          grep -Fx 'commit-hash: 8bab26f4f68e0e26f0bb7960be334d5b520ea452' "$RUNNER_TEMP/authority-rust.txt"
+      - name: Verify and apply exact four-file dispatch patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          p="$GITHUB_WORKSPACE/patches/agent-authority-dispatch-candidate.patch"
+          printf '%s  %s\n' f8b8c1b01c7e289d7ef300e27f9e9180ba86349da3509b8ee577fce322388a43 "$p" | shasum -a 256 -c -
+          cd pinned
+          git apply --check "$p"
+          git apply "$p"
+          shasum -a 256 -c <<'SUMS'
+          afdc67ac4b42093b7b577f915fe1727ba3f5bc94f34040f7572d012091fb7b7c  crates/usque-agent/src/macos/server.rs
+          47f8e5a01c396ce14cec50b71bc336a91906d1e3864947d3da1da01eb02566cd  crates/usque-agent/src/macos/backend.rs
+          88e76694b3bd87bec91a34968ca878e874b8ae9941598a1df92ca8c30177765a  crates/usque-agent/src/macos/mod.rs
+          193d0a5f7d06aff8473fe5bfc3c271cf276dfdcc9883ddd1f2def07472cf20ee  crates/usque-agent/src/macos/authority_gate.rs
+          SUMS
+      - name: Compile and link ordinary native Agent (no test-TUN feature)
+        working-directory: pinned
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.97.1 build --locked -p usque-agent --bin usque-agent --no-default-features
+          test "$(lipo -archs target/debug/usque-agent)" = arm64
+          echo 'NATIVE_ORDINARY_AGENT_ARM64_LINKED'
+      - name: Run native authorization gate and transaction regression tests
+        working-directory: pinned
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +1.97.1 test --locked -p usque-agent --lib --no-default-features macos::authority_gate::tests -- --nocapture | tee "$RUNNER_TEMP/authority-gates.log"
+          grep -E 'test result: ok\. 4 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/authority-gates.log"
+          cargo +1.97.1 test --locked -p usque-agent --lib --no-default-features macos::transaction::tests -- --nocapture | tee "$RUNNER_TEMP/authority-transactions.log"
+          grep -E 'test result: ok\. 17 passed; 0 failed; 0 ignored' "$RUNNER_TEMP/authority-transactions.log"
+          echo 'NATIVE_DISPATCH_GATE_AND_COORDINATOR_REGRESSION_PASS'
