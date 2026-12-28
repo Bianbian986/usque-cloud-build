@@ -1,0 +1,73 @@
+diff --git a/crates/usque-engine/src/macos_ipc.rs b/crates/usque-engine/src/macos_ipc.rs
+--- a/crates/usque-engine/src/macos_ipc.rs
++++ b/crates/usque-engine/src/macos_ipc.rs
+@@ -60,6 +60,9 @@
+         .await
+ }
+ 
++#[path = "macos_ipc/process_exit_lease.rs"]
++mod process_exit_lease;
++
+ const MAX_CONTROL_CLIENTS: usize = 32;
+ const MAX_EVENT_CLIENTS: usize = 8;
+ const MAX_SOCKET_PATH_BYTES: usize = 100;
+@@ -123,6 +126,12 @@
+             _lease: lease,
+             _directory: directory,
+         })
++    }
++
++    /// Keep the original private process lease held through runtime worker shutdown.
++    /// Only the production binary calls this once; ordinary in-process tests retain RAII.
++    pub fn retain_process_lease_until_exit(&self) -> io::Result<()> {
++        process_exit_lease::retain_until_exit(&self._lease)
+     }
+ 
+     pub async fn serve(&self, service: Arc<ControlService>) -> io::Result<()> {
+diff --git a/crates/usque-engine/src/main.rs b/crates/usque-engine/src/main.rs
+--- a/crates/usque-engine/src/main.rs
++++ b/crates/usque-engine/src/main.rs
+@@ -200,7 +200,11 @@
+                 .unwrap_or_else(|| std::path::Path::new("."))
+                 .join("engine-v1.sock")
+         });
+-        usque_engine::macos_ipc::MacOsIpcServer::bind(socket).await?
++        let server = usque_engine::macos_ipc::MacOsIpcServer::bind(socket).await?;
++        // Hold the acquired lease even on an early return from run() or
++        // a timed-out blocking Keychain worker. Only process exit releases it.
++        server.retain_process_lease_until_exit()?;
++        server
+     };
+     let service = ControlService::open(store)?;
+     #[cfg(target_os = "macos")]
+@@ -288,8 +292,9 @@
+         if let Err(error) = service.detach_macos_process().await {
+             warn!(%error, "engine local frontend detach failed");
+         }
+-        // Keep the process lease through detach so a relaunch cannot recover
+-        // the same proxy journal concurrently with the exiting Engine.
++        // Close socket listeners after detach. The separate retained lease
++        // prevents a successor from recovering the same proxy journal until
++        // this process, including any lingering native workers, actually exits.
+         drop(macos_server);
+         result?;
+     }
+diff --git a/crates/usque-engine/src/macos_ipc/process_exit_lease.rs b/crates/usque-engine/src/macos_ipc/process_exit_lease.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/usque-engine/src/macos_ipc/process_exit_lease.rs
+@@ -0,0 +1,14 @@
++//! Preserve the already acquired, private Engine lease across shutdown.
++use std::{fs::File, io, sync::OnceLock};
++
++// Rust statics are not dropped at process termination. The kernel closes
++// this duplicated file descriptor only when this process actually exits.
++// The duplicate shares the original flock's open file description. It is
++// close-on-exec (File::try_clone), so it cannot leak to an unrelated exec.
++static EXIT_LEASE: OnceLock<File> = OnceLock::new();
++
++pub(super) fn retain_until_exit(lease: &File) -> io::Result<()> {
++    EXIT_LEASE.set(lease.try_clone()?).map_err(|_| {
++        io::Error::new(io::ErrorKind::AlreadyExists, "process lease already retained")
++    })
++}

@@ -1,0 +1,50 @@
+name: Native ARM64 Engine exit lease
+on:
+  push:
+    branches: [dev/usque-native-edition]
+    paths: ['.github/workflows/usque-macos-lease-arm64.yml', 'tools/lease-ci/**']
+permissions: {}
+jobs:
+  native:
+    if: github.repository == 'Bianbian986/usque-cloud-build' && github.event.repository.visibility == 'public' && github.event.before == '75871f1b7858a7c98478dc9e7ab47dd6c6b9c1e4' && github.event.head_commit.message == 'Verify native ARM64 exit lease'
+    runs-on: macos-26
+    timeout-minutes: 50
+    env:
+      GIT_TERMINAL_PROMPT: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - name: Check native host and fetch public pinned sources
+        env:
+          HOST_KIND: ${{ runner.environment }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$HOST_KIND" = github-hosted
+          test "$(uname -sm)" = 'Darwin arm64'
+          test "$(id -u)" != 0
+          fetch_public() {
+            git init -q "$1"
+            git -C "$1" fetch --depth=2 "https://github.com/$2.git" "$3"
+            git -C "$1" checkout --detach FETCH_HEAD
+            test "$(git -C "$1" rev-parse HEAD)" = "$3"
+          }
+          fetch_public . Bianbian986/usque-cloud-build "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = 75871f1b7858a7c98478dc9e7ab47dd6c6b9c1e4
+          fetch_public upstream GeorgeXie2333/usque-app f0358c5638929e7ad76565fcbdf3a38270498bda
+          shasum -a 256 -c - <<'PINS'
+          3a9a54d0d5a76c5f4387546f607da69a3a837325c1da09356496c72200eb4773  tools/lease-ci/engine-process-exit-lease-candidate.patch
+          4adb0aeaff6614aac58d8a50bc3167e2ef6a473b26a46ca198284e295dcb34fa  tools/lease-ci/lease_probe.rs
+          7dcb1793e7dab8971fa331f348948baccbbe5716679c45ca8f8e537d0006d4f9  tools/lease-ci/prepare.py
+          e39e5348945330e59129244dea9c93afcf3ff5df70924eae41657b5799978c3a  tools/lease-ci/verify.py
+          3ba6cc5af1ce0e971134953fcd1744c2a86c0a9716fa5224e12c5dad29c7a142  tools/check_native_combination_extended.py
+          6bae20f888eec08b0f52dc3bee318aedc0fafa54388286db0816edef052e362b  tools/check_native_combination_plan.py
+          70e4526c541f6e1dc1d85bf42dbccc087d732068918e1e439c079730359b017b  patches/agent-authority-dispatch-exact92-combined.patch
+          PINS
+          python3 tools/lease-ci/prepare.py
+          rustup toolchain install 1.97.1 --profile minimal
+          rustc +1.97.1 -vV | tee "$RUNNER_TEMP/rust-version"
+          grep -Fx 'host: aarch64-apple-darwin' "$RUNNER_TEMP/rust-version"
+          grep -Fx 'commit-hash: 8bab26f4f68e0e26f0bb7960be334d5b520ea452' "$RUNNER_TEMP/rust-version"
+      - name: Ordinary binaries, two lease exits and 27 Agent regressions
+        run: python3 upstream/verify.py engine agent exit regression
